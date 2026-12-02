@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"encoding/json"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/math/mutils"
@@ -15,6 +16,7 @@ import (
 
 var launcherConfig = &launcherConf{
 	Profile:          nil,
+	Language:         i18n.LangAuto,
 	CheckForUpdates:  true,
 	ShowFileAfter:    true,
 	PreviewSelected:  true,
@@ -31,6 +33,7 @@ var launcherConfig = &launcherConf{
 
 type launcherConf struct {
 	Profile          *string
+	Language         string
 	CheckForUpdates  bool
 	ShowFileAfter    bool
 	PreviewSelected  bool
@@ -84,6 +87,9 @@ func loadLauncherConfig() {
 		def := "default"
 		launcherConfig.Profile = &def
 	}
+
+	launcherConfig.Language = i18n.NormalizeLanguage(launcherConfig.Language)
+	i18n.SetLanguage(launcherConfig.Language)
 
 	launcherConfig.CurrentMode = mutils.Clamp(launcherConfig.CurrentMode, CursorDance, Play)
 	launcherConfig.CurrentPMode = mutils.Clamp(launcherConfig.CurrentPMode, Watch, Screenshot)

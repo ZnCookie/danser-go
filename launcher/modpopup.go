@@ -6,6 +6,7 @@ import (
 	"github.com/AllenDang/cimgui-go/imgui"
 
 	"github.com/wieku/danser-go/app/beatmap/difficulty"
+	"github.com/wieku/danser-go/app/i18n"
 )
 
 type modPopup struct {
@@ -36,7 +37,7 @@ func (m *modPopup) drawModMenu() {
 	imgui.PushStyleVarVec2(imgui.StyleVarCellPadding, vec2(10, 10))
 
 	if imgui.BeginTable("mfa", 6) {
-		m.drawRow("Reduction:", func() {
+		m.drawRow(i18n.T("Reduction:"), func() {
 			m.modCheckbox(difficulty.Easy, difficulty.None)
 
 			m.modCheckbox(difficulty.NoFail, difficulty.None)
@@ -44,7 +45,7 @@ func (m *modPopup) drawModMenu() {
 			m.modCheckboxMulti(difficulty.HalfTime, difficulty.Daycore, difficulty.None)
 		})
 
-		m.drawRow("Increase:", func() {
+		m.drawRow(i18n.T("Increase:"), func() {
 			m.modCheckbox(difficulty.HardRock, difficulty.None)
 
 			m.modCheckboxMulti(difficulty.SuddenDeath, difficulty.Perfect, difficulty.None)
@@ -56,7 +57,7 @@ func (m *modPopup) drawModMenu() {
 			m.modCheckbox(difficulty.Flashlight, difficulty.None)
 		})
 
-		m.drawRow("Special:", func() {
+		m.drawRow(i18n.T("Special:"), func() {
 
 			m.modCheckbox(difficulty.Relax, difficulty.None)
 
@@ -69,7 +70,7 @@ func (m *modPopup) drawModMenu() {
 			m.modCheckbox(difficulty.Mirror, difficulty.None)
 		})
 
-		m.drawRow("Conversion:", func() {
+		m.drawRow(i18n.T("Conversion:"), func() {
 			m.modCheckbox(difficulty.ScoreV2, difficulty.None)
 
 			m.modCheckbox(difficulty.Lazer, difficulty.None)
@@ -77,7 +78,7 @@ func (m *modPopup) drawModMenu() {
 			m.modCheckbox(difficulty.Classic, difficulty.Lazer)
 		})
 
-		m.drawRow("Fun:", func() {
+		m.drawRow(i18n.T("Fun:"), func() {
 			m.modCheckbox(difficulty.Traceable, difficulty.None)
 		})
 
@@ -85,7 +86,7 @@ func (m *modPopup) drawModMenu() {
 	}
 
 	centerTable("modresettable", -1, func() {
-		if imgui.Button("Reset##Mods") {
+		if imgui.Button(i18n.T("Reset") + "##Mods") {
 			m.bld.diff = m.bld.sourceDiff.Clone()
 			m.bld.baseDiff.SetMods(m.bld.sourceDiff.Mods)
 		}
@@ -127,10 +128,10 @@ func (m *modPopup) tryDrawSpeedSettings() {
 
 		conf, _ := difficulty.GetModConfig[difficulty.SpeedSettings](m.bld.diff)
 
-		sliderFloatReset2("Speed", m.bld.baseDiff.GetSpeed(), &conf.SpeedChange, minV, maxV, "%.2f")
+		sliderFloatReset2(i18n.T("Speed"), m.bld.baseDiff.GetSpeed(), &conf.SpeedChange, minV, maxV, "%.2f")
 
 		if !m.bld.diff.CheckModActive(difficulty.Daycore | difficulty.Nightcore) {
-			checkboxOption("Adjust pitch", &conf.AdjustPitch)
+			checkboxOption(i18n.T("Adjust pitch"), &conf.AdjustPitch)
 		} else {
 			conf.AdjustPitch = true
 		}
@@ -143,7 +144,7 @@ func (m *modPopup) tryDrawEasySettings() {
 	m.drawSettingsBase(difficulty.Easy, func() {
 		conf, _ := difficulty.GetModConfig[difficulty.EasySettings](m.bld.diff)
 
-		sliderIntReset2("Extra lives", 2, &conf.Retries, 0, 10, "%d")
+		sliderIntReset2(i18n.T("Extra lives"), 2, &conf.Retries, 0, 10, "%d")
 
 		difficulty.SetModConfig(m.bld.diff, conf)
 	})
@@ -157,7 +158,7 @@ func (m *modPopup) tryDrawFailSettings() {
 	m.drawSettingsBase(difficulty.SuddenDeath, func() {
 		conf, _ := difficulty.GetModConfig[difficulty.SuddenDeathSettings](m.bld.diff)
 
-		checkboxOption("Also fail when missing a slider tail", &conf.FailOnSliderTail)
+		checkboxOption(i18n.T("Also fail when missing a slider tail"), &conf.FailOnSliderTail)
 
 		difficulty.SetModConfig(m.bld.diff, conf)
 	})
@@ -167,7 +168,7 @@ func (m *modPopup) tryDrawHiddenSettings() {
 	m.drawSettingsBase(difficulty.Hidden, func() {
 		conf, _ := difficulty.GetModConfig[difficulty.HiddenSettings](m.bld.diff)
 
-		checkboxOption("Only fade approach circles", &conf.OnlyFadeApproachCircles)
+		checkboxOption(i18n.T("Only fade approach circles"), &conf.OnlyFadeApproachCircles)
 
 		difficulty.SetModConfig(m.bld.diff, conf)
 	})
@@ -177,10 +178,10 @@ func (m *modPopup) tryDrawClassicSettings() {
 	m.drawSettingsBase(difficulty.Classic, func() {
 		conf, _ := difficulty.GetModConfig[difficulty.ClassicSettings](m.bld.diff)
 
-		checkboxOption("No slider head accuracy requirement", &conf.NoSliderHeadAccuracy)
-		checkboxOption("Apply classic note lock", &conf.ClassicNoteLock)
-		checkboxOption("Always play a slider's tail sample", &conf.AlwaysPlayTailSample)
-		checkboxOption("Classic health", &conf.ClassicHealth)
+		checkboxOption(i18n.T("No slider head accuracy requirement"), &conf.NoSliderHeadAccuracy)
+		checkboxOption(i18n.T("Apply classic note lock"), &conf.ClassicNoteLock)
+		checkboxOption(i18n.T("Always play a slider's tail sample"), &conf.AlwaysPlayTailSample)
+		checkboxOption(i18n.T("Classic health"), &conf.ClassicHealth)
 
 		difficulty.SetModConfig(m.bld.diff, conf)
 	})
@@ -190,9 +191,9 @@ func (m *modPopup) tryDrawFlashlightSettings() {
 	m.drawSettingsBase(difficulty.Flashlight, func() {
 		conf, _ := difficulty.GetModConfig[difficulty.FlashlightSettings](m.bld.diff)
 
-		sliderFloatResetStep2("Follow delay", 120, &conf.FollowDelay, 120, 1200, 120, "%.f")
-		sliderFloatReset2("Size multiplier", 1, &conf.SizeMultiplier, 0.5, 2, "%.1f")
-		checkboxOption("Combo based size", &conf.ComboBasedSize)
+		sliderFloatResetStep2(i18n.T("Follow delay"), 120, &conf.FollowDelay, 120, 1200, 120, "%.f")
+		sliderFloatReset2(i18n.T("Size multiplier"), 1, &conf.SizeMultiplier, 0.5, 2, "%.1f")
+		checkboxOption(i18n.T("Combo based size"), &conf.ComboBasedSize)
 
 		difficulty.SetModConfig(m.bld.diff, conf)
 	})
@@ -207,12 +208,12 @@ func (m *modPopup) tryDrawDASettings() {
 			arCSMin, vMax = -10, 12
 		}
 
-		sliderFloatReset2("Approach Rate (AR)", m.bld.currentMap.Diff.GetBaseAR(), &conf.ApproachRate, arCSMin, vMax, "%.1f")
-		sliderFloatReset2("Overall Difficulty (OD)", m.bld.currentMap.Diff.GetBaseOD(), &conf.OverallDifficulty, 0, vMax, "%.1f")
-		sliderFloatReset2("Circle Size (CS)", m.bld.currentMap.Diff.GetBaseCS(), &conf.CircleSize, arCSMin, vMax, "%.1f")
-		sliderFloatReset2("Health Drain (HP)", m.bld.currentMap.Diff.GetBaseHP(), &conf.DrainRate, 0, vMax, "%.1f")
+		sliderFloatReset2(i18n.T("Approach Rate (AR)"), m.bld.currentMap.Diff.GetBaseAR(), &conf.ApproachRate, arCSMin, vMax, "%.1f")
+		sliderFloatReset2(i18n.T("Overall Difficulty (OD)"), m.bld.currentMap.Diff.GetBaseOD(), &conf.OverallDifficulty, 0, vMax, "%.1f")
+		sliderFloatReset2(i18n.T("Circle Size (CS)"), m.bld.currentMap.Diff.GetBaseCS(), &conf.CircleSize, arCSMin, vMax, "%.1f")
+		sliderFloatReset2(i18n.T("Health Drain (HP)"), m.bld.currentMap.Diff.GetBaseHP(), &conf.DrainRate, 0, vMax, "%.1f")
 
-		checkboxOption("Extended values", &conf.ExtendedValues)
+		checkboxOption(i18n.T("Extended values"), &conf.ExtendedValues)
 
 		difficulty.SetModConfig(m.bld.diff, conf)
 	})
@@ -224,20 +225,22 @@ var mirrorMap = map[int]string{
 	difficulty.MirrorBoth:       "Both",
 }
 
-var mirrorMapR = map[string]int{
-	"Horizontal": difficulty.MirrorHorizontal,
-	"Vertical":   difficulty.MirrorVertical,
-	"Both":       difficulty.MirrorBoth,
-}
-
 func (m *modPopup) tryDrawMirrorSettings() {
 	m.drawSettingsBase(difficulty.Mirror, func() {
 		conf, _ := difficulty.GetModConfig[difficulty.MirrorSettings](m.bld.diff)
 
-		mMode := mirrorMap[conf.FlipMode]
+		mMode := i18n.T(mirrorMap[conf.FlipMode])
+		opts := []string{i18n.T("Horizontal"), i18n.T("Vertical"), i18n.T("Both")}
 
-		if comboOption("Flip axis", &mMode, []string{"Horizontal", "Vertical", "Both"}) {
-			conf.FlipMode = mirrorMapR[mMode]
+		if comboOption(i18n.T("Flip axis"), &mMode, opts) {
+			switch mMode {
+			case opts[0]:
+				conf.FlipMode = difficulty.MirrorHorizontal
+			case opts[1]:
+				conf.FlipMode = difficulty.MirrorVertical
+			case opts[2]:
+				conf.FlipMode = difficulty.MirrorBoth
+			}
 		}
 
 		difficulty.SetModConfig(m.bld.diff, conf)
@@ -251,7 +254,7 @@ func (m *modPopup) drawSettingsBase(mask difficulty.Modifier, draw func()) {
 		}
 
 		imgui.PushFont(Font, 32)
-		imgui.TextUnformatted((m.bld.diff.Mods & mask).StringFull()[0] + ":")
+		imgui.TextUnformatted(i18n.T((m.bld.diff.Mods&mask).StringFull()[0]) + ":")
 		imgui.PopFont()
 		imgui.WindowDrawList().AddLine(imgui.CursorScreenPos(), imgui.CursorScreenPos().Add(vec2(contentRegionMax().X, 0)), packColor(*imgui.StyleColorVec4(imgui.ColSeparator)))
 
@@ -343,7 +346,7 @@ func (m *modPopup) modCheckbox(mod, required difficulty.Modifier) (ret bool) {
 	if imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled) || imgui.IsItemActive() {
 		imgui.BeginTooltip()
 
-		modTip := mod.StringFull()[0]
+		modTip := i18n.T(mod.StringFull()[0])
 
 		imgui.TextUnformatted(modTip)
 
@@ -351,11 +354,19 @@ func (m *modPopup) modCheckbox(mod, required difficulty.Modifier) (ret bool) {
 		imgui.PushTextWrapPosV(300)
 
 		if !req {
-			imgui.TextUnformatted("Mods required: " + strings.Join(required.StringFull(), ", "))
+			reqNames := required.StringFull()
+			for i, name := range reqNames {
+				reqNames[i] = i18n.T(name)
+			}
+			imgui.TextUnformatted(i18n.T("Mods required: ") + strings.Join(reqNames, ", "))
 		}
 
 		if incompat != difficulty.None {
-			imgui.TextUnformatted("Incompatible with: " + strings.Join(incompat.StringFull2(), ", "))
+			incompatNames := incompat.StringFull2()
+			for i, name := range incompatNames {
+				incompatNames[i] = i18n.T(name)
+			}
+			imgui.TextUnformatted(i18n.T("Incompatible with: ") + strings.Join(incompatNames, ", "))
 		}
 
 		imgui.PopTextWrapPos()

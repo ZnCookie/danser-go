@@ -1,11 +1,11 @@
 package launcher
 
 import (
-	"fmt"
 	"strconv"
 
 	"github.com/AllenDang/cimgui-go/imgui"
 
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/utils"
 )
 
@@ -57,14 +57,14 @@ func (km *knockoutManagerPopup) refreshCount() {
 func (km *knockoutManagerPopup) drawManager() {
 	imgui.PushFont(Font, 20)
 
-	numText := "No replays"
+	numText := i18n.T("No replays selected")
 	if km.countEnabled == 1 {
-		numText = "1 replay"
+		numText = i18n.T("1 replay selected")
 	} else if km.countEnabled > 1 {
-		numText = fmt.Sprintf("%d replays", km.countEnabled)
+		numText = i18n.Tf("%d replays selected", km.countEnabled)
 	}
 
-	imgui.TextUnformatted(numText + " selected")
+	imgui.TextUnformatted(numText)
 
 	imgui.PopFont()
 
@@ -72,14 +72,14 @@ func (km *knockoutManagerPopup) drawManager() {
 		imgui.TableSetupScrollFreeze(0, 1)
 
 		imgui.TableSetupColumnV("", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(0))
-		imgui.TableSetupColumnV("Name", imgui.TableColumnFlagsWidthStretch|imgui.TableColumnFlagsNoSort, 0, imgui.ID(1))
-		imgui.TableSetupColumnV("Score", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(2))
-		imgui.TableSetupColumnV("Mods", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(3))
+		imgui.TableSetupColumnV(i18n.T("Name"), imgui.TableColumnFlagsWidthStretch|imgui.TableColumnFlagsNoSort, 0, imgui.ID(1))
+		imgui.TableSetupColumnV(i18n.T("Score"), imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(2))
+		imgui.TableSetupColumnV(i18n.T("Mods"), imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(3))
 		imgui.TableSetupColumnV("300", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(4))
 		imgui.TableSetupColumnV("100", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(5))
 		imgui.TableSetupColumnV("50", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(6))
-		imgui.TableSetupColumnV("Miss", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(7))
-		imgui.TableSetupColumnV("Combo", imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(8))
+		imgui.TableSetupColumnV(i18n.T("Miss"), imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(7))
+		imgui.TableSetupColumnV(i18n.T("Combo"), imgui.TableColumnFlagsWidthFixed|imgui.TableColumnFlagsNoSort, 0, imgui.ID(8))
 
 		imgui.TableHeadersRow()
 

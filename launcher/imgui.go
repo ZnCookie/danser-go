@@ -93,6 +93,7 @@ func SetupImgui() {
 	//region texture
 
 	Font = addFont("Quicksand-Bold.ttf", false)
+	mergeCJKFont()
 	FontAw = addFont("Font Awesome 6 Free-Solid-900.otf", false)
 
 	//endregion
@@ -143,6 +144,10 @@ func addFont(fileName string, merge bool) *imgui.Font {
 		panic(err)
 	}
 
+	return addFontFromBytes(fontBytes, merge)
+}
+
+func addFontFromBytes(fontBytes []byte, merge bool) *imgui.Font {
 	ftPtr := C.malloc(C.size_t(len(fontBytes)))
 
 	fontPtr := unsafe.Pointer(&fontBytes[0])

@@ -2,6 +2,10 @@
   <img width="500px" src="assets/textures/coinbig.png"/>
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README_zh-CN.md">简体中文</a>
+</p>
+
 # danser-go
 
 [![GitHub release](https://img.shields.io/github/release/wieku/danser-go.svg)](https://github.com/Wieku/danser-go/releases/latest)

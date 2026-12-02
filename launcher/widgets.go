@@ -9,6 +9,7 @@ import (
 	"github.com/AllenDang/cimgui-go/imgui"
 	"golang.org/x/exp/constraints"
 
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/math/mutils"
 )
@@ -414,7 +415,7 @@ func searchBox(label string, searchString *string) (ok bool) {
 	imgui.PushStyleColorVec4(imgui.ColFrameBgActive, vec4(0.1, 0.1, 0.1, 1))
 	imgui.PushStyleColorVec4(imgui.ColFrameBgHovered, vec4(0.1, 0.1, 0.1, 1))
 
-	ok = imgui.InputTextWithHint(label, "Search", searchString, imgui.InputTextFlagsNone, nil)
+	ok = imgui.InputTextWithHint(label, i18n.T("Search"), searchString, imgui.InputTextFlagsNone, nil)
 
 	imgui.PopStyleColor()
 	imgui.PopStyleColor()

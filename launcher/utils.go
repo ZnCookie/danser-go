@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/AllenDang/cimgui-go/imgui"
 	"github.com/sqweek/dialog"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/utils"
 	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/platform"
@@ -29,7 +30,7 @@ func showMessage(typ messageType, format string, args ...any) bool {
 		dialog.Message(message).Info()
 	case mError:
 		if urlIndex := strings.Index(message, "http"); urlIndex > -1 {
-			if dialog.Message(message + "\n\nDo you want to go there?").ErrorYesNo() {
+			if dialog.Message(message + i18n.T("\n\nDo you want to go there?")).ErrorYesNo() {
 				url := message[urlIndex:]
 				platform.OpenURL(url)
 				return true
@@ -50,16 +51,16 @@ func checkForUpdates(pingUpToDate bool) {
 	switch status {
 	case utils.Ignored, utils.UpToDate:
 		if pingUpToDate {
-			showMessage(mInfo, "You're using the newest version of danser.")
+			showMessage(mInfo, i18n.T("You're using the newest version of danser."))
 		}
 	case utils.Failed:
-		showMessage(mError, "Can't get version from GitHub:", err)
+		showMessage(mError, i18n.T("Can't get version from GitHub: %v"), err)
 	case utils.Snapshot:
-		if showMessage(mQuestion, "You're using a snapshot version of danser.\nFor newer version of snapshots please visit the official danser discord server at: %s\n\nDo you want to go there?", url) {
+		if showMessage(mQuestion, i18n.T("You're using a snapshot version of danser.\nFor newer version of snapshots please visit the official danser discord server at: %s\n\nDo you want to go there?"), url) {
 			platform.OpenURL(url)
 		}
 	case utils.UpdateAvailable:
-		if showMessage(mQuestion, "You're using an older version of danser.\nYou can download a newer version here: %s\n\nDo you want to go there?", url) {
+		if showMessage(mQuestion, i18n.T("You're using an older version of danser.\nYou can download a newer version here: %s\n\nDo you want to go there?"), url) {
 			platform.OpenURL(url)
 		}
 	}

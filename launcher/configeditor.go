@@ -16,6 +16,7 @@ import (
 	"github.com/AllenDang/cimgui-go/imgui"
 	"github.com/sqweek/dialog"
 
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/osuapi"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/env"
@@ -208,15 +209,15 @@ func (editor *settingsEditor) drawEditor() {
 	if currentRunning {
 		centerTable("tabdanser is running", -1, func() {
 			imgui.AlignTextToFramePadding()
-			imgui.TextUnformatted("Danser is running! Click")
+			imgui.TextUnformatted(i18n.T("Danser is running! Click"))
 			imgui.SameLine()
-			if imgui.Button("Apply##drunning") {
+			if imgui.Button(i18n.T("Apply") + "##drunning") {
 				if editor.saveListener != nil {
 					editor.saveListener()
 				}
 			}
 			imgui.SameLine()
-			imgui.TextUnformatted("to see changes.")
+			imgui.TextUnformatted(i18n.T("to see changes."))
 		})
 	}
 
@@ -261,7 +262,7 @@ func (editor *settingsEditor) buildSearchCache(path string, u reflect.Value, sea
 
 		sPath := path + "." + label
 
-		match := omitSearch || strings.Contains(strings.ToLower(label), search)
+		match := omitSearch || strings.Contains(strings.ToLower(label), search) || strings.Contains(strings.ToLower(i18n.SettingLabel(label)), search)
 
 		if field.Type().Kind() == reflect.Pointer && (field.CanInterface() || def.Field(i).Anonymous) && !field.IsNil() && !field.Type().AssignableTo(reflect.TypeFor[*settings.HSV]()) {
 			sub := editor.buildSearchCache(sPath, field, search, match)
@@ -335,7 +336,7 @@ func (editor *settingsEditor) buildNavigationFor(u any) {
 			if imgui.IsItemHovered() {
 				imgui.PushFont(Font, 24)
 				imgui.BeginTooltip()
-				setTooltip(label)
+				setTooltip(i18n.SettingLabel(label))
 				imgui.EndTooltip()
 				imgui.PopFont()
 			}
@@ -412,7 +413,7 @@ func (editor *settingsEditor) buildMainSection(jsonPath, sPath, name string, u r
 	posLocal := imgui.CursorPos()
 
 	imgui.PushFont(Font, 48)
-	imgui.TextUnformatted(name)
+	imgui.TextUnformatted(i18n.SettingLabel(name))
 
 	imgui.PopFont()
 	imgui.Separator()
@@ -426,7 +427,7 @@ func (editor *settingsEditor) buildMainSection(jsonPath, sPath, name string, u r
 
 	if jsonPath == "##Credentials" {
 		centerTable("authbutton", -1, func() {
-			if imgui.Button("Reset Tokens##auth") {
+			if imgui.Button(i18n.T("Reset Tokens") + "##auth") {
 				settings.Credentails.AccessToken = ""
 				settings.Credentails.RefreshToken = ""
 				settings.Credentails.Expiry = time.Unix(0, 0)
@@ -435,14 +436,14 @@ func (editor *settingsEditor) buildMainSection(jsonPath, sPath, name string, u r
 			imgui.SameLine()
 
 			if settings.Credentails.AuthType == "AuthorizationCode" {
-				if imgui.Button("Copy callback URL##auth") {
+				if imgui.Button(i18n.T("Copy callback URL") + "##auth") {
 					gcontext.AddToClipboard("http://localhost:" + strconv.Itoa(settings.Credentails.CallbackPort))
 				}
 
 				imgui.SameLine()
 			}
 
-			if imgui.Button("Authorize##auth") {
+			if imgui.Button(i18n.T("Authorize") + "##auth") {
 				osuapi.Authorize(func(result osuapi.AuthResult, message string) {
 					goroutines.RunOS(func() {
 						switch result {
@@ -457,7 +458,7 @@ func (editor *settingsEditor) buildMainSection(jsonPath, sPath, name string, u r
 
 			imgui.SameLine()
 
-			if imgui.Button("Help##auth") {
+			if imgui.Button(i18n.T("Help") + "##auth") {
 				platform.OpenURL("https://github.com/Wieku/danser-go/wiki/APIv2-Tutorial")
 			}
 		})
@@ -484,7 +485,7 @@ func (editor *settingsEditor) subSectionTempl(name string, jsonPath string, d re
 	imgui.BeginGroup()
 
 	imgui.PushFont(Font, 24)
-	imgui.TextUnformatted(strings.ToUpper(name))
+	imgui.TextUnformatted(strings.ToUpper(i18n.SettingLabel(name)))
 
 	if tVal, ok := d.Tag.Lookup("wiki"); ok {
 		spl := strings.Split(tVal, "|")
@@ -506,7 +507,7 @@ func (editor *settingsEditor) subSectionTempl(name string, jsonPath string, d re
 
 			imgui.PushFont(Font, 20)
 
-			if imgui.Button(spl[0] + "##wikiBtn" + jsonPath) {
+			if imgui.Button(i18n.SettingDialog(spl[0]) + "##wikiBtn" + jsonPath) {
 				platform.OpenURL(spl[1])
 			}
 
@@ -927,7 +928,7 @@ func (editor *settingsEditor) buildVector(jsonPath1, jsonPath2 string, d reflect
 
 				optionLabel := fmt.Sprintf("%dx%d", cL, cR)
 				if len(splt) > 1 {
-					optionLabel = splt[1]
+					optionLabel = i18n.SettingCombo(splt[1])
 				}
 
 				values = append(values, [2]int{cL, cR})
@@ -1041,14 +1042,15 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 				imgui.SetNextWindowFocus()
 
 				popupSmall("KeyChange"+jsonPath, &editor.keyChangeOpened, true, 0, 0, func() {
-					width := imgui.CalcTextSizeV("Click outside this box to cancel", false, 0).X + 30
+					cancelText := i18n.T("Click outside this box to cancel")
+					width := imgui.CalcTextSizeV(cancelText, false, 0).X + 30
 
 					centerTable("KeyChange1"+jsonPath, width, func() {
-						imgui.TextUnformatted("Press any key...")
+						imgui.TextUnformatted(i18n.T("Press any key..."))
 					})
 
 					centerTable("KeyChange2"+jsonPath, width, func() {
-						imgui.TextUnformatted("Click outside this box to cancel")
+						imgui.TextUnformatted(cancelText)
 					})
 				})
 
@@ -1073,7 +1075,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 
 				imgui.TableNextColumn()
 
-				if imgui.Button("Browse" + jsonPath) {
+				if imgui.Button(i18n.T("Browse") + jsonPath) {
 					dir := getAbsPath(base)
 
 					if strings.TrimSpace(base) != "" && okF {
@@ -1088,10 +1090,10 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					var err error
 
 					if okP {
-						p, err = dialog.Directory().Title(pDesc).SetStartDir(dir).Browse()
+						p, err = dialog.Directory().Title(i18n.SettingDialog(pDesc)).SetStartDir(dir).Browse()
 					} else {
 						spl := strings.Split(d.Tag.Get("filter"), "|")
-						p, err = dialog.File().Title(fDesc).Filter(spl[0], strings.Split(spl[1], ",")...).SetStartDir(dir).Load()
+						p, err = dialog.File().Title(i18n.SettingDialog(fDesc)).Filter(i18n.SettingDialog(spl[0]), strings.Split(spl[1], ",")...).SetStartDir(dir).Load()
 					}
 
 					if err == nil {
@@ -1127,6 +1129,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 				if len(splt) > 1 {
 					optionLabel = splt[1]
 				}
+				optionLabel = i18n.SettingCombo(optionLabel)
 
 				values = append(values, splt[0])
 				labels = append(labels, optionLabel)
@@ -1169,7 +1172,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					search := strings.ToLower(cSearch)
 
 					for i, s := range labels {
-						if cSearch == "" || strings.Contains(strings.ToLower(s), search) {
+						if cSearch == "" || strings.Contains(strings.ToLower(s), search) || strings.Contains(strings.ToLower(values[i]), search) {
 							searchResults = append(searchResults, s)
 							searchValues = append(searchValues, values[i])
 						}
@@ -1240,12 +1243,15 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 
 				imgui.TableNextColumn()
 
-				tx := "Show"
+				showText := i18n.T("Show")
+				hideText := i18n.T("Hide")
+				tx := showText
 				if show {
-					tx = "Hide"
+					tx = hideText
 				}
 
-				if imgui.ButtonV(tx+jsonPath, vec2(imgui.CalcTextSizeV("Show", false, 0).X+imgui.CurrentStyle().FramePadding().X*2, 0)) {
+				btnWidth := max(imgui.CalcTextSizeV(showText, false, 0).X, imgui.CalcTextSizeV(hideText, false, 0).X) + imgui.CurrentStyle().FramePadding().X*2
+				if imgui.ButtonV(tx+jsonPath, vec2(btnWidth, 0)) {
 					editor.pwShowHide[jsonPath] = !editor.pwShowHide[jsonPath]
 				}
 
@@ -1293,7 +1299,7 @@ func (editor *settingsEditor) buildInt(jsonPath string, f reflect.Value, d refle
 
 				optionLabel := fmt.Sprintf(format, c)
 				if len(splt) > 1 {
-					optionLabel = splt[1]
+					optionLabel = i18n.SettingCombo(splt[1])
 				}
 
 				values = append(values, c)
@@ -1331,7 +1337,7 @@ func (editor *settingsEditor) buildInt(jsonPath string, f reflect.Value, d refle
 					}
 
 					imgui.AlignTextToFramePadding()
-					imgui.TextUnformatted("Custom:")
+					imgui.TextUnformatted(i18n.T("Custom:"))
 
 					imgui.SameLine()
 
@@ -1469,13 +1475,14 @@ func (editor *settingsEditor) drawComponent(jsonPath, label string, long, checkb
 
 		tooltip, hasTooltip := d.Tag.Lookup("tooltip")
 
+		displayLabel := i18n.SettingLabel(label)
 		if hasTooltip {
-			label = "(!) " + label
+			displayLabel = "(!) " + displayLabel
 		}
 
 		imgui.BeginGroup()
 		imgui.AlignTextToFramePadding()
-		imgui.TextUnformatted(label)
+		imgui.TextUnformatted(displayLabel)
 		imgui.EndGroup()
 
 		if imgui.IsItemHovered() {
@@ -1496,7 +1503,7 @@ func (editor *settingsEditor) drawComponent(jsonPath, label string, long, checkb
 						tTip += "\n\n"
 					}
 
-					tTip += tooltip
+					tTip += i18n.SettingTooltip(tooltip)
 				}
 
 				imgui.PushTextWrapPosV(400)
@@ -1549,9 +1556,9 @@ func (editor *settingsEditor) unlockLive(plural bool) {
 		imgui.BeginTooltip()
 
 		if plural {
-			imgui.TextUnformatted("These options can't be edited while danser is running.")
+			imgui.TextUnformatted(i18n.T("These options can't be edited while danser is running."))
 		} else {
-			imgui.TextUnformatted("This option can't be edited while danser is running.")
+			imgui.TextUnformatted(i18n.T("This option can't be edited while danser is running."))
 		}
 
 		imgui.EndTooltip()

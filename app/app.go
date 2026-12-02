@@ -26,6 +26,7 @@ import (
 	"github.com/wieku/danser-go/app/database"
 	"github.com/wieku/danser-go/app/discord"
 	"github.com/wieku/danser-go/app/ffmpeg"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/app/states"
 	"github.com/wieku/danser-go/app/utils"
@@ -88,80 +89,96 @@ func run() {
 	}()
 
 	goroutines.CallMain(func() {
-		id := flag.Int64("id", -1, "Specify the beatmap id. Overrides other beatmap search flags")
+		// Pre-scan -lang flag so -h / --help uses the requested language immediately
+		for i := 1; i < len(os.Args); i++ {
+			arg := os.Args[i]
+			if strings.HasPrefix(arg, "-lang=") {
+				i18n.SetLanguage(strings.TrimPrefix(arg, "-lang="))
+			} else if strings.HasPrefix(arg, "--lang=") {
+				i18n.SetLanguage(strings.TrimPrefix(arg, "--lang="))
+			} else if (arg == "-lang" || arg == "--lang") && i+1 < len(os.Args) {
+				i18n.SetLanguage(os.Args[i+1])
+			}
+		}
 
-		md5 := flag.String("md5", "", "Specify the beatmap md5 hash. Overrides other beatmap search flags")
+		lang := flag.String("lang", i18n.GetConfiguredLanguage(), i18n.T("Specify display language (auto, en, zh-CN)"))
 
-		artist := flag.String("artist", "", artistDesc)
-		flag.StringVar(artist, "a", "", artistDesc+shorthand)
+		id := flag.Int64("id", -1, i18n.T("Specify the beatmap id. Overrides other beatmap search flags"))
 
-		title := flag.String("title", "", titleDesc)
-		flag.StringVar(title, "t", "", titleDesc+shorthand)
+		md5 := flag.String("md5", "", i18n.T("Specify the beatmap md5 hash. Overrides other beatmap search flags"))
 
-		difficulty := flag.String("difficulty", "", difficultyDesc)
-		flag.StringVar(difficulty, "d", "", difficultyDesc+shorthand)
+		artist := flag.String("artist", "", i18n.T(artistDesc))
+		flag.StringVar(artist, "a", "", i18n.T(artistDesc)+i18n.T(shorthand))
 
-		creator := flag.String("creator", "", creatorDesc)
-		flag.StringVar(creator, "c", "", creatorDesc+shorthand)
+		title := flag.String("title", "", i18n.T(titleDesc))
+		flag.StringVar(title, "t", "", i18n.T(titleDesc)+i18n.T(shorthand))
 
-		settingsVersion := flag.String("settings", "", "Specify settings version, -settings=b/abc means that settings/b/abc.json will be loaded. \"Credentials\"")
-		cursors := flag.Int("cursors", 1, "How many repeated cursors should be visible, recommended 2 for mirror, 8 for mandala")
-		tag := flag.Int("tag", 1, "How many cursors should be \"playing\" specific map. 2 means that 1st cursor clicks the 1st object, 2nd clicks 2nd object, 1st clicks 3rd and so on")
+		difficulty := flag.String("difficulty", "", i18n.T(difficultyDesc))
+		flag.StringVar(difficulty, "d", "", i18n.T(difficultyDesc)+i18n.T(shorthand))
 
-		knockout := flag.Bool("knockout", false, "Use (classic) knockout feature. Replays are sourced from \"replays/{a}\" where {a} is an md5 hash of .osu file. Danser automatically organizes replay files put directly in \"replays\", using maps' md5s provided by the replay files.")
-		knockout2 := flag.String("knockout2", "", "Use (new) knockout feature, JSON list of paths to compatible replay files has to be provided. \"Knockout.ExcludeMods\" and \"Knockout.MaxPlayers\" options are ignored, they have to be filtered beforehand.")
+		creator := flag.String("creator", "", i18n.T(creatorDesc))
+		flag.StringVar(creator, "c", "", i18n.T(creatorDesc)+i18n.T(shorthand))
 
-		speed := flag.Float64("speed", 1.0, "Specify music's speed, set to 1.5 to have DoubleTime mod experience")
-		pitch := flag.Float64("pitch", 1.0, "Specify music's pitch, set to 1.5 with -speed=1.5 to have Nightcore mod experience")
-		debug := flag.Bool("debug", false, "Show info about map and rendering engine, overrides Graphics.ShowFPS setting. Ignored in record/screenshot modes.")
+		settingsVersion := flag.String("settings", "", i18n.T("Specify settings version, -settings=b/abc means that settings/b/abc.json will be loaded. \"Credentials\""))
+		cursors := flag.Int("cursors", 1, i18n.T("How many repeated cursors should be visible, recommended 2 for mirror, 8 for mandala"))
+		tag := flag.Int("tag", 1, i18n.T("How many cursors should be \"playing\" specific map. 2 means that 1st cursor clicks the 1st object, 2nd clicks 2nd object, 1st clicks 3rd and so on"))
 
-		gldebug := flag.Bool("gldebug", false, "Turns on OpenGL debug logging, may reduce performance heavily")
+		knockout := flag.Bool("knockout", false, i18n.T("Use (classic) knockout feature. Replays are sourced from \"replays/{a}\" where {a} is an md5 hash of .osu file. Danser automatically organizes replay files put directly in \"replays\", using maps' md5s provided by the replay files."))
+		knockout2 := flag.String("knockout2", "", i18n.T("Use (new) knockout feature, JSON list of paths to compatible replay files has to be provided. \"Knockout.ExcludeMods\" and \"Knockout.MaxPlayers\" options are ignored, they have to be filtered beforehand."))
 
-		play := flag.Bool("play", false, "Practice playing osu!standard maps")
-		start := flag.Float64("start", 0, "Start at the given time in seconds")
-		end := flag.Float64("end", math.Inf(1), "End at the given time in seconds")
+		speed := flag.Float64("speed", 1.0, i18n.T("Specify music's speed, set to 1.5 to have DoubleTime mod experience"))
+		pitch := flag.Float64("pitch", 1.0, i18n.T("Specify music's pitch, set to 1.5 with -speed=1.5 to have Nightcore mod experience"))
+		debug := flag.Bool("debug", false, i18n.T("Show info about map and rendering engine, overrides Graphics.ShowFPS setting. Ignored in record/screenshot modes."))
 
-		skip := flag.Bool("skip", false, "Skip straight to map's drain time")
+		gldebug := flag.Bool("gldebug", false, i18n.T("Turns on OpenGL debug logging, may reduce performance heavily"))
 
-		quickstart := flag.Bool("quickstart", false, "Sets -skip flag, sets LeadInTime and LeadInHold settings temporarily to 0")
+		play := flag.Bool("play", false, i18n.T("Practice playing osu!standard maps"))
+		start := flag.Float64("start", 0, i18n.T("Start at the given time in seconds"))
+		end := flag.Float64("end", math.Inf(1), i18n.T("End at the given time in seconds"))
 
-		record := flag.Bool("record", false, "Records a video")
-		out := flag.String("out", "", "If -ss flag is used, sets the name of screenshot, extension is PNG. If not, it overrides -record flag, specifies the name of recorded video file, extension is managed by settings")
-		ss := flag.Float64("ss", math.NaN(), "Screenshot mode. Snap single frame from danser at given time in seconds. Specify the name of file by -out, resolution is managed by Recording settings")
+		skip := flag.Bool("skip", false, i18n.T("Skip straight to map's drain time"))
 
-		mods := flag.String("mods", "", "Specify beatmap/play mods")
-		mods2 := flag.String("mods2", "", "Specify beatmap/play mods, lazer style")
+		quickstart := flag.Bool("quickstart", false, i18n.T("Sets -skip flag, sets LeadInTime and LeadInHold settings temporarily to 0"))
 
-		replay := flag.String("replay", "", replayDesc)
-		flag.StringVar(replay, "r", "", replayDesc+shorthand)
+		record := flag.Bool("record", false, i18n.T("Records a video"))
+		out := flag.String("out", "", i18n.T("If -ss flag is used, sets the name of screenshot, extension is PNG. If not, it overrides -record flag, specifies the name of recorded video file, extension is managed by settings"))
+		ss := flag.Float64("ss", math.NaN(), i18n.T("Screenshot mode. Snap single frame from danser at given time in seconds. Specify the name of file by -out, resolution is managed by Recording settings"))
 
-		skin := flag.String("skin", "", "Replace Skin.CurrentSkin setting temporarily")
+		mods := flag.String("mods", "", i18n.T("Specify beatmap/play mods"))
+		mods2 := flag.String("mods2", "", i18n.T("Specify beatmap/play mods, lazer style"))
 
-		noDbCheck := flag.Bool("nodbcheck", false, "Don't validate the database and only import new beatmap sets if there are any. Useful for slow drives.")
-		noUpdCheck := flag.Bool("noupdatecheck", strings.HasPrefix(env.LibDir(), "/usr/lib/"), "Don't check for updates. Speeds up startup if older version of danser is needed for various reasons. Has no effect if danser is running as a linux package")
+		replay := flag.String("replay", "", i18n.T(replayDesc))
+		flag.StringVar(replay, "r", "", i18n.T(replayDesc)+i18n.T(shorthand))
 
-		ar := flag.Float64("ar", math.NaN(), "Modify map's AR, only in cursordance/play modes")
-		od := flag.Float64("od", math.NaN(), "Modify map's OD, only in cursordance/play modes")
-		cs := flag.Float64("cs", math.NaN(), "Modify map's CS, only in cursordance/play modes")
-		hp := flag.Float64("hp", math.NaN(), "Modify map's HP, only in cursordance/play modes")
+		skin := flag.String("skin", "", i18n.T("Replace Skin.CurrentSkin setting temporarily"))
 
-		offset := flag.Int("offset", 0, "Specify local audio offset in ms. Applies to recordings, unlike 'Audio.Offset'. Inverted compared to stable's local offset.")
+		noDbCheck := flag.Bool("nodbcheck", false, i18n.T("Don't validate the database and only import new beatmap sets if there are any. Useful for slow drives."))
+		noUpdCheck := flag.Bool("noupdatecheck", strings.HasPrefix(env.LibDir(), "/usr/lib/"), i18n.T("Don't check for updates. Speeds up startup if older version of danser is needed for various reasons. Has no effect if danser is running as a linux package"))
 
-		flag.BoolVar(&preciseProgress, "preciseprogress", false, "Show rendering progress in 1% increments")
+		ar := flag.Float64("ar", math.NaN(), i18n.T("Modify map's AR, only in cursordance/play modes"))
+		od := flag.Float64("od", math.NaN(), i18n.T("Modify map's OD, only in cursordance/play modes"))
+		cs := flag.Float64("cs", math.NaN(), i18n.T("Modify map's CS, only in cursordance/play modes"))
+		hp := flag.Float64("hp", math.NaN(), i18n.T("Modify map's HP, only in cursordance/play modes"))
 
-		sPatch := flag.String("sPatch", "", "Patches the currently loaded settings")
+		offset := flag.Int("offset", 0, i18n.T("Specify local audio offset in ms. Applies to recordings, unlike 'Audio.Offset'. Inverted compared to stable's local offset."))
+
+		flag.BoolVar(&preciseProgress, "preciseprogress", false, i18n.T("Show rendering progress in 1% increments"))
+
+		sPatch := flag.String("sPatch", "", i18n.T("Patches the currently loaded settings"))
 
 		flag.Parse()
 
+		i18n.SetLanguage(*lang)
+
 		if *mods != "" && *mods2 != "" {
-			panic("You can't specify classic and lazer mods at the same time")
+			panic(i18n.T("You can't specify classic and lazer mods at the same time"))
 		}
 
 		var knockoutReplays []string
 
 		if *knockout2 != "" {
 			if err := json.Unmarshal([]byte(*knockout2), &knockoutReplays); err != nil {
-				panic(fmt.Sprintf("Failed to parse replay list: %s", err))
+				panic(i18n.Tf("Failed to parse replay list: %s", err))
 			}
 
 			*knockout = true
@@ -183,17 +200,17 @@ func run() {
 		screenshotTime = *ss
 
 		if *record && *play {
-			panic("Incompatible flags selected: -record, -play")
+			panic(i18n.T("Incompatible flags selected: -record, -play"))
 		} else if *replay != "" && *play {
-			panic("Incompatible flags selected: -replay, -play")
+			panic(i18n.T("Incompatible flags selected: -replay, -play"))
 		} else if *knockout && *play {
-			panic("Incompatible flags selected: -knockout, -play")
+			panic(i18n.T("Incompatible flags selected: -knockout, -play"))
 		} else if *replay != "" && *knockout {
-			panic("Incompatible flags selected: -replay, -knockout")
+			panic(i18n.T("Incompatible flags selected: -replay, -knockout"))
 		} else if screenshotMode && *play {
-			panic("Incompatible flags selected: -ss, -play")
+			panic(i18n.T("Incompatible flags selected: -ss, -play"))
 		} else if screenshotMode && recordMode {
-			panic("Incompatible flags selected: -ss, -record")
+			panic(i18n.T("Incompatible flags selected: -ss, -record"))
 		}
 
 		modsParsed := difficulty2.ParseMods(*mods)
@@ -211,11 +228,11 @@ func run() {
 			}
 
 			if rp.PlayMode != 0 {
-				panic("Modes other than osu!standard are not supported")
+				panic(i18n.T("Modes other than osu!standard are not supported"))
 			}
 
 			if rp.ReplayData == nil || len(rp.ReplayData) < 2 {
-				panic("Replay is missing input data")
+				panic(i18n.T("Replay is missing input data"))
 			}
 
 			*md5 = rp.BeatmapMD5
