@@ -521,25 +521,25 @@ func (m *songSelectPopup) showMapTooltip(bMap *beatmap.BeatMap) {
 			textColumn(fmt.Sprintf(text2, args...))
 		}
 
-		tRow(i18n.T("Stars: "), sR)
+		tRow(i18n.T("Stars: "), "%s", sR)
 		tRow("", "")
 
 		tRow(i18n.T("Objects: "), "%d", bMap.Circles+bMap.Sliders+bMap.Spinners)
-		tRow("AR: ", mutils.FormatWOZeros(bMap.Diff.GetAR(), 2))
+		tRow("AR: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetAR(), 2))
 
 		tRow(i18n.T("Circles: "), "%d", bMap.Circles)
-		tRow("OD: ", mutils.FormatWOZeros(bMap.Diff.GetOD(), 2))
+		tRow("OD: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetOD(), 2))
 
 		tRow(i18n.T("Sliders: "), "%d", bMap.Sliders)
-		tRow("CS: ", mutils.FormatWOZeros(bMap.Diff.GetCS(), 2))
+		tRow("CS: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetCS(), 2))
 
 		tRow(i18n.T("Spinners: "), "%d", bMap.Spinners)
-		tRow("HP: ", mutils.FormatWOZeros(bMap.Diff.GetHP(), 2))
+		tRow("HP: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetHP(), 2))
 
-		tRow(i18n.T("BPM: "), bpm)
+		tRow(i18n.T("BPM: "), "%s", bpm)
 		tRow("", "")
 
-		tRow(i18n.T("Length: "), util.FormatSeconds(bMap.Length/1000))
+		tRow(i18n.T("Length: "), "%s", util.FormatSeconds(bMap.Length/1000))
 		tRow("", "")
 
 		imgui.EndTable()

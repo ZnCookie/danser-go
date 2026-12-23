@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // GetLatestVersionFromGitHub makes a request to GitHub and returns url and tag of the latest version found
@@ -17,19 +18,16 @@ func GetLatestVersionFromGitHub() (url string, tag string, err error) {
 		return "", "", err
 	}
 
-	client := new(http.Client)
+	client := &http.Client{Timeout: 10 * time.Second}
 	response, err := client.Do(request)
-
-	if err != nil || response.StatusCode != 200 {
+	if err != nil {
 		return "", "", err
 	}
+	defer response.Body.Close()
 
-	defer func() {
-		err := response.Body.Close()
-		if err != nil {
-			panic(err)
-		}
-	}()
+	if response.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("HTTP %d", response.StatusCode)
+	}
 
 	var data struct {
 		URL string `json:"html_url"`
@@ -44,29 +42,51 @@ func GetLatestVersionFromGitHub() (url string, tag string, err error) {
 	return data.URL, data.Tag, nil
 }
 
-// TransformVersion transfers version to a more comparable format.
+// parseVersion converts a version string into a comparable uint64 without panicking.
 //   - 0.6.7 becomes 600079999
 //   - 0.6.7-s(napshot)12 becomes 600070012
 //   - 1.0.0 becomes 1000000009999
-func TransformVersion(version string) uint64 {
-	currentSplit := strings.Split(version, "-")
+func parseVersion(version string) (uint64, error) {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if v == "" {
+		return 0, fmt.Errorf("empty version string")
+	}
+
+	currentSplit := strings.Split(v, "-")
 	splitDots := strings.Split(strings.TrimSuffix(currentSplit[0], "b"), ".")
 
 	for i, s := range splitDots {
+		if _, err := strconv.ParseUint(s, 10, 16); err != nil {
+			return 0, fmt.Errorf("invalid version segment %q in %q: %w", s, version, err)
+		}
 		splitDots[i] = fmt.Sprintf("%04s", s)
 	}
 
 	snapshot := "9999"
 	if len(currentSplit) > 1 && !strings.HasPrefix(currentSplit[1], "dev") {
-		snapshot = fmt.Sprintf("%04s", strings.TrimPrefix(strings.TrimPrefix(currentSplit[1], "s"), "napshot"))
+		snapStr := strings.TrimPrefix(strings.TrimPrefix(currentSplit[1], "s"), "napshot")
+		if snapStr != "" {
+			if _, err := strconv.ParseUint(snapStr, 10, 16); err == nil {
+				snapshot = fmt.Sprintf("%04s", snapStr)
+			}
+		}
 	}
 
 	versionInt, err := strconv.ParseUint(strings.Join(splitDots, "")+snapshot, 10, 64)
 	if err != nil {
-		panic(err)
+		return 0, err
 	}
 
-	return versionInt
+	return versionInt, nil
+}
+
+func TransformVersion(version string) uint64 {
+	v, err := parseVersion(version)
+	if err != nil {
+		return 0
+	}
+
+	return v
 }
 
 type UpdateStatus int
@@ -91,8 +111,15 @@ func CheckForUpdate() (UpdateStatus, string, error) {
 		return Failed, "", err
 	}
 
-	githubVersion := TransformVersion(tag)
-	exeVersion := TransformVersion(build.VERSION)
+	githubVersion, err := parseVersion(tag)
+	if err != nil {
+		return Failed, "", err
+	}
+
+	exeVersion, err := parseVersion(build.VERSION)
+	if err != nil {
+		return Failed, "", err
+	}
 
 	if exeVersion >= githubVersion {
 		if strings.Contains(build.VERSION, "snapshot") {

@@ -33,7 +33,6 @@ import (
 	"github.com/wieku/danser-go/build"
 	"github.com/wieku/danser-go/framework/assets"
 	"github.com/wieku/danser-go/framework/bass"
-	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/frame"
 	"github.com/wieku/danser-go/framework/goroutines"
 	batch2 "github.com/wieku/danser-go/framework/graphics/batch"
@@ -153,7 +152,7 @@ func run() {
 		skin := flag.String("skin", "", i18n.T("Replace Skin.CurrentSkin setting temporarily"))
 
 		noDbCheck := flag.Bool("nodbcheck", false, i18n.T("Don't validate the database and only import new beatmap sets if there are any. Useful for slow drives."))
-		noUpdCheck := flag.Bool("noupdatecheck", strings.HasPrefix(env.LibDir(), "/usr/lib/"), i18n.T("Don't check for updates. Speeds up startup if older version of danser is needed for various reasons. Has no effect if danser is running as a linux package"))
+		noUpdCheck := flag.Bool("noupdatecheck", true, i18n.T("Don't check for updates. Speeds up startup if older version of danser is needed for various reasons. Has no effect if danser is running as a linux package"))
 
 		ar := flag.Float64("ar", math.NaN(), i18n.T("Modify map's AR, only in cursordance/play modes"))
 		od := flag.Float64("od", math.NaN(), i18n.T("Modify map's OD, only in cursordance/play modes"))

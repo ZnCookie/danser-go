@@ -27,19 +27,19 @@ func showMessage(typ messageType, format string, args ...any) bool {
 
 	switch typ {
 	case mInfo:
-		dialog.Message(message).Info()
+		dialog.Message("%s", message).Info()
 	case mError:
 		if urlIndex := strings.Index(message, "http"); urlIndex > -1 {
-			if dialog.Message(message + i18n.T("\n\nDo you want to go there?")).ErrorYesNo() {
+			if dialog.Message("%s", message+i18n.T("\n\nDo you want to go there?")).ErrorYesNo() {
 				url := message[urlIndex:]
 				platform.OpenURL(url)
 				return true
 			}
 		} else {
-			dialog.Message(message).Error()
+			dialog.Message("%s", message).Error()
 		}
 	case mQuestion:
-		return dialog.Message(message).YesNo()
+		return dialog.Message("%s", message).YesNo()
 	}
 
 	return false
@@ -51,7 +51,7 @@ func checkForUpdates(pingUpToDate bool) {
 	switch status {
 	case utils.Ignored, utils.UpToDate:
 		if pingUpToDate {
-			showMessage(mInfo, i18n.T("You're using the newest version of danser."))
+			showMessage(mInfo, "%s", i18n.T("You're using the newest version of danser."))
 		}
 	case utils.Failed:
 		showMessage(mError, i18n.T("Can't get version from GitHub: %v"), err)

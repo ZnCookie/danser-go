@@ -148,6 +148,10 @@ func addFont(fileName string, merge bool) *imgui.Font {
 }
 
 func addFontFromBytes(fontBytes []byte, merge bool) *imgui.Font {
+	return addFontFromBytesIndex(fontBytes, merge, 0)
+}
+
+func addFontFromBytesIndex(fontBytes []byte, merge bool, fontNo uint32) *imgui.Font {
 	ftPtr := C.malloc(C.size_t(len(fontBytes)))
 
 	fontPtr := unsafe.Pointer(&fontBytes[0])
@@ -158,6 +162,7 @@ func addFontFromBytes(fontBytes []byte, merge bool) *imgui.Font {
 
 	fc := imgui.NewFontConfig()
 	fc.SetMergeMode(merge)
+	fc.SetFontNo(fontNo)
 	defer fc.Destroy()
 
 	return ImIO.Fonts().AddFontFromMemoryTTFV(uintptr(ftPtr), int32(len(fontBytes)), -1, fc, nil)

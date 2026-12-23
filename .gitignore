@@ -10,6 +10,7 @@
 settings.json
 settings-*
 *.db
+/danser-go
 danser
 danser-launcher
 danser*.exe

@@ -8,8 +8,8 @@
 
 # danser-go
 
-[![GitHub release](https://img.shields.io/github/release/wieku/danser-go.svg)](https://github.com/Wieku/danser-go/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/wieku/danser-go/total?label=Downloads)](https://github.com/Wieku/danser-go/releases)
+[![GitHub release](https://img.shields.io/github/release/ZnCookie/danser-go.svg)](https://github.com/ZnCookie/danser-go/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ZnCookie/danser-go/total?label=Downloads)](https://github.com/ZnCookie/danser-go/releases)
 [![CodeFactor](https://www.codefactor.io/repository/github/wieku/danser-go/badge)](https://www.codefactor.io/repository/github/wieku/danser-go)
 [![Discord server](https://img.shields.io/discord/713705871758065685.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/UTPvbe8)
 
@@ -39,7 +39,7 @@ danser-go 内置完整的**简体中文**与**英文**双语支持：
 
 ## 运行 Danser
 
-你可以从 [Releases](https://github.com/Wieku/danser-go/releases) 页面下载最新的 Windows / Linux 64 位二进制包。
+你可以从 [Releases](https://github.com/ZnCookie/danser-go/releases) 页面下载最新的 Windows / Linux 64 位二进制包（上游英文原版请参阅 [Wieku/danser-go Releases](https://github.com/Wieku/danser-go/releases)）。
 
 解压到目标目录后，可直接运行启动器（`danser` 可执行文件），或在命令行终端中运行 CLI 版本：
 
@@ -83,7 +83,7 @@ danser-cli <参数>
 * `-skin` - 临时覆盖配置文件中的 `Skin.CurrentSkin`
 * `-cs`、`-ar`、`-od`、`-hp` - 覆盖谱面难度参数（支持超出 osu! 常规范围的值）；若在 `-mods2` 中指定了 DA（Difficulty Adjust）则会忽略这些参数
 * `-nodbcheck` - 跳过数据库完整性校验，仅导入新增谱面（适合机械硬盘提速）
-* `-noupdatecheck` - 跳过启动时从 GitHub 检查更新
+* `-noupdatecheck` - 跳过启动时从 GitHub 检查更新（默认已关闭自动更新检查；传入 `-noupdatecheck=false` 可手动开启）
 * `-ss=20.5` - 在指定时间点截取单帧 PNG 截图
 * `-quickstart` - 等同于启用 `-skip` 并将 `LeadInTime` 和 `LeadInHold` 临时设为 0
 * `-offset=20` - 局部音频偏移（单位：毫秒），与 `Audio.Offset` 不同，此项对视频录制同样生效

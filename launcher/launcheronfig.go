@@ -17,7 +17,7 @@ import (
 var launcherConfig = &launcherConf{
 	Profile:          nil,
 	Language:         i18n.LangAuto,
-	CheckForUpdates:  true,
+	CheckForUpdates:  false,
 	ShowFileAfter:    true,
 	PreviewSelected:  true,
 	PreviewVolume:    0.25,

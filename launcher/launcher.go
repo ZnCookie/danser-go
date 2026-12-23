@@ -391,7 +391,7 @@ func (l *launcher) startContext() {
 				gcontext.SetShouldClose(false)
 
 				goroutines.Run(func() {
-					if showMessage(mQuestion, i18n.T("Recording is in progress, do you want to exit?")) {
+					if showMessage(mQuestion, "%s", i18n.T("Recording is in progress, do you want to exit?")) {
 						if l.danserCmd != nil {
 							l.danserCmd.Process.Kill()
 							l.danserCleanup(false)
@@ -775,7 +775,7 @@ func (l *launcher) drawMain() {
 				mapText = i18n.T("Do you want to load new beatmap sets?")
 			}
 
-			reload = showMessage(mQuestion, i18n.T("Changes in osu!'s Song directory have been detected.\n\n")+mapText)
+			reload = showMessage(mQuestion, "%s", i18n.T("Changes in osu!'s Song directory have been detected.\n\n")+mapText)
 		}
 
 		l.beatmapDirUpdated = false
@@ -936,7 +936,7 @@ func (l *launcher) trySelectReplayFromPath(p string) {
 
 	if err != nil {
 		e := []rune(err.Error())
-		showMessage(mError, string(unicode.ToUpper(e[0]))+string(e[1:]))
+		showMessage(mError, "%s", string(unicode.ToUpper(e[0]))+string(e[1:]))
 		return
 	}
 
@@ -985,7 +985,7 @@ func (l *launcher) trySelectReplaysFromPaths(p []string) {
 		}
 
 		if !found {
-			showMessage(mError, i18n.T("Replays use an unknown map. Please download the map beforehand."))
+			showMessage(mError, "%s", i18n.T("Replays use an unknown map. Please download the map beforehand."))
 		} else {
 			var finalReplays []*knockoutReplay
 
@@ -1017,7 +1017,7 @@ func (l *launcher) trySelectReplay(replay *knockoutReplay) {
 		}
 	}
 
-	showMessage(mError, i18n.T("Replay uses an unknown map. Please download the map beforehand."))
+	showMessage(mError, "%s", i18n.T("Replay uses an unknown map. Please download the map beforehand."))
 }
 
 func (l *launcher) newKnockout() {
@@ -1280,7 +1280,7 @@ func (l *launcher) drawLowerPanel() {
 				if dRun {
 					if l.danserCmd != nil {
 						goroutines.Run(func() {
-							res := showMessage(mQuestion, i18n.T("Do you really want to cancel?"))
+							res := showMessage(mQuestion, "%s", i18n.T("Do you really want to cancel?"))
 
 							if res && l.danserCmd != nil {
 								l.danserCmd.Process.Kill()
@@ -1533,7 +1533,7 @@ func (l *launcher) drawConfigPanel() {
 				if imgui.Button(saveLabel+"##newclone") || (!e && (imgui.IsKeyPressedBool(imgui.KeyEnter) || imgui.IsKeyPressedBool(imgui.KeyKeypadEnter))) {
 					_, err := os.Stat(filepath.Join(env.ConfigDir(), l.newCloneName+".json"))
 					if err == nil {
-						showMessage(mError, i18n.T("Config with that name already exists!\nPlease pick a different name"))
+						showMessage(mError, "%s", i18n.T("Config with that name already exists!\nPlease pick a different name"))
 					} else {
 						log.Println("ok")
 						switch l.configManiMode {
@@ -1566,7 +1566,7 @@ func (l *launcher) openCurrentSettingsEditor() {
 		l.currentConfig.Save("", false)
 
 		if !compareDirs(l.currentConfig.General.OsuSongsDir, settings.General.OsuSongsDir) {
-			showMessage(mInfo, i18n.T("This config has different osu! Songs directory.\nRestart the launcher to see updated maps"))
+			showMessage(mInfo, "%s", i18n.T("This config has different osu! Songs directory.\nRestart the launcher to see updated maps"))
 		}
 	}
 
@@ -1614,7 +1614,7 @@ func (l *launcher) cloneConfig(toClone, name string) {
 	cConfig, err := l.loadConfig(toClone)
 
 	if err != nil {
-		showMessage(mError, err.Error())
+		showMessage(mError, "%s", err.Error())
 		return
 	}
 
@@ -1629,7 +1629,7 @@ func (l *launcher) renameConfig(toRename, name string) {
 	cConfig, err := l.loadConfig(toRename)
 
 	if err != nil {
-		showMessage(mError, err.Error())
+		showMessage(mError, "%s", err.Error())
 		return
 	}
 
@@ -1682,7 +1682,7 @@ func (l *launcher) setConfig(s string) {
 		showMessage(mError, i18n.T("Failed to read \"%s\" profile. Error: %s"), s, err)
 	} else {
 		if !compareDirs(eConfig.General.OsuSongsDir, settings.General.OsuSongsDir) {
-			showMessage(mInfo, i18n.T("This config has different osu! Songs directory.\nRestart the launcher to see updated maps"))
+			showMessage(mInfo, "%s", i18n.T("This config has different osu! Songs directory.\nRestart the launcher to see updated maps"))
 		}
 
 		l.bld.config = s
