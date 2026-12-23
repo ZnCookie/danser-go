@@ -176,7 +176,7 @@ func drawLauncherConfig() {
 
 	if imgui.BeginTableV("languagetable", 2, 0, vec2(-1, 0), -1) {
 		imgui.TableSetupColumnV("languagetable1", imgui.TableColumnFlagsWidthStretch, 0, imgui.ID(0))
-		imgui.TableSetupColumnV("languagetable2", imgui.TableColumnFlagsWidthFixed, 180, imgui.ID(1))
+		imgui.TableSetupColumnV("languagetable2", imgui.TableColumnFlagsWidthFixed, 200, imgui.ID(1))
 
 		imgui.TableNextColumn()
 		imgui.AlignTextToFramePadding()

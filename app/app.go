@@ -263,7 +263,7 @@ func run() {
 			var mods2I []rplpa.ModInfo
 
 			if err := json.Unmarshal([]byte(*mods2), &mods2I); err != nil {
-				panic(fmt.Sprintf("Failed to parse replay list: %s", err))
+				panic(i18n.Tf("Failed to parse mods2 list: %s", err))
 			}
 
 			modsNew = mods2I
@@ -276,7 +276,11 @@ func run() {
 		}
 
 		if incompatibleMods := modsParsed.GetIncompatibleCombo(); incompatibleMods != difficulty2.None {
-			panic(fmt.Errorf("Incompatible mods selected: %s", strings.Join(incompatibleMods.StringFull(), ", ")))
+			incompatNames := incompatibleMods.StringFull()
+			for i, name := range incompatNames {
+				incompatNames[i] = i18n.T(name)
+			}
+			panic(i18n.Tf("Incompatible mods selected: %s", strings.Join(incompatNames, ", ")))
 		}
 
 		closeAfterSettingsLoad := false
@@ -301,7 +305,7 @@ func run() {
 		settings.LOCALOFFSET = *offset
 
 		if *settingsVersion == "credentials" || *settingsVersion == "launcher" {
-			panic(fmt.Sprintf("flag -settings: name \"%s\" is forbidden", *settingsVersion))
+			panic(i18n.Tf("flag -settings: name \"%s\" is forbidden", *settingsVersion))
 		}
 
 		newSettings := settings.LoadSettings(*settingsVersion)
@@ -876,15 +880,15 @@ func checkForUpdates() {
 
 	switch status {
 	case utils.Failed:
-		log.Println("Can't get version from GitHub:", err)
+		log.Println(i18n.Tf("Can't get version from GitHub: %v", err))
 	case utils.UpToDate:
-		log.Println("You're using the newest version of danser.")
+		log.Println(i18n.T("You're using the newest version of danser."))
 	case utils.Snapshot:
-		log.Println("You're using a snapshot version of danser.")
-		log.Println("For newer version of snapshots please visit the official danser discord server at:", url)
+		log.Println(i18n.T("You're using a snapshot version of danser."))
+		log.Println(i18n.Tf("For newer version of snapshots please visit the official danser discord server at: %s", url))
 	case utils.UpdateAvailable:
-		log.Println("You're using an older version of danser.")
-		log.Println("You can download a newer version here:", url)
+		log.Println(i18n.T("You're using an older version of danser."))
+		log.Println(i18n.Tf("You can download a newer version here: %s", url))
 		time.Sleep(2 * time.Second)
 	}
 }

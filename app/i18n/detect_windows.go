@@ -21,7 +21,12 @@ func detectSystemLanguage() string {
 			continue
 		}
 
-		if strings.HasPrefix(strings.ToLower(val), "zh") {
+		lower := strings.ToLower(val)
+		if key == "DANSER_LANG" && lower == "auto" {
+			continue
+		}
+
+		if strings.HasPrefix(lower, "zh") {
 			return LangZhCN
 		}
 

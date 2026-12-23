@@ -472,7 +472,7 @@ func (l *launcher) loadBeatmaps() {
 			l.splashText = bSplash + fmt.Sprintf("%d / %d\n%.0f%%", processed, target, percent)
 
 			if message != "" {
-				l.splashText += "\n" + message
+				l.splashText += "\n" + i18n.T(message)
 			}
 		})
 
@@ -1221,9 +1221,11 @@ func (l *launcher) drawLowerPanel() {
 
 				cPos := imgui.CursorPos()
 
-				imgui.TextUnformatted(l.recordStatusSpeed)
+				if l.recordStatusSpeed != "" {
+					imgui.TextUnformatted(i18n.Tf("Speed: %s", l.recordStatusSpeed))
+				}
 
-				cPos.X += 95
+				cPos.X += 100
 
 				imgui.SetCursorPos(cPos)
 
@@ -1235,7 +1237,9 @@ func (l *launcher) drawLowerPanel() {
 
 				imgui.SetCursorPos(cPos)
 
-				imgui.TextUnformatted("| " + l.recordStatusETA)
+				if l.recordStatusETA != "" {
+					imgui.TextUnformatted(i18n.Tf("| ETA: %s", l.recordStatusETA))
+				}
 
 				imgui.PopFont()
 			}
@@ -1803,10 +1807,11 @@ func (l *launcher) startDanser() {
 
 				l.recordStatus = spl
 
-				l.recordStatusSpeed = strings.TrimSpace(rStats[1])
-				l.recordStatusETA = strings.TrimSpace(rStats[2])
-
 				speed := strings.TrimSpace(strings.Split(rStats[1], ":")[1])
+				etaVal := strings.TrimSpace(strings.SplitN(rStats[2], ":", 2)[1])
+
+				l.recordStatusSpeed = speed
+				l.recordStatusETA = etaVal
 
 				speedP, _ := strconv.ParseFloat(speed[:len(speed)-1], 32)
 

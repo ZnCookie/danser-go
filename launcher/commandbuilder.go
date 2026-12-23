@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/beatmap/difficulty"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/framework/math/math32"
 	"github.com/wieku/rplpa"
 	"golang.org/x/exp/constraints"
@@ -168,7 +169,7 @@ func (b *builder) getArguments() (args []string) {
 	currentMode := launcherConfig.CurrentMode
 	currentPMode := launcherConfig.CurrentPMode
 
-	args = append(args, "-nodbcheck", "-noupdatecheck")
+	args = append(args, "-nodbcheck", "-noupdatecheck", "-lang", i18n.GetLanguage())
 
 	if b.config != "default" {
 		args = append(args, "-settings", b.config)

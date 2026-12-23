@@ -254,7 +254,11 @@ func (m *modPopup) drawSettingsBase(mask difficulty.Modifier, draw func()) {
 		}
 
 		imgui.PushFont(Font, 32)
-		imgui.TextUnformatted(i18n.T((m.bld.diff.Mods&mask).StringFull()[0]) + ":")
+		colon := ":"
+		if i18n.IsChinese() {
+			colon = "："
+		}
+		imgui.TextUnformatted(i18n.T((m.bld.diff.Mods&mask).StringFull()[0]) + colon)
 		imgui.PopFont()
 		imgui.WindowDrawList().AddLine(imgui.CursorScreenPos(), imgui.CursorScreenPos().Add(vec2(contentRegionMax().X, 0)), packColor(*imgui.StyleColorVec4(imgui.ColSeparator)))
 

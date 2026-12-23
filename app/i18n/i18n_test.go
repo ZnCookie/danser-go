@@ -60,4 +60,44 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 	if got := T("Untranslated fallback key"); got != "Untranslated fallback key" {
 		t.Errorf("fallback key should return original string, got %q", got)
 	}
+
+	// Verify corrected context-sensitive setting labels
+	labelChecks := map[string]string{
+		"Offset":             "位置偏移",
+		"Mode":               "模式",
+		"During intro":       "开场期间",
+		"During drain time":  "游玩期间",
+		"During breaks":      "休息期间",
+		"Shadowed":           "阴影效果",
+		"Max range (ms)":     "最大耗时范围 (ms)",
+		"Border fill":        "边框填充比例",
+		"Inner offset":       "内部明暗偏移",
+		"Outer offset":       "外部明暗偏移",
+		"Align to the right": "靠右对齐",
+	}
+	for k, want := range labelChecks {
+		if got := SettingLabel(k); got != want {
+			t.Errorf("SettingLabel(%q) = %q, want %q", k, got, want)
+		}
+	}
+
+	// Verify newly added combos
+	if got := SettingCombo("heart"); got == "heart" {
+		t.Errorf("SettingCombo(\"heart\") not translated")
+	}
+	if got := SettingCombo("VBR"); got != "动态码率 (VBR)" {
+		t.Errorf("SettingCombo(\"VBR\") = %q, want 动态码率 (VBR)", got)
+	}
+}
+
+func TestDetectAutoEnvFallback(t *testing.T) {
+	t.Setenv("DANSER_LANG", "auto")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANGUAGE", "zh_CN:en_US")
+	t.Setenv("LANG", "en_US.UTF-8")
+
+	if got := detectSystemLanguage(); got != LangZhCN {
+		t.Errorf("detectSystemLanguage() with DANSER_LANG=auto and LANGUAGE=zh_CN = %q, want %q", got, LangZhCN)
+	}
 }

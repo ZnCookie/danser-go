@@ -248,7 +248,11 @@ func sliderResetBase(label string, blockButton bool, draw, reset func()) {
 
 		imgui.SetNextItemWidth(-1)
 
-		imgui.TextUnformatted(label + ":")
+		colon := ":"
+		if i18n.IsChinese() {
+			colon = "："
+		}
+		imgui.TextUnformatted(label + colon)
 
 		imgui.TableNextColumn()
 
