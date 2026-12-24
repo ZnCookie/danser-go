@@ -20,7 +20,7 @@ Preserve these fork behaviors unless the task explicitly changes them:
 
 - English, Simplified Chinese, and `auto` language modes; `-lang`, `DANSER_LANG`; live launcher language switching; CJK font discovery/merge for `.ttf`, `.otf`, `.ttc`, and `.otc`.
 - Auto-update checks disabled by default (`-noupdatecheck` defaults to `true`; `-noupdatecheck=false` enables them), querying `ZnCookie/danser-go` releases.
-- Fork version/snapshot compatibility across `app/utils/update.go` and `dist-win.sh`: 1-to-4 numeric parts (each <= 4095), snapshot <= 32766, no 4-part + snapshot combination; `-sN` artifact suffixes and `-snapshotN` embedded `build.VERSION`. Keep `parseVersion`/`TransformVersion`, Windows PE version bounds, `dist-win.sh`, tests, and docs synchronized (`dist-linux.sh` currently has no equivalent validation—do not assume parity).
+- Fork version/snapshot compatibility across `app/utils/update.go`, `dist-win.sh`, and `dist-linux.sh`: 1-to-4 numeric parts (each <= 4095), snapshot <= 32766, no 4-part + snapshot combination; `-sN` artifact suffixes and `-snapshotN` embedded `build.VERSION`. Keep `parseVersion`/`TransformVersion`, Windows PE version bounds, `dist-win.sh`, `dist-linux.sh`, tests, and docs synchronized.
 
 Licensing matters: source is GPLv3 (see `LICENSE`), third-party assets have their own terms in `CREDITS.md`, and BASS is free for non-commercial use but requires a paid license for commercial use. Do not bundle proprietary fonts (such as Microsoft YaHei) or unlicensed assets; update `CREDITS.md` when adding redistributable third-party assets.
 
@@ -105,7 +105,7 @@ Interactive GUI/visual/recording checks additionally require a display/OpenGL co
 ### Release scripts (non-routine)
 
 - CI runs `dist-win.sh` in Git Bash on `windows-latest` and `dist-linux.sh` on `ubuntu-24.04` (with `chmod +x`). Both compile a c-shared core and C launchers, download FFmpeg over the network, and write archives to `dist/`.
-- `dist-linux.sh` lacks `set -e` and removes its build dir at the end; `dist-win.sh` uses `set -euo pipefail` and temporarily copies `danser.syso` to the repo root. Inspect logs/artifacts rather than trusting partial output.
+- Both `dist-linux.sh` and `dist-win.sh` use `set -euo pipefail`, validate version/snapshot bounds, and remove their build dir on success (`dist-win.sh` also temporarily copies `danser.syso` to the repo root). Inspect logs/artifacts rather than trusting partial output.
 - For script edits, prefer non-destructive `bash -n dist-linux.sh dist-win.sh` plus unit tests for shared version logic. Run full packaging only when requested or necessary; never run `gh workflow run` or publish a Release without explicit user authorization.
 
 ## Change-specific rules
