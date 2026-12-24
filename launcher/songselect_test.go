@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"math/rand"
 	"testing"
 	"unicode"
 	"unicode/utf8"
@@ -34,6 +35,17 @@ var compareStringsTests = []compareStringsTestCase{
 	{"different invalid utf8 bytes equal", "\xff", "\xfe", 0},
 	{"invalid utf8 suffix matches rune error", "a\xff", "a\uFFFD", 0},
 	{"truncated multibyte utf8 matches two rune errors", "\xe4\xb8", "\uFFFD\uFFFD", 0},
+	{"nul byte not truncated", "a\x00b", "a\x00c", -1},
+	{"nul byte longer than prefix", "a\x00", "a", 1},
+	{"overlong utf8 not decoded as slash", "\xc0\xaf", "a", 1},
+	{"overlong utf8 matches two rune errors", "\xc0\xaf", "\uFFFD\uFFFD", 0},
+	{"utf8 surrogate matches three rune errors", "\xed\xa0\x80", "\uFFFD\uFFFD\uFFFD", 0},
+	{"utf8 surrogate greater than ascii", "\xed\xa0\x80", "a", 1},
+	{"4-byte emoji greater than bmp max", "😀", "\uffff", 1},
+	{"4-byte emoji ordering", "😀", "😁", -1},
+	{"numeric vs alphanumeric ordering 1", "10", "1a", -1},
+	{"numeric vs alphanumeric ordering 2", "1a", "2", -1},
+	{"numeric vs alphanumeric ordering 3", "10", "2", -1},
 	{"unicode latin case insensitive", "Äpfel", "äpfel", 0},
 	{"unicode turkish dotted capital I lowers below Z", "İ", "Z", -1},
 	{"unicode greek case insensitive", "Ωmega", "ωmega", 0},
@@ -136,4 +148,94 @@ func TestCompareStringsMatchesRuneReference(t *testing.T) {
 			t.Errorf("compareStrings allocated %.2f times per run for strings > 32 runes, want 0", allocs)
 		}
 	})
+}
+
+func TestCompareStringsRandomizedProperties(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+
+	byteTokens := []string{
+		"\x00", "a", "A", "b", "Z", "0", "1", "2", "9", "/",
+		"\x80", "\xbf", "\xc0", "\xc0\xaf", "\xe0\x80\xaf",
+		"\xed\xa0\x80", "\xed\xbf\xbf", "\xe4\xb8", "\xf0\x9f\x98",
+		"\xf0\x9f\x98\x80", "\xf4\x90\x80\x80", "\xfe", "\xff",
+	}
+	runePool := []rune{
+		0, 'a', 'A', 'z', 'Z', '0', '1', '2', '9',
+		'Ä', 'ä', 'İ', 'i', 'I', 'ß', 'Ω', 'ω', 'П', 'п',
+		'中', '文', '日', '本', '\uFFFD', '\uFFFF', '😀', '😁', '🎵',
+	}
+
+	pool := make([]string, 0, 420)
+	// Seed tricky edge strings into the pool so triples exercise them directly.
+	pool = append(pool,
+		"", "\x00", "a\x00b", "a\x00c", "\xc0\xaf", "\xed\xa0\x80",
+		"😀", "\uffff", "10", "1a", "2", "02", "20", "100",
+	)
+
+	for range 200 {
+		n := rng.Intn(10)
+		var buf []byte
+		for range n {
+			if rng.Intn(4) == 0 {
+				buf = append(buf, byte(rng.Intn(256)))
+			} else {
+				buf = append(buf, byteTokens[rng.Intn(len(byteTokens))]...)
+			}
+		}
+		pool = append(pool, string(buf))
+	}
+
+	for range 200 {
+		n := rng.Intn(12)
+		rs := make([]rune, n)
+		for i := range rs {
+			rs[i] = runePool[rng.Intn(len(runePool))]
+		}
+		pool = append(pool, string(rs))
+	}
+
+	// Differential oracle + reflexivity + antisymmetry over random pairs
+	for range 2000 {
+		a := pool[rng.Intn(len(pool))]
+		b := pool[rng.Intn(len(pool))]
+
+		if self := compareStrings(a, a); self != 0 {
+			t.Fatalf("reflexivity violated: compareStrings(%q, %q) = %d, want 0", a, a, self)
+		}
+
+		gotAB := compareStrings(a, b)
+		wantAB := compareStringsRuneReference(a, b)
+		if gotAB != wantAB {
+			t.Fatalf("oracle mismatch: compareStrings(%q, %q) = %d, want %d", a, b, gotAB, wantAB)
+		}
+
+		gotBA := compareStrings(b, a)
+		if gotAB != -gotBA {
+			t.Fatalf("antisymmetry violated: cmp(%q, %q)=%d, cmp(%q, %q)=%d", a, b, gotAB, b, a, gotBA)
+		}
+	}
+
+	// Strict weak ordering transitivity over random triples
+	for range 3000 {
+		a := pool[rng.Intn(len(pool))]
+		b := pool[rng.Intn(len(pool))]
+		c := pool[rng.Intn(len(pool))]
+
+		ab := compareStrings(a, b)
+		bc := compareStrings(b, c)
+		ac := compareStrings(a, c)
+
+		if ab < 0 && bc < 0 && ac >= 0 {
+			t.Fatalf("transitivity (<) violated for (%q, %q, %q): ab=%d bc=%d ac=%d", a, b, c, ab, bc, ac)
+		}
+		if ab == 0 && bc == 0 && ac != 0 {
+			t.Fatalf("transitivity (==) violated for (%q, %q, %q): ab=%d bc=%d ac=%d", a, b, c, ab, bc, ac)
+		}
+		if ab <= 0 && bc < 0 && ac >= 0 {
+			t.Fatalf("transitivity (<=,<) violated for (%q, %q, %q): ab=%d bc=%d ac=%d", a, b, c, ab, bc, ac)
+		}
+		if ab < 0 && bc <= 0 && ac >= 0 {
+			t.Fatalf("transitivity (<,<=) violated for (%q, %q, %q): ab=%d bc=%d ac=%d", a, b, c, ab, bc, ac)
+		}
+	}
 }
