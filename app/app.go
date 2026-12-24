@@ -79,6 +79,64 @@ var preciseProgress bool
 
 var monitorHz int
 
+var valueTakingFlags = map[string]struct{}{
+	"lang": {}, "id": {}, "md5": {},
+	"artist": {}, "a": {}, "title": {}, "t": {},
+	"difficulty": {}, "d": {}, "creator": {}, "c": {},
+	"settings": {}, "cursors": {}, "tag": {}, "knockout2": {},
+	"speed": {}, "pitch": {}, "start": {}, "end": {},
+	"out": {}, "ss": {}, "mods": {}, "mods2": {},
+	"replay": {}, "r": {}, "skin": {},
+	"ar": {}, "od": {}, "cs": {}, "hp": {},
+	"offset": {}, "sPatch": {},
+}
+
+// prescanLangFlag scans args for -lang/--lang using the same termination and
+// value-consumption rules as Go's flag package so help output uses the
+// requested language without misparsing flag values or positional args.
+func prescanLangFlag(args []string) (string, bool) {
+	var lang string
+	var found bool
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+			break
+		}
+
+		name := arg[1:]
+		if strings.HasPrefix(name, "-") {
+			name = name[1:]
+		}
+		if name == "" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "=") {
+			break
+		}
+
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			if name[:eq] == "lang" {
+				lang = name[eq+1:]
+				found = true
+			}
+			continue
+		}
+
+		if name == "lang" {
+			if i+1 < len(args) {
+				lang = args[i+1]
+				found = true
+				i++
+			}
+			continue
+		}
+
+		if _, takesVal := valueTakingFlags[name]; takesVal && i+1 < len(args) {
+			i++
+		}
+	}
+
+	return lang, found
+}
+
 func run() {
 	defer func() {
 		if err := recover(); err != nil {
@@ -89,18 +147,12 @@ func run() {
 
 	goroutines.CallMain(func() {
 		// Pre-scan -lang flag so -h / --help uses the requested language immediately
-		for i := 1; i < len(os.Args); i++ {
-			arg := os.Args[i]
-			if strings.HasPrefix(arg, "-lang=") {
-				i18n.SetLanguage(strings.TrimPrefix(arg, "-lang="))
-			} else if strings.HasPrefix(arg, "--lang=") {
-				i18n.SetLanguage(strings.TrimPrefix(arg, "--lang="))
-			} else if (arg == "-lang" || arg == "--lang") && i+1 < len(os.Args) {
-				i18n.SetLanguage(os.Args[i+1])
-			}
+		defaultLang := i18n.GetConfiguredLanguage()
+		if preLang, ok := prescanLangFlag(os.Args[1:]); ok {
+			i18n.SetLanguage(preLang)
 		}
 
-		lang := flag.String("lang", i18n.GetConfiguredLanguage(), i18n.T("Specify display language (auto, en, zh-CN)"))
+		lang := flag.String("lang", defaultLang, i18n.T("Specify display language (auto, en, zh-CN)"))
 
 		id := flag.Int64("id", -1, i18n.T("Specify the beatmap id. Overrides other beatmap search flags"))
 

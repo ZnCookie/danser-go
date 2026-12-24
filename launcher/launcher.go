@@ -144,6 +144,7 @@ type launcher struct {
 	danserRunning       bool
 	recordProgress      float32
 	recordStatus        string
+	recordDoneDuration  string
 	recordStatusSpeed   string
 	recordStatusElapsed string
 	recordStatusETA     string
@@ -765,6 +766,7 @@ func (l *launcher) drawMain() {
 		gcontext.StopProgress()
 		l.showProgressBar = false
 		l.recordStatus = ""
+		l.recordDoneDuration = ""
 		l.recordProgress = 0
 	}
 
@@ -1216,7 +1218,7 @@ func (l *launcher) drawLowerPanel() {
 				imgui.PushStyleColorVec4(imgui.ColPlotHistogram, *imgui.StyleColorVec4(imgui.ColCheckMark))
 			}
 
-			imgui.ProgressBarV(l.recordProgress, vec2(w/2, imgui.FrameHeight()), l.recordStatus)
+			imgui.ProgressBarV(l.recordProgress, vec2(w/2, imgui.FrameHeight()), l.getRecordStatusText())
 
 			if l.encodeInProgress {
 				imgui.PushFont(Font, 16)
@@ -1696,9 +1698,20 @@ func (l *launcher) setConfig(s string) {
 	}
 }
 
+func (l *launcher) getRecordStatusText() string {
+	if l.recordStatus == "Done in %s" {
+		return i18n.Tf("Done in %s", l.recordDoneDuration)
+	}
+	if l.recordStatus == "Preparing..." || l.recordStatus == "Finalizing..." {
+		return i18n.T(l.recordStatus)
+	}
+	return l.recordStatus
+}
+
 func (l *launcher) startDanser() {
 	l.recordProgress = 0
 	l.recordStatus = ""
+	l.recordDoneDuration = ""
 	l.recordStatusSpeed = ""
 	l.recordStatusETA = ""
 	l.recordDone = false
@@ -1740,7 +1753,7 @@ func (l *launcher) startDanser() {
 	}
 
 	l.danserRunning = true
-	l.recordStatus = i18n.T("Preparing...")
+	l.recordStatus = "Preparing..."
 
 	panicMessage := ""
 	panicWait := &sync.WaitGroup{}
@@ -1787,7 +1800,7 @@ func (l *launcher) startDanser() {
 					gcontext.SetProgress(1)
 				})
 
-				l.recordStatus = i18n.T("Finalizing...")
+				l.recordStatus = "Finalizing..."
 				l.recordStatusSpeed = ""
 				l.recordStatusETA = ""
 			}
@@ -1831,7 +1844,8 @@ func (l *launcher) startDanser() {
 
 		l.recordProgress = 1
 		l.recordDone = true
-		l.recordStatus = i18n.Tf("Done in %s", util.FormatSeconds(int(time.Since(l.encodeStart).Seconds())))
+		l.recordDoneDuration = util.FormatSeconds(int(time.Since(l.encodeStart).Seconds()))
+		l.recordStatus = "Done in %s"
 		l.recordStatusSpeed = ""
 		l.recordStatusETA = ""
 	})
@@ -1891,6 +1905,7 @@ func (l *launcher) danserCleanup(success bool) {
 			gcontext.StopProgress()
 		})
 		l.recordStatus = ""
+		l.recordDoneDuration = ""
 		l.showProgressBar = false
 	}
 }

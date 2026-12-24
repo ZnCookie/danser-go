@@ -10,6 +10,7 @@ import (
 	"github.com/wieku/danser-go/framework/graphics/texture"
 	"github.com/wieku/danser-go/framework/math/mutils"
 	"github.com/wieku/danser-go/framework/platform"
+	"github.com/wieku/danser-go/framework/platform/gcontext"
 )
 
 func drawSpeedMenu(bld *builder) {
@@ -192,6 +193,7 @@ func drawLauncherConfig() {
 					launcherConfig.Language = opt.Code
 					i18n.SetLanguage(opt.Code)
 					saveLauncherConfig()
+					gcontext.SetTitle(i18n.Tf("danser-go %s launcher", build.VERSION))
 				}
 			}
 			imgui.EndCombo()

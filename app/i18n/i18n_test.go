@@ -101,3 +101,69 @@ func TestDetectAutoEnvFallback(t *testing.T) {
 		t.Errorf("detectSystemLanguage() with DANSER_LANG=auto and LANGUAGE=zh_CN = %q, want %q", got, LangZhCN)
 	}
 }
+
+func TestDetectLocalePrecedence(t *testing.T) {
+	cases := []struct {
+		name       string
+		danserLang string
+		lcAll      string
+		lcMessages string
+		language   string
+		lang       string
+		want       string
+	}{
+		{
+			name:  "LC_ALL=C.UTF-8 falls through to LANG=zh_CN.UTF-8",
+			lcAll: "C.UTF-8",
+			lang:  "zh_CN.UTF-8",
+			want:  LangZhCN,
+		},
+		{
+			name:  "LC_ALL=c.utf8 case-insensitive falls through to LANG=zh_CN.UTF-8",
+			lcAll: "c.utf8",
+			lang:  "zh_CN.UTF-8",
+			want:  LangZhCN,
+		},
+		{
+			name:       "LANGUAGE overrides LC_MESSAGES",
+			lcMessages: "en_US.UTF-8",
+			language:   "zh_CN:en_US",
+			want:       LangZhCN,
+		},
+		{
+			name:     "LANGUAGE skips leading empty entry",
+			language: ":zh_CN",
+			want:     LangZhCN,
+		},
+		{
+			name:     "LANGUAGE respects first non-empty entry",
+			language: "en_US:zh_CN",
+			want:     LangEn,
+		},
+		{
+			name:     "LANGUAGE skips C/POSIX/C.UTF-8 entries",
+			language: "C:POSIX:C.UTF-8:zh_CN",
+			want:     LangZhCN,
+		},
+		{
+			name:     "LC_ALL overrides LANGUAGE",
+			lcAll:    "en_US.UTF-8",
+			language: "zh_CN",
+			want:     LangEn,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DANSER_LANG", tc.danserLang)
+			t.Setenv("LC_ALL", tc.lcAll)
+			t.Setenv("LC_MESSAGES", tc.lcMessages)
+			t.Setenv("LANGUAGE", tc.language)
+			t.Setenv("LANG", tc.lang)
+
+			if got := detectSystemLanguage(); got != tc.want {
+				t.Errorf("detectSystemLanguage() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -337,6 +337,12 @@ func SetShouldClose(shouldClose bool) {
 	sdlShouldClose = shouldClose
 }
 
+func SetTitle(title string) {
+	if sdlWindow != nil {
+		_ = sdlWindow.SetTitle(title)
+	}
+}
+
 func StartProgress() {
 	if err := sdlWindow.SetProgressState(sdl.PROGRESS_STATE_NORMAL); err != nil {
 		panic(err)
