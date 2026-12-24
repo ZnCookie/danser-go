@@ -1,6 +1,9 @@
 package app
 
-import "testing"
+import (
+	"flag"
+	"testing"
+)
 
 func TestPrescanLangFlag(t *testing.T) {
 	cases := []struct {
@@ -84,5 +87,36 @@ func TestPrescanLangFlag(t *testing.T) {
 				t.Errorf("prescanLangFlag(%v) = (%q, %v), want (%q, %v)", tc.args, gotLang, gotOK, tc.wantLang, tc.wantOK)
 			}
 		})
+	}
+}
+
+func TestValueTakingFlagsMatchesRegisteredFlags(t *testing.T) {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+
+	var precise bool
+	fs := flag.NewFlagSet("danser", flag.ContinueOnError)
+	registerFlags(fs, "auto", &precise)
+
+	registeredValueFlags := make(map[string]struct{})
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			if _, exists := valueTakingFlags[f.Name]; exists {
+				t.Errorf("bool flag %q must not be in valueTakingFlags", f.Name)
+			}
+			return
+		}
+
+		registeredValueFlags[f.Name] = struct{}{}
+		if _, exists := valueTakingFlags[f.Name]; !exists {
+			t.Errorf("non-bool flag %q is missing from valueTakingFlags", f.Name)
+		}
+	})
+
+	for name := range valueTakingFlags {
+		if _, exists := registeredValueFlags[name]; !exists {
+			t.Errorf("valueTakingFlags contains unknown or non-value flag %q", name)
+		}
 	}
 }
