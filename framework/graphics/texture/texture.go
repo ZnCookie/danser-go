@@ -138,7 +138,11 @@ func (store *textureStore) uploadAllLayers(ptr unsafe.Pointer) {
 	}
 
 	amdHack := store.binding == 0 && hacks.IsOldAMD
+	rebindUnit0 := false
 	if amdHack {
+		var prevTex0 int32
+		gl.GetIntegeri_v(gl.TEXTURE_BINDING_2D_ARRAY, 0, &prevTex0)
+		rebindUnit0 = uint32(prevTex0) == store.id
 		gl.BindTextureUnit(11, store.id)
 	}
 
@@ -146,8 +150,8 @@ func (store *textureStore) uploadAllLayers(ptr unsafe.Pointer) {
 		gl.TextureSubImage3D(store.id, 0, 0, 0, layer, store.width, store.height, 1, store.format.Format(), store.format.Type(), ptr)
 	}
 
-	if amdHack {
-		gl.BindTextureUnit(uint32(store.binding), store.id)
+	if rebindUnit0 {
+		gl.BindTextureUnit(0, store.id)
 	}
 
 	if prevAlignment != 1 {
