@@ -97,8 +97,8 @@ func TestSubfontCJKCoverageAndValidation(t *testing.T) {
 		t.Errorf("expected truncated CFF table to be rejected")
 	}
 
-	// Synthetic SFNT with valid CFF header & 4 empty INDEXes should pass SFNT validation
-	validCFF := []byte{
+	// Synthetic SFNT with Top DICT INDEX count=0 must be rejected (stbtt_InitFont asserts count >= 1)
+	emptyTopDictCFF := []byte{
 		1, 0, 4, 1, // header (major, minor, hdrSize=4, offSize=1)
 		0, 0, // Name INDEX (count=0)
 		0, 0, // Top DICT INDEX (count=0)
@@ -109,6 +109,61 @@ func TestSubfontCJKCoverageAndValidation(t *testing.T) {
 		{0x4E2D, 0x4E2D, 10}, // '中' -> glyph 10
 		{0x6587, 0x6587, 11}, // '文' -> glyph 11
 	}))
+	if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, emptyTopDictCFF), -1); ok {
+		t.Errorf("expected CFF with Top DICT count=0 to be rejected")
+	}
+
+	// Synthetic CFF with non-monotonic INDEX offsets must be rejected
+	nonMonotonicCFF := []byte{
+		1, 0, 4, 1, // header
+		0, 2, 1, 1, 3, 2, 'A', 'B', // Name INDEX with decreasing offsets [1, 3, 2]
+		0, 1, 1, 1, 3, 160, 17, // Top DICT INDEX
+		0, 0, // String INDEX
+		0, 0, // Global Subr INDEX
+	}
+	if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, nonMonotonicCFF), -1); ok {
+		t.Errorf("expected CFF with non-monotonic INDEX offsets to be rejected")
+	}
+
+	// Synthetic CFF with out-of-bounds CharStrings offset must be rejected
+	oobCharStringsCFF := []byte{
+		1, 0, 4, 1, // header
+		0, 1, 1, 1, 2, 'A', // Name INDEX (ends at 10)
+		0, 1, 1, 1, 3, 239, 17, // Top DICT: CharStrings offset = 100 (239-139) -> OOB
+		0, 0, // String INDEX
+		0, 0, // Global Subr INDEX
+	}
+	if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, oobCharStringsCFF), -1); ok {
+		t.Errorf("expected CFF with out-of-bounds CharStrings offset to be rejected")
+	}
+
+	// Synthetic CFF with out-of-bounds Private DICT must be rejected
+	oobPrivateCFF := []byte{
+		1, 0, 4, 1, // header (4)
+		0, 1, 1, 1, 2, 'A', // Name INDEX (6 -> 10)
+		0, 1, 1, 1, 6, 163, 17, 159, 189, 18, // Top DICT: CharStrings=24 (163-139), Private=[20, 50] -> OOB
+		0, 0, // String INDEX (2 -> 22)
+		0, 0, // Global Subr INDEX (2 -> 24)
+		0, 1, 1, 1, 2, 14, // CharStrings INDEX at 24 (6 -> 30)
+	}
+	if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, oobPrivateCFF), -1); ok {
+		t.Errorf("expected CFF with out-of-bounds Private DICT to be rejected")
+	}
+
+	// Font data <= 100 bytes must be rejected (matches ImGui AddFontFromMemoryTTF assertion)
+	if _, ok := inspectCJKFont(make([]byte, 100), -1); ok {
+		t.Errorf("expected 100-byte font data to be rejected")
+	}
+
+	// Valid minimal CFF (Top DICT count=1 with in-bounds CharStrings INDEX at offset 21)
+	validCFF := []byte{
+		1, 0, 4, 1, // header (4 -> 4)
+		0, 1, 1, 1, 2, 'A', // Name INDEX (6 -> 10)
+		0, 1, 1, 1, 3, 160, 17, // Top DICT INDEX: CharStrings=21 (160-139) (7 -> 17)
+		0, 0, // String INDEX (2 -> 19)
+		0, 0, // Global Subr INDEX (2 -> 21)
+		0, 1, 1, 1, 2, 14, // CharStrings INDEX at 21 (6 -> 27)
+	}
 	fontF4CJK := buildSyntheticSFNT(f4WithCJK, validCFF)
 	if _, ok := inspectCJKFont(fontF4CJK, -1); !ok {
 		t.Fatalf("expected synthetic format-4 CFF font to pass SFNT validation")

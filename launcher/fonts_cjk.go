@@ -197,7 +197,8 @@ func inspectCJKFontWithCoverage(data []byte, preferredIndex int) (uint32, bool) 
 }
 
 func inspectCJKFontInternal(data []byte, preferredIndex int, requireCJK bool) (uint32, bool) {
-	if len(data) < 12 {
+	// ImGui's AddFontFromMemoryTTF asserts font_data_size > 100.
+	if len(data) <= 100 {
 		return 0, false
 	}
 
@@ -262,8 +263,8 @@ func isValidSFNTSubfont(data []byte, fontStart uint32) bool {
 		return false
 	}
 
-	var hasCmap, hasHead, hasHhea, hasHmtx, hasGlyf, hasLoca, hasCFF bool
-	var cmapOff, cmapLen, headLen, cffOff, cffLen uint64
+	var hasCmap, hasHead, hasHhea, hasHmtx, hasMaxp, hasGlyf, hasLoca, hasCFF bool
+	var cmapOff, cmapLen, headLen, hheaLen, hmtxLen, maxpLen, cffOff, cffLen uint64
 	recBase := uint64(fontStart) + 12
 	for i := uint64(0); i < numTables; i++ {
 		rec := data[recBase+i*16 : recBase+(i+1)*16]
@@ -283,8 +284,13 @@ func isValidSFNTSubfont(data []byte, fontStart uint32) bool {
 			headLen = tLen
 		case "hhea":
 			hasHhea = true
+			hheaLen = tLen
 		case "hmtx":
 			hasHmtx = true
+			hmtxLen = tLen
+		case "maxp":
+			hasMaxp = true
+			maxpLen = tLen
 		case "glyf":
 			hasGlyf = true
 		case "loca":
@@ -296,7 +302,10 @@ func isValidSFNTSubfont(data []byte, fontStart uint32) bool {
 		}
 	}
 
-	if !hasCmap || !hasHead || headLen < 54 || !hasHhea || !hasHmtx {
+	if !hasCmap || !hasHead || headLen < 54 || !hasHhea || hheaLen < 36 || !hasHmtx || hmtxLen < 4 {
+		return false
+	}
+	if hasMaxp && maxpLen < 6 {
 		return false
 	}
 
@@ -322,52 +331,220 @@ func isValidCFFTable(cff []byte) bool {
 		return false
 	}
 
-	pos := hdrSize
-	// Validate Name, Top DICT, String, and Global Subr INDEX bounds.
-	for i := 0; i < 4; i++ {
-		next, ok := skipCFFIndex(cff, pos)
+	// Name INDEX
+	_, _, pos, ok := parseCFFIndex(cff, hdrSize)
+	if !ok {
+		return false
+	}
+
+	// Top DICT INDEX (stbtt_InitFont_internal calls stbtt__cff_index_get(topdictidx, 0),
+	// which asserts count >= 1).
+	topCount, topDict, pos, ok := parseCFFIndex(cff, pos)
+	if !ok || topCount < 1 {
+		return false
+	}
+
+	// String INDEX
+	_, _, pos, ok = parseCFFIndex(cff, pos)
+	if !ok {
+		return false
+	}
+
+	// Global Subr INDEX
+	_, _, _, ok = parseCFFIndex(cff, pos)
+	if !ok {
+		return false
+	}
+
+	vals, ok := parseCFFDictInts(topDict)
+	if !ok {
+		return false
+	}
+
+	// CharstringType (key 12 6) defaults to 2; stb_truetype only supports Type 2.
+	if csTypes := vals[0x100|6]; len(csTypes) > 0 && csTypes[0] != 2 {
+		return false
+	}
+
+	// CharStrings offset (key 17) must be non-zero and point to a valid INDEX inside CFF.
+	csOffs := vals[17]
+	if len(csOffs) == 0 || csOffs[0] <= 0 || uint64(csOffs[0]) >= uint64(len(cff)) {
+		return false
+	}
+	if _, _, _, ok := parseCFFIndex(cff, uint64(csOffs[0])); !ok {
+		return false
+	}
+
+	// Private DICT (key 18: [size, offset]) if non-zero must lie within CFF.
+	if priv := vals[18]; len(priv) >= 2 && (priv[0] != 0 || priv[1] != 0) {
+		if priv[0] <= 0 || priv[1] <= 0 {
+			return false
+		}
+		privSize, privOff := uint64(priv[0]), uint64(priv[1])
+		if privOff > uint64(len(cff)) || privSize > uint64(len(cff))-privOff {
+			return false
+		}
+		privVals, ok := parseCFFDictInts(cff[privOff : privOff+privSize])
 		if !ok {
 			return false
 		}
-		pos = next
+		if subrs := privVals[19]; len(subrs) > 0 && subrs[0] != 0 {
+			if subrs[0] < 0 {
+				return false
+			}
+			subrsOff := privOff + uint64(subrs[0])
+			if subrsOff >= uint64(len(cff)) {
+				return false
+			}
+			if _, _, _, ok := parseCFFIndex(cff, subrsOff); !ok {
+				return false
+			}
+		}
+	}
+
+	// CID font checks: FDArray (key 12 36) requires FDSelect (key 12 37), both within CFF.
+	if fdArr := vals[0x100|36]; len(fdArr) > 0 && fdArr[0] != 0 {
+		if fdArr[0] < 0 || uint64(fdArr[0]) >= uint64(len(cff)) {
+			return false
+		}
+		fdSel := vals[0x100|37]
+		if len(fdSel) == 0 || fdSel[0] <= 0 || uint64(fdSel[0]) >= uint64(len(cff)) {
+			return false
+		}
+		fdCount, _, _, ok := parseCFFIndex(cff, uint64(fdArr[0]))
+		if !ok || fdCount < 1 {
+			return false
+		}
 	}
 
 	return true
 }
 
-func skipCFFIndex(cff []byte, pos uint64) (uint64, bool) {
+func parseCFFIndex(cff []byte, pos uint64) (count uint64, firstElem []byte, end uint64, ok bool) {
 	if pos+2 > uint64(len(cff)) {
-		return 0, false
+		return 0, nil, 0, false
 	}
-	count := uint64(binary.BigEndian.Uint16(cff[pos : pos+2]))
+	count = uint64(binary.BigEndian.Uint16(cff[pos : pos+2]))
 	if count == 0 {
-		return pos + 2, true
+		return 0, nil, pos + 2, true
 	}
 	if pos+3 > uint64(len(cff)) {
-		return 0, false
+		return 0, nil, 0, false
 	}
 	offSize := uint64(cff[pos+2])
 	if offSize < 1 || offSize > 4 {
-		return 0, false
+		return 0, nil, 0, false
 	}
 	offsetsStart := pos + 3
 	offsetsEnd := offsetsStart + offSize*(count+1)
 	if offsetsEnd > uint64(len(cff)) {
-		return 0, false
+		return 0, nil, 0, false
 	}
-	lastOffPos := offsetsStart + offSize*count
-	var lastOff uint64
-	for i := uint64(0); i < offSize; i++ {
-		lastOff = (lastOff << 8) | uint64(cff[lastOffPos+i])
+
+	var prevOff, off0, off1 uint64
+	for k := uint64(0); k <= count; k++ {
+		offPos := offsetsStart + offSize*k
+		var off uint64
+		for i := uint64(0); i < offSize; i++ {
+			off = (off << 8) | uint64(cff[offPos+i])
+		}
+		if k == 0 {
+			if off < 1 {
+				return 0, nil, 0, false
+			}
+			off0 = off
+		} else {
+			if off < prevOff {
+				return 0, nil, 0, false
+			}
+			if k == 1 {
+				off1 = off
+			}
+		}
+		if off-1 > uint64(len(cff))-offsetsEnd {
+			return 0, nil, 0, false
+		}
+		prevOff = off
 	}
-	if lastOff < 1 {
-		return 0, false
+
+	firstElem = cff[offsetsEnd+(off0-1) : offsetsEnd+(off1-1)]
+	return count, firstElem, offsetsEnd + (prevOff - 1), true
+}
+
+func parseCFFDictInts(dict []byte) (map[int][]int32, bool) {
+	res := make(map[int][]int32)
+	var operands []int32
+
+	for i := 0; i < len(dict); {
+		b0 := dict[i]
+		if b0 < 28 {
+			op := int(b0)
+			i++
+			if b0 == 12 {
+				if i >= len(dict) {
+					return nil, false
+				}
+				op = 0x100 | int(dict[i])
+				i++
+			}
+			if len(operands) > 0 {
+				cp := make([]int32, len(operands))
+				copy(cp, operands)
+				res[op] = cp
+				operands = operands[:0]
+			}
+			continue
+		}
+
+		switch {
+		case b0 >= 32 && b0 <= 246:
+			operands = append(operands, int32(b0)-139)
+			i++
+		case b0 >= 247 && b0 <= 250:
+			if i+1 >= len(dict) {
+				return nil, false
+			}
+			operands = append(operands, (int32(b0)-247)*256+int32(dict[i+1])+108)
+			i += 2
+		case b0 >= 251 && b0 <= 254:
+			if i+1 >= len(dict) {
+				return nil, false
+			}
+			operands = append(operands, -(int32(b0)-251)*256-int32(dict[i+1])-108)
+			i += 2
+		case b0 == 28:
+			if i+2 >= len(dict) {
+				return nil, false
+			}
+			operands = append(operands, int32(int16(binary.BigEndian.Uint16(dict[i+1:i+3]))))
+			i += 3
+		case b0 == 29:
+			if i+4 >= len(dict) {
+				return nil, false
+			}
+			operands = append(operands, int32(binary.BigEndian.Uint32(dict[i+1:i+5])))
+			i += 5
+		case b0 == 30:
+			// BCD real operand: skip until 0xF terminator nibble
+			i++
+			terminated := false
+			for i < len(dict) {
+				v := dict[i]
+				i++
+				if (v&0xF) == 0xF || (v>>4) == 0xF {
+					terminated = true
+					break
+				}
+			}
+			if !terminated {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
 	}
-	end := offsetsEnd + (lastOff - 1)
-	if end > uint64(len(cff)) {
-		return 0, false
-	}
-	return end, true
+
+	return res, true
 }
 
 func findSFNTTable(data []byte, fontStart uint32, target string) ([]byte, bool) {
