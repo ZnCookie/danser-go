@@ -678,6 +678,7 @@ func mainLoopRecord() {
 			goroutines.CallMain(func() {
 				fbo.Bind()
 
+				viewport.ClearStack()
 				ffmpeg.PreFrame()
 
 				viewport.Push(int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight()))
@@ -739,6 +740,7 @@ func mainLoopSS() {
 			goroutines.CallMain(func() {
 				fbo.Bind()
 
+				viewport.ClearStack()
 				viewport.Push(int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight()))
 				pushFrame()
 				viewport.Pop()
@@ -804,6 +806,7 @@ func mainLoopNormal() {
 
 		profiler.EndGroup()
 
+		viewport.ClearStack()
 		pushFrame()
 
 		if scheduleScreenshot {

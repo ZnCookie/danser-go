@@ -534,6 +534,8 @@ func (l *launcher) loadLatestReplay() {
 
 func (l *launcher) Draw() {
 	w, h := gcontext.GetFramebufferSize() //l.win.GetFramebufferSize()
+
+	viewport.ClearStack()
 	viewport.Push(w, h)
 
 	if l.bg.HasBackground() {
