@@ -19,9 +19,11 @@ var customCJKFontNames = []string{
 	"CJK.ttf",
 	"CJK.otf",
 	"CJK.ttc",
+	"CJK.otc",
 	"cjk.ttf",
 	"cjk.otf",
 	"cjk.ttc",
+	"cjk.otc",
 	"NotoSansSC-Bold.ttf",
 	"NotoSansSC-Regular.ttf",
 	"NotoSansSC-Bold.otf",
@@ -47,10 +49,10 @@ func loadCJKFontBytes() ([]byte, uint32, string) {
 	// 1. Check bundled/local assets/fonts/
 	for _, name := range customCJKFontNames {
 		if data, err := assets.GetBytes("assets/fonts/" + name); err == nil && len(data) > 0 {
-			if idx, ok := inspectCJKFont(data, -1); ok {
+			if idx, ok := inspectCJKFontWithCoverage(data, -1); ok {
 				return data, idx, "assets/fonts/" + name
 			}
-			log.Println("Skipping unsupported or corrupted CJK font:", "assets/fonts/"+name)
+			log.Println("Skipping unsupported, corrupted, or non-CJK font:", "assets/fonts/"+name)
 		}
 	}
 
@@ -63,10 +65,10 @@ func loadCJKFontBytes() ([]byte, uint32, string) {
 		for _, name := range customCJKFontNames {
 			p := filepath.Join(dir, name)
 			if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-				if idx, ok := inspectCJKFont(data, -1); ok {
+				if idx, ok := inspectCJKFontWithCoverage(data, -1); ok {
 					return data, idx, p
 				}
-				log.Println("Skipping unsupported or corrupted CJK font:", p)
+				log.Println("Skipping unsupported, corrupted, or non-CJK font:", p)
 			}
 		}
 	}
@@ -74,7 +76,7 @@ func loadCJKFontBytes() ([]byte, uint32, string) {
 	// 3. Check OS-specific system CJK fonts
 	for _, p := range systemCJKFontPaths() {
 		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-			if idx, ok := inspectCJKFont(data, -1); ok {
+			if idx, ok := inspectCJKFontWithCoverage(data, -1); ok {
 				return data, idx, p
 			}
 		}
@@ -84,7 +86,7 @@ func loadCJKFontBytes() ([]byte, uint32, string) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
 		if p, fcIdx := findFontViaFontconfig(); p != "" {
 			if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-				if idx, ok := inspectCJKFont(data, fcIdx); ok {
+				if idx, ok := inspectCJKFontWithCoverage(data, fcIdx); ok {
 					return data, idx, p
 				}
 			}
@@ -130,10 +132,16 @@ func systemCJKFontPaths() []string {
 			"/usr/share/fonts/noto-cjk/NotoSansSC-Regular.otf",
 			"/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
 			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.otc",
+			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otc",
 			"/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
 			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.otc",
+			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.otc",
 			"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
 			"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.otc",
+			"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.otc",
 			"/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
 			"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 			"/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
@@ -141,6 +149,12 @@ func systemCJKFontPaths() []string {
 			"/usr/share/fonts/truetype/arphic/uming.ttc",
 		}
 	}
+}
+
+func isSupportedFontPath(p string) bool {
+	lower := strings.ToLower(p)
+	return strings.HasSuffix(lower, ".ttf") || strings.HasSuffix(lower, ".otf") ||
+		strings.HasSuffix(lower, ".ttc") || strings.HasSuffix(lower, ".otc")
 }
 
 func findFontViaFontconfig() (string, int) {
@@ -155,8 +169,7 @@ func findFontViaFontconfig() (string, int) {
 	}
 
 	p := strings.TrimSpace(lines[0])
-	lower := strings.ToLower(p)
-	if !strings.HasSuffix(lower, ".ttf") && !strings.HasSuffix(lower, ".otf") && !strings.HasSuffix(lower, ".ttc") {
+	if !isSupportedFontPath(p) {
 		return "", -1
 	}
 
@@ -174,13 +187,23 @@ func findFontViaFontconfig() (string, int) {
 // supported by ImGui's stb_truetype backend (preventing C++ IM_ASSERT aborts), and
 // selects the Simplified Chinese subfont index for TTC/OTC collections.
 func inspectCJKFont(data []byte, preferredIndex int) (uint32, bool) {
+	return inspectCJKFontInternal(data, preferredIndex, false)
+}
+
+// inspectCJKFontWithCoverage additionally verifies that the selected subfont maps
+// common Simplified Chinese codepoints to non-zero glyph IDs.
+func inspectCJKFontWithCoverage(data []byte, preferredIndex int) (uint32, bool) {
+	return inspectCJKFontInternal(data, preferredIndex, true)
+}
+
+func inspectCJKFontInternal(data []byte, preferredIndex int, requireCJK bool) (uint32, bool) {
 	if len(data) < 12 {
 		return 0, false
 	}
 
 	tag := string(data[:4])
 	if tag != "ttcf" {
-		if isValidSFNTSubfont(data, 0) {
+		if isValidSFNTSubfont(data, 0) && (!requireCJK || subfontHasCJKGlyphs(data, 0)) {
 			return 0, true
 		}
 		return 0, false
@@ -198,7 +221,7 @@ func inspectCJKFont(data []byte, preferredIndex int) (uint32, bool) {
 
 	if preferredIndex >= 0 && uint32(preferredIndex) < numFonts {
 		off := binary.BigEndian.Uint32(data[12+preferredIndex*4 : 16+preferredIndex*4])
-		if isValidSFNTSubfont(data, off) {
+		if isValidSFNTSubfont(data, off) && (!requireCJK || subfontHasCJKGlyphs(data, off)) {
 			return uint32(preferredIndex), true
 		}
 	}
@@ -206,7 +229,7 @@ func inspectCJKFont(data []byte, preferredIndex int) (uint32, bool) {
 	firstValid := -1
 	for i := uint32(0); i < numFonts; i++ {
 		off := binary.BigEndian.Uint32(data[12+i*4 : 16+i*4])
-		if !isValidSFNTSubfont(data, off) {
+		if !isValidSFNTSubfont(data, off) || (requireCJK && !subfontHasCJKGlyphs(data, off)) {
 			continue
 		}
 		if firstValid < 0 {
@@ -240,6 +263,7 @@ func isValidSFNTSubfont(data []byte, fontStart uint32) bool {
 	}
 
 	var hasCmap, hasHead, hasHhea, hasHmtx, hasGlyf, hasLoca, hasCFF bool
+	var cmapOff, cmapLen, headLen, cffOff, cffLen uint64
 	recBase := uint64(fontStart) + 12
 	for i := uint64(0); i < numTables; i++ {
 		rec := data[recBase+i*16 : recBase+(i+1)*16]
@@ -252,8 +276,11 @@ func isValidSFNTSubfont(data []byte, fontStart uint32) bool {
 		switch tTag {
 		case "cmap":
 			hasCmap = true
+			cmapOff = tOff
+			cmapLen = tLen
 		case "head":
 			hasHead = true
+			headLen = tLen
 		case "hhea":
 			hasHhea = true
 		case "hmtx":
@@ -264,14 +291,251 @@ func isValidSFNTSubfont(data []byte, fontStart uint32) bool {
 			hasLoca = true
 		case "CFF ":
 			hasCFF = true
+			cffOff = tOff
+			cffLen = tLen
 		}
 	}
 
-	if !hasCmap || !hasHead || !hasHhea || !hasHmtx {
+	if !hasCmap || !hasHead || headLen < 54 || !hasHhea || !hasHmtx {
 		return false
 	}
 
-	return (hasGlyf && hasLoca) || hasCFF
+	if _, ok := findCmapSubtable(data[cmapOff : cmapOff+cmapLen]); !ok {
+		return false
+	}
+
+	if hasGlyf {
+		return hasLoca
+	}
+	if hasCFF {
+		return isValidCFFTable(data[cffOff : cffOff+cffLen])
+	}
+	return false
+}
+
+func isValidCFFTable(cff []byte) bool {
+	if len(cff) < 4 {
+		return false
+	}
+	hdrSize := uint64(cff[2])
+	if hdrSize < 4 || hdrSize > uint64(len(cff)) {
+		return false
+	}
+
+	pos := hdrSize
+	// Validate Name, Top DICT, String, and Global Subr INDEX bounds.
+	for i := 0; i < 4; i++ {
+		next, ok := skipCFFIndex(cff, pos)
+		if !ok {
+			return false
+		}
+		pos = next
+	}
+
+	return true
+}
+
+func skipCFFIndex(cff []byte, pos uint64) (uint64, bool) {
+	if pos+2 > uint64(len(cff)) {
+		return 0, false
+	}
+	count := uint64(binary.BigEndian.Uint16(cff[pos : pos+2]))
+	if count == 0 {
+		return pos + 2, true
+	}
+	if pos+3 > uint64(len(cff)) {
+		return 0, false
+	}
+	offSize := uint64(cff[pos+2])
+	if offSize < 1 || offSize > 4 {
+		return 0, false
+	}
+	offsetsStart := pos + 3
+	offsetsEnd := offsetsStart + offSize*(count+1)
+	if offsetsEnd > uint64(len(cff)) {
+		return 0, false
+	}
+	lastOffPos := offsetsStart + offSize*count
+	var lastOff uint64
+	for i := uint64(0); i < offSize; i++ {
+		lastOff = (lastOff << 8) | uint64(cff[lastOffPos+i])
+	}
+	if lastOff < 1 {
+		return 0, false
+	}
+	end := offsetsEnd + (lastOff - 1)
+	if end > uint64(len(cff)) {
+		return 0, false
+	}
+	return end, true
+}
+
+func findSFNTTable(data []byte, fontStart uint32, target string) ([]byte, bool) {
+	if uint64(fontStart)+12 > uint64(len(data)) {
+		return nil, false
+	}
+	numTables := uint64(binary.BigEndian.Uint16(data[fontStart+4 : fontStart+6]))
+	if numTables == 0 || uint64(fontStart)+12+numTables*16 > uint64(len(data)) {
+		return nil, false
+	}
+	recBase := uint64(fontStart) + 12
+	for i := uint64(0); i < numTables; i++ {
+		rec := data[recBase+i*16 : recBase+(i+1)*16]
+		if string(rec[:4]) == target {
+			tOff := uint64(binary.BigEndian.Uint32(rec[8:12]))
+			tLen := uint64(binary.BigEndian.Uint32(rec[12:16]))
+			if tOff == 0 || tOff+tLen > uint64(len(data)) {
+				return nil, false
+			}
+			return data[tOff : tOff+tLen], true
+		}
+	}
+	return nil, false
+}
+
+// findCmapSubtable selects the MS Unicode (platform 3, encoding 1/10) or Unicode
+// (platform 0) subtable matching ImGui's stbtt_InitFont_internal logic.
+func findCmapSubtable(cmap []byte) ([]byte, bool) {
+	if len(cmap) < 4 {
+		return nil, false
+	}
+	numTables := uint64(binary.BigEndian.Uint16(cmap[2:4]))
+	if 4+numTables*8 > uint64(len(cmap)) {
+		return nil, false
+	}
+
+	var selected []byte
+	found := false
+	for i := uint64(0); i < numTables; i++ {
+		rec := cmap[4+i*8 : 4+(i+1)*8]
+		platformID := binary.BigEndian.Uint16(rec[0:2])
+		encodingID := binary.BigEndian.Uint16(rec[2:4])
+		subOff := uint64(binary.BigEndian.Uint32(rec[4:8]))
+
+		supported := platformID == 0 || (platformID == 3 && (encodingID == 1 || encodingID == 10))
+		if !supported {
+			continue
+		}
+		if subOff < 4 || subOff+2 > uint64(len(cmap)) {
+			return nil, false
+		}
+		selected = cmap[subOff:]
+		found = true
+	}
+
+	return selected, found
+}
+
+// subfontHasCJKGlyphs reports whether the subfont's active MS/Unicode cmap subtable
+// maps common Simplified Chinese characters ('中' and '文') to non-zero glyph IDs.
+func subfontHasCJKGlyphs(data []byte, fontStart uint32) bool {
+	cmap, ok := findSFNTTable(data, fontStart, "cmap")
+	if !ok {
+		return false
+	}
+	sub, ok := findCmapSubtable(cmap)
+	if !ok {
+		return false
+	}
+
+	return cmapSubtableMapsRune(sub, 0x4E2D) && cmapSubtableMapsRune(sub, 0x6587)
+}
+
+func cmapSubtableMapsRune(sub []byte, cp uint32) bool {
+	if len(sub) < 2 {
+		return false
+	}
+	switch binary.BigEndian.Uint16(sub[0:2]) {
+	case 4:
+		return cmapFormat4MapsRune(sub, cp)
+	case 12:
+		return cmapFormat12MapsRune(sub, cp)
+	default:
+		return false
+	}
+}
+
+func cmapFormat4MapsRune(sub []byte, cp uint32) bool {
+	if cp > 0xFFFF || len(sub) < 16 {
+		return false
+	}
+	length := uint64(binary.BigEndian.Uint16(sub[2:4]))
+	if length < 16 || length > uint64(len(sub)) {
+		return false
+	}
+	sub = sub[:length]
+
+	segCountX2 := uint64(binary.BigEndian.Uint16(sub[6:8]))
+	if segCountX2 == 0 || segCountX2%2 != 0 {
+		return false
+	}
+	segCount := segCountX2 / 2
+	endCodeBase := uint64(14)
+	startCodeBase := endCodeBase + segCount*2 + 2
+	idDeltaBase := startCodeBase + segCount*2
+	idRangeOffsetBase := idDeltaBase + segCount*2
+	if idRangeOffsetBase+segCount*2 > uint64(len(sub)) {
+		return false
+	}
+
+	for i := uint64(0); i < segCount; i++ {
+		end := uint64(binary.BigEndian.Uint16(sub[endCodeBase+i*2 : endCodeBase+i*2+2]))
+		start := uint64(binary.BigEndian.Uint16(sub[startCodeBase+i*2 : startCodeBase+i*2+2]))
+		if uint64(cp) < start || uint64(cp) > end {
+			continue
+		}
+		idDelta := int32(int16(binary.BigEndian.Uint16(sub[idDeltaBase+i*2 : idDeltaBase+i*2+2])))
+		idRangeOffsetPos := idRangeOffsetBase + i*2
+		idRangeOffset := uint64(binary.BigEndian.Uint16(sub[idRangeOffsetPos : idRangeOffsetPos+2]))
+		if idRangeOffset == 0 {
+			return uint16(int32(cp)+idDelta) != 0
+		}
+		glyphPos := idRangeOffsetPos + idRangeOffset + (uint64(cp)-start)*2
+		if glyphPos+2 > uint64(len(sub)) {
+			return false
+		}
+		glyphID := binary.BigEndian.Uint16(sub[glyphPos : glyphPos+2])
+		if glyphID == 0 {
+			return false
+		}
+		return uint16(int32(glyphID)+idDelta) != 0
+	}
+
+	return false
+}
+
+func cmapFormat12MapsRune(sub []byte, cp uint32) bool {
+	if len(sub) < 16 {
+		return false
+	}
+	length := uint64(binary.BigEndian.Uint32(sub[4:8]))
+	if length < 16 || length > uint64(len(sub)) {
+		return false
+	}
+	sub = sub[:length]
+
+	numGroups := uint64(binary.BigEndian.Uint32(sub[12:16]))
+	if 16+numGroups*12 > uint64(len(sub)) {
+		return false
+	}
+
+	low, high := uint64(0), numGroups
+	for low < high {
+		mid := low + (high-low)/2
+		base := 16 + mid*12
+		startChar := binary.BigEndian.Uint32(sub[base : base+4])
+		endChar := binary.BigEndian.Uint32(sub[base+4 : base+8])
+		if cp < startChar {
+			high = mid
+		} else if cp > endChar {
+			low = mid + 1
+		} else {
+			startGlyph := binary.BigEndian.Uint32(sub[base+8 : base+12])
+			return startGlyph+(cp-startChar) != 0
+		}
+	}
+
+	return false
 }
 
 func subfontMatchesSimplifiedChinese(data []byte, fontStart uint32) bool {
