@@ -1,4 +1,11 @@
 #!/bin/bash
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <version> [snapshot]" >&2
+  exit 1
+fi
+
 export GOOS=windows
 export GOARCH=amd64
 export CGO_ENABLED=1
@@ -12,19 +19,53 @@ export TARGET_DIR=./dist/artifacts
 exec=$1
 build=$1
 
+if [[ ! $1 =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
+  echo "Error: version '$1' must have 1 to 4 dot-separated numeric parts" >&2
+  exit 1
+fi
+
 IFS='.' read -ra verParts <<< "$1"
-verMajor=${verParts[0]:-0}
-verMinor=${verParts[1]:-0}
-verPatch=${verParts[2]:-0}
-verBuild=${verParts[3]:-0}
+if [[ ${#verParts[@]} -lt 1 || ${#verParts[@]} -gt 4 ]]; then
+  echo "Error: version '$1' must have 1 to 4 dot-separated numeric parts" >&2
+  exit 1
+fi
+
+if [[ $# -gt 1 && ${#verParts[@]} -ge 4 ]]; then
+  echo "Error: cannot combine a 4-part version '$1' with snapshot '$2'" >&2
+  exit 1
+fi
+
+validate_pe_part() {
+  local name=$1
+  local val=$2
+  if [[ ! $val =~ ^[0-9]+$ ]]; then
+    echo "Error: invalid $name '$val' (must be an integer in 0..65535)" >&2
+    exit 1
+  fi
+  local normalized=${val#"${val%%[!0]*}"}
+  normalized=${normalized:-0}
+  if (( ${#normalized} > 5 || 10#$normalized > 65535 )); then
+    echo "Error: invalid $name '$val' (must be an integer in 0..65535)" >&2
+    exit 1
+  fi
+}
+
+for part in "${verParts[@]}"; do
+  validate_pe_part "version segment" "$part"
+done
+
+verMajor=$((10#${verParts[0]:-0}))
+verMinor=$((10#${verParts[1]:-0}))
+verPatch=$((10#${verParts[2]:-0}))
+verBuild=$((10#${verParts[3]:-0}))
 
 buildMode=${DANSER_BUILD_MODE:-"0"}
 
-if [[ $# > 1 ]]
-then
+if [[ $# -gt 1 ]]; then
+  validate_pe_part "snapshot number" "$2"
   exec+='-s'$2
   build+='-snapshot'$2
-  verBuild=$2
+  verBuild=$((10#$2))
 fi
 
 ver="${verMajor},${verMinor},${verPatch},${verBuild}"
@@ -89,7 +130,7 @@ $resgen <<< $resLauncher
 
 $CC <<< --verbose -O3 -D LAUNCHER -o $BUILD_DIR/danser.exe -I. cmain/main_danser.c -I$BUILD_DIR/ -L$BUILD_DIR/ -ldanser-core $BUILD_DIR/danser.syso -municode
 
-rm $BUILD_DIR/{danser.syso,danser-core.h}
+rm -f $BUILD_DIR/{danser.syso,danser-core.h}
 
 go run tools/ffmpeg/ffmpeg.go $BUILD_DIR/
 

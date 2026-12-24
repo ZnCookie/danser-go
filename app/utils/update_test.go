@@ -4,6 +4,11 @@ import "testing"
 
 func TestParseAndCompareVersion(t *testing.T) {
 	ordered := []string{
+		"0.0.0-s0",
+		"0.0.0",
+		"0.0.1000",
+		"0.0.4095",
+		"0.1.0",
 		"0.6.7-s12",
 		"0.6.7",
 		"0.12.0-s1",
@@ -11,9 +16,14 @@ func TestParseAndCompareVersion(t *testing.T) {
 		"0.12.0.1-s1",
 		"0.12.0.1",
 		"0.12.0.2",
+		"0.12.1-s0",
+		"0.12.1-s9999",
+		"0.12.1-s10000",
+		"0.12.1-s32766",
 		"0.12.1",
 		"0.12.1.1",
 		"1.0.0",
+		"4095.4095.4095.4095",
 	}
 
 	for i := 0; i < len(ordered); i++ {
@@ -23,6 +33,10 @@ func TestParseAndCompareVersion(t *testing.T) {
 		}
 		if vi.compare(vi) != 0 {
 			t.Errorf("%q should compare equal to itself", ordered[i])
+		}
+		ti := TransformVersion(ordered[i])
+		if ti == 0 {
+			t.Errorf("TransformVersion(%q) = 0, want non-zero", ordered[i])
 		}
 		for j := i + 1; j < len(ordered); j++ {
 			vj, err := parseVersion(ordered[j])
@@ -35,8 +49,9 @@ func TestParseAndCompareVersion(t *testing.T) {
 			if vj.compare(vi) <= 0 {
 				t.Errorf("expected %q > %q, got compare=%d", ordered[j], ordered[i], vj.compare(vi))
 			}
-			if TransformVersion(ordered[i]) >= TransformVersion(ordered[j]) {
-				t.Errorf("expected TransformVersion(%q) < TransformVersion(%q)", ordered[i], ordered[j])
+			tj := TransformVersion(ordered[j])
+			if ti >= tj {
+				t.Errorf("expected TransformVersion(%q) (%d) < TransformVersion(%q) (%d)", ordered[i], ti, ordered[j], tj)
 			}
 		}
 	}
@@ -45,6 +60,10 @@ func TestParseAndCompareVersion(t *testing.T) {
 		{"0.12.0", "0.12.0.0"},
 		{"0.12.0.1", "v0.12.0.1"},
 		{"0.6.7-s12", "0.6.7-snapshot12"},
+		{"0.12.1-zh", "0.12.1"},
+		{"0.12.1-stable", "0.12.1"},
+		{"0.12.1-dev", "0.12.1"},
+		{"0.12.1-s10000", "0.12.1-snapshot10000"},
 	}
 	for _, pair := range equalPairs {
 		a, err := parseVersion(pair[0])
@@ -58,9 +77,27 @@ func TestParseAndCompareVersion(t *testing.T) {
 		if a.compare(b) != 0 {
 			t.Errorf("expected %q == %q, got compare=%d", pair[0], pair[1], a.compare(b))
 		}
+		ta, tb := TransformVersion(pair[0]), TransformVersion(pair[1])
+		if ta == 0 || ta != tb {
+			t.Errorf("expected TransformVersion(%q) (%d) == TransformVersion(%q) (%d) != 0", pair[0], ta, pair[1], tb)
+		}
 	}
 
-	invalid := []string{"", "invalid", "1.2.3.4.5", "0.12.x"}
+	invalid := []string{
+		"",
+		"invalid",
+		"1.2.3.4.5",
+		"0.12.x",
+		"0.0.4096",
+		"4096.0.0",
+		"0.0.0.4096",
+		"0.0.70000",
+		"0.12.1-s32767",
+		"0.12.1-s99999",
+		"0.12.1-snapshot",
+		"0.12.1-snapshot32767",
+		"0.12.1-snapshotabc",
+	}
 	for _, in := range invalid {
 		if _, err := parseVersion(in); err == nil {
 			t.Errorf("parseVersion(%q) expected error, got nil", in)

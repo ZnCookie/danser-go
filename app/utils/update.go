@@ -42,9 +42,23 @@ func GetLatestVersionFromGitHub() (url string, tag string, err error) {
 	return data.URL, data.Tag, nil
 }
 
+const (
+	maxVersionPart = 4095  // 12 bits (0xFFF)
+	maxSnapshot    = 32766 // snapshot + 1 fits in 1..32767 (15 bits); release is 32768 (1 << 15)
+	releaseSnapKey = 1 << 15
+)
+
 type parsedVersion struct {
-	parts    [4]uint16 // major, minor, patch, revision (missing trailing segments default to 0)
-	snapshot uint16    // 9999 for non-snapshot release, or parsed snapshot number
+	parts      [4]uint16 // major, minor, patch, revision (each 0..maxVersionPart)
+	isSnapshot bool
+	snapshot   uint16 // 0..maxSnapshot when isSnapshot == true
+}
+
+func (v parsedVersion) snapSortKey() uint64 {
+	if v.isSnapshot {
+		return uint64(v.snapshot) + 1
+	}
+	return releaseSnapKey
 }
 
 func (v parsedVersion) compare(other parsedVersion) int {
@@ -57,14 +71,27 @@ func (v parsedVersion) compare(other parsedVersion) int {
 		}
 	}
 
-	if v.snapshot < other.snapshot {
+	vs, os := v.snapSortKey(), other.snapSortKey()
+	if vs < os {
 		return -1
 	}
-	if v.snapshot > other.snapshot {
+	if vs > os {
 		return 1
 	}
 
 	return 0
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // parseVersion parses a 1-to-4-part version string (e.g. 0.12.0, 0.12.0.1, 0.12.0-s12)
@@ -87,16 +114,35 @@ func parseVersion(version string) (parsedVersion, error) {
 		if err != nil {
 			return parsedVersion{}, fmt.Errorf("invalid version segment %q in %q: %w", s, version, err)
 		}
+		if n > maxVersionPart {
+			return parsedVersion{}, fmt.Errorf("version segment %q in %q exceeds maximum %d", s, version, maxVersionPart)
+		}
 		parsed.parts[i] = uint16(n)
 	}
 
-	parsed.snapshot = 9999
 	if len(currentSplit) > 1 && !strings.HasPrefix(currentSplit[1], "dev") {
-		snapStr := strings.TrimPrefix(strings.TrimPrefix(currentSplit[1], "s"), "napshot")
-		if snapStr != "" {
-			if n, err := strconv.ParseUint(snapStr, 10, 16); err == nil && n < 9999 {
-				parsed.snapshot = uint16(n)
+		suf := currentSplit[1]
+		var snapStr string
+		var isSnapshotSuffix bool
+
+		if rest, ok := strings.CutPrefix(suf, "snapshot"); ok {
+			snapStr = rest
+			isSnapshotSuffix = true
+		} else if rest, ok := strings.CutPrefix(suf, "s"); ok && isAllASCIIDigits(rest) {
+			snapStr = rest
+			isSnapshotSuffix = true
+		}
+
+		if isSnapshotSuffix {
+			n, err := strconv.ParseUint(snapStr, 10, 16)
+			if err != nil {
+				return parsedVersion{}, fmt.Errorf("invalid snapshot number %q in %q: %w", snapStr, version, err)
 			}
+			if n > maxSnapshot {
+				return parsedVersion{}, fmt.Errorf("snapshot number %d in %q exceeds maximum %d", n, version, maxSnapshot)
+			}
+			parsed.isSnapshot = true
+			parsed.snapshot = uint16(n)
 		}
 	}
 
@@ -104,13 +150,20 @@ func parseVersion(version string) (parsedVersion, error) {
 }
 
 // TransformVersion converts a version string into a comparable uint64 (0 on error).
+// Encoding: 4 x 12-bit version parts (bits 16..63) | 16-bit snapshot/release key (bits 0..15).
+// Snapshot n encodes as n+1 (1..32767); release encodes as 32768 (1<<15), so valid versions are never 0
+// and ordering matches parsedVersion.compare exactly.
 func TransformVersion(version string) uint64 {
 	v, err := parseVersion(version)
 	if err != nil {
 		return 0
 	}
 
-	return (((uint64(v.parts[0])*1000+uint64(v.parts[1]))*1000+uint64(v.parts[2]))*1000+uint64(v.parts[3]))*10000 + uint64(v.snapshot)
+	return (uint64(v.parts[0]) << 52) |
+		(uint64(v.parts[1]) << 40) |
+		(uint64(v.parts[2]) << 28) |
+		(uint64(v.parts[3]) << 16) |
+		v.snapSortKey()
 }
 
 type UpdateStatus int
