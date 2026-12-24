@@ -117,13 +117,12 @@ func (slider *Slider) Init(ruleSet *OsuRuleSet, object objects.IHitObject, playe
 func (slider *Slider) UpdateClickFor(player *difficultyPlayer, time int64) bool {
 	state := slider.state[player]
 
-	position := slider.hitSlider.GetStackedStartPositionMod(player.diff)
-
 	clicked := player.leftCondE || player.rightCondE
 
-	inRadius := player.cursor.RawPosition.Dst(position) <= player.diff.GetRadius()
-
 	if clicked && !state.isStartHit && (!state.isHit || player.diff.CheckModActive(difficulty.Lazer)) {
+		position := slider.hitSlider.GetStackedStartPositionMod(player.diff)
+		inRadius := player.cursor.RawPosition.Dst(position) <= player.diff.GetRadius()
+
 		action := slider.ruleSet.CanBeHit(time, slider, player)
 
 		if inRadius {
