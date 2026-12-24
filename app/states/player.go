@@ -35,6 +35,7 @@ import (
 	batch2 "github.com/wieku/danser-go/framework/graphics/batch"
 	"github.com/wieku/danser-go/framework/graphics/effects"
 	"github.com/wieku/danser-go/framework/graphics/font"
+	"github.com/wieku/danser-go/framework/graphics/hacks"
 	"github.com/wieku/danser-go/framework/graphics/shape"
 	"github.com/wieku/danser-go/framework/graphics/texture"
 	"github.com/wieku/danser-go/framework/math/animation"
@@ -160,7 +161,12 @@ func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 	graphics.LoadTextures()
 
 	if settings.Graphics.Experimental.UsePersistentBuffers {
-		player.batch = batch2.NewQuadBatchPersistent()
+		if hacks.HasBufferStorage {
+			player.batch = batch2.NewQuadBatchPersistent()
+		} else {
+			log.Println("GL_ARB_buffer_storage is not supported, falling back to standard VBO instead of persistent buffers")
+			player.batch = batch2.NewQuadBatch()
+		}
 	} else {
 		player.batch = batch2.NewQuadBatch()
 	}

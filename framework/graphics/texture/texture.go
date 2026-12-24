@@ -1,6 +1,9 @@
 package texture
 
 import (
+	"runtime"
+	"unsafe"
+
 	"github.com/go-gl/gl/v3.3-core/gl"
 
 	"github.com/wieku/danser-go/framework/graphics/hacks"
@@ -127,14 +130,105 @@ func (store *textureStore) Bind(loc uint) {
 	gl.BindTextureUnit(uint32(loc), store.id)
 }
 
+func (store *textureStore) uploadAllLayers(ptr unsafe.Pointer) {
+	var prevAlignment int32
+	gl.GetIntegerv(gl.UNPACK_ALIGNMENT, &prevAlignment)
+	if prevAlignment != 1 {
+		gl.PixelStorei(gl.UNPACK_ALIGNMENT, 1)
+	}
+
+	amdHack := store.binding == 0 && hacks.IsOldAMD
+	if amdHack {
+		gl.BindTextureUnit(11, store.id)
+	}
+
+	for layer := int32(0); layer < store.layers; layer++ {
+		gl.TextureSubImage3D(store.id, 0, 0, 0, layer, store.width, store.height, 1, store.format.Format(), store.format.Type(), ptr)
+	}
+
+	if amdHack {
+		gl.BindTextureUnit(uint32(store.binding), store.id)
+	}
+
+	if prevAlignment != 1 {
+		gl.PixelStorei(gl.UNPACK_ALIGNMENT, prevAlignment)
+	}
+}
+
 func (store *textureStore) Clear() {
-	gl.ClearTexImage(store.id, 0, store.format.Format(), store.format.Type(), gl.Ptr(nil))
+	if hacks.HasClearTexture {
+		gl.ClearTexImage(store.id, 0, store.format.Format(), store.format.Type(), gl.Ptr(nil))
+		return
+	}
+
+	if store.width <= 0 || store.height <= 0 || store.layers <= 0 {
+		return
+	}
+
+	bytesPerComponent := 1
+	if store.format.Type() == gl.FLOAT {
+		bytesPerComponent = 4
+	}
+
+	data := make([]uint8, int(store.width)*int(store.height)*store.format.Size()*bytesPerComponent)
+	store.uploadAllLayers(gl.Ptr(data))
+	runtime.KeepAlive(data)
 }
 
 func (store *textureStore) ClearColor(clearColor color2.Color) {
-	clr := clearColor.ToIntArray()
+	if hacks.HasClearTexture {
+		clr := clearColor.ToIntArray()
 
-	gl.ClearTexImage(store.id, 0, store.format.Format(), store.format.Type(), gl.Ptr(&clr[0]))
+		gl.ClearTexImage(store.id, 0, store.format.Format(), store.format.Type(), gl.Ptr(&clr[0]))
+		return
+	}
+
+	if store.width <= 0 || store.height <= 0 || store.layers <= 0 {
+		return
+	}
+
+	if clearColor == (color2.Color{}) {
+		store.Clear()
+		return
+	}
+
+	pixelCount := int(store.width) * int(store.height)
+	channels := store.format.Size()
+
+	if store.format.Type() == gl.FLOAT {
+		data := make([]float32, pixelCount*channels)
+		src := [4]float32{clearColor.R, clearColor.G, clearColor.B, clearColor.A}
+		copy(data[:channels], src[:channels])
+
+		for filled := channels; filled < len(data); filled *= 2 {
+			copy(data[filled:], data[:filled])
+		}
+
+		store.uploadAllLayers(gl.Ptr(data))
+		runtime.KeepAlive(data)
+		return
+	}
+
+	clr := clearColor.ToIntArray()
+	var pixel [4]uint8
+	switch store.format {
+	case BGR:
+		pixel[0], pixel[1], pixel[2] = clr[2], clr[1], clr[0]
+	case BGRA:
+		pixel[0], pixel[1], pixel[2], pixel[3] = clr[2], clr[1], clr[0], clr[3]
+	default:
+		copy(pixel[:], clr)
+	}
+
+	data := make([]uint8, pixelCount*channels)
+	copy(data[:channels], pixel[:channels])
+
+	for filled := channels; filled < len(data); filled *= 2 {
+		copy(data[filled:], data[:filled])
+	}
+
+	store.uploadAllLayers(gl.Ptr(data))
+	runtime.KeepAlive(data)
 }
 
 func (store *textureStore) SetFiltering(min, mag Filter) {

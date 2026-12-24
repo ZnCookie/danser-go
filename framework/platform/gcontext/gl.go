@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -27,6 +28,10 @@ func GLInit(debugLogs bool, additionalExtensions ...string) error {
 	if err != nil {
 		return err
 	}
+
+	hacks.HasBufferStorage = sdl.GL_ExtensionSupported("GL_ARB_buffer_storage")
+	hacks.HasClearTexture = sdl.GL_ExtensionSupported("GL_ARB_clear_texture")
+	hacks.HasGetTextureSubImage = sdl.GL_ExtensionSupported("GL_ARB_get_texture_sub_image")
 
 	glVendor := C.GoString((*C.char)(unsafe.Pointer(gl.GetString(gl.VENDOR))))
 	glRenderer := C.GoString((*C.char)(unsafe.Pointer(gl.GetString(gl.RENDERER))))
@@ -67,6 +72,8 @@ func GLInit(debugLogs bool, additionalExtensions ...string) error {
 	log.Println("GL Version:   ", glVersion)
 	log.Println("GLSL Version: ", glslVersion)
 	log.Println("GL Extensions:", extensions)
+	log.Printf("GL Optional Extensions: GL_ARB_buffer_storage=%t, GL_ARB_clear_texture=%t, GL_ARB_get_texture_sub_image=%t",
+		hacks.HasBufferStorage, hacks.HasClearTexture, hacks.HasGetTextureSubImage)
 	log.Println("OpenGL initialized!")
 
 	if debugLogs {
@@ -90,11 +97,9 @@ func GLInit(debugLogs bool, additionalExtensions ...string) error {
 
 func extensionCheck(additionalExtensions []string) (ret error) {
 	extensions := []string{
-		"GL_ARB_clear_texture",
 		"GL_ARB_direct_state_access",
 		"GL_ARB_texture_storage",
 		"GL_ARB_vertex_attrib_binding",
-		"GL_ARB_buffer_storage",
 	}
 
 	if additionalExtensions != nil {
@@ -110,6 +115,10 @@ func extensionCheck(additionalExtensions []string) (ret error) {
 	}
 
 	if len(notSupported) > 0 {
+		if runtime.GOOS == "linux" {
+			return fmt.Errorf("your GPU does not support one or more required OpenGL extensions: %s. Please update your graphics drivers/Mesa or upgrade your GPU (you can also try running with MESA_LOADER_DRIVER_OVERRIDE=zink)", notSupported)
+		}
+
 		return fmt.Errorf("your GPU does not support one or more required OpenGL extensions: %s. Please update your graphics drivers or upgrade your GPU", notSupported)
 	}
 

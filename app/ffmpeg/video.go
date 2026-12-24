@@ -21,6 +21,7 @@ import (
 	"github.com/wieku/danser-go/framework/frame"
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/graphics/effects"
+	"github.com/wieku/danser-go/framework/graphics/hacks"
 	"github.com/wieku/danser-go/framework/graphics/texture"
 	"github.com/wieku/danser-go/framework/platform"
 	"github.com/wieku/danser-go/framework/util/pixconv"
@@ -54,6 +55,7 @@ type PBO struct {
 	handle     uint32
 	memPointer unsafe.Pointer
 	data       []byte
+	persistent bool
 
 	convFormat pixconv.PixFmt
 
@@ -71,11 +73,18 @@ func createPBO(format pixconv.PixFmt) *PBO {
 	}
 
 	gl.CreateBuffers(1, &pbo.handle)
-	gl.NamedBufferStorage(pbo.handle, glSize, gl.Ptr(nil), gl.MAP_PERSISTENT_BIT|gl.MAP_COHERENT_BIT|gl.MAP_READ_BIT)
 
-	pbo.memPointer = gl.MapNamedBufferRange(pbo.handle, 0, glSize, gl.MAP_PERSISTENT_BIT|gl.MAP_COHERENT_BIT|gl.MAP_READ_BIT)
+	if hacks.HasBufferStorage {
+		gl.NamedBufferStorage(pbo.handle, glSize, gl.Ptr(nil), gl.MAP_PERSISTENT_BIT|gl.MAP_COHERENT_BIT|gl.MAP_READ_BIT)
 
-	pbo.data = unsafe.Slice((*byte)(pbo.memPointer), glSize)
+		pbo.memPointer = gl.MapNamedBufferRange(pbo.handle, 0, glSize, gl.MAP_PERSISTENT_BIT|gl.MAP_COHERENT_BIT|gl.MAP_READ_BIT)
+		pbo.data = unsafe.Slice((*byte)(pbo.memPointer), glSize)
+		pbo.persistent = true
+	} else {
+		gl.NamedBufferData(pbo.handle, glSize, gl.Ptr(nil), gl.STREAM_READ)
+
+		pbo.data = make([]byte, glSize)
+	}
 
 	return pbo
 }
@@ -107,6 +116,15 @@ func startVideo(fps, _w, _h int) {
 		parsedFormat = pixconv.I444
 	case "nv12":
 		parsedFormat = pixconv.NV12
+	}
+
+	if parsedFormat != pixconv.ARGB && !hacks.HasGetTextureSubImage {
+		log.Printf("GL_ARB_get_texture_sub_image is not supported, falling back to rgb24 readback (ffmpeg will convert to %s)", outputFormat)
+		parsedFormat = pixconv.ARGB
+	}
+
+	if !hacks.HasBufferStorage {
+		log.Println("GL_ARB_buffer_storage is not supported, using non-persistent PBO readback fallback")
 	}
 
 	var filters []string
@@ -421,6 +439,16 @@ func checkData(waitForFirst, waitForAll bool) { // I tried to do that on another
 		}
 
 		gl.DeleteSync(pbo.sync)
+
+		if !pbo.persistent {
+			ptr := gl.MapNamedBufferRange(pbo.handle, 0, len(pbo.data), gl.MAP_READ_BIT)
+			if ptr != nil {
+				copy(pbo.data, unsafe.Slice((*byte)(ptr), len(pbo.data)))
+				gl.UnmapNamedBuffer(pbo.handle)
+			} else {
+				gl.GetNamedBufferSubData(pbo.handle, 0, len(pbo.data), gl.Ptr(pbo.data))
+			}
+		}
 
 		frameReadQueue = frameReadQueue[1:]
 

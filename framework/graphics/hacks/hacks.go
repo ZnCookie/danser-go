@@ -7,3 +7,10 @@ var IsIntel bool
 // Old AMD drivers on TeraScale GPUs (15.201.xxx.xxx) have some weird problems with texture upload.
 // To work correctly, it has to be uploaded on another unit than the one that's frequently used for rendering
 var IsOldAMD bool
+
+// Optional OpenGL extension capability flags populated during gcontext.GLInit.
+var (
+	HasBufferStorage      bool
+	HasClearTexture       bool
+	HasGetTextureSubImage bool
+)
