@@ -7,12 +7,17 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
 
-const ffmpegVersion = "8.1"
+const (
+	ffmpegVersion       = "8.1"
+	maxSymlinkHops      = 16
+	maxSymlinkTargetLen = 4096
+)
 
 func archiveNameForOS(goos string) string {
 	if goos == "windows" {
@@ -33,6 +38,115 @@ func isSafeFlatName(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
 }
 
+func normalizeZipPath(name string) string {
+	return strings.ReplaceAll(name, "\\", "/")
+}
+
+func isValidZipPath(p string) bool {
+	return p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "../")
+}
+
+func readSymlinkTarget(f *zip.File) (string, error) {
+	r, err := f.Open()
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+
+	data, err := io.ReadAll(io.LimitReader(r, maxSymlinkTargetLen+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxSymlinkTargetLen {
+		return "", fmt.Errorf("symlink target exceeds %d bytes", maxSymlinkTargetLen)
+	}
+	return string(data), nil
+}
+
+func resolveSymlinkPath(curPath, target string) (string, error) {
+	if target == "" {
+		return "", fmt.Errorf("empty symlink target")
+	}
+	if strings.ContainsRune(target, 0) {
+		return "", fmt.Errorf("symlink target contains NUL byte")
+	}
+
+	norm := normalizeZipPath(target)
+	if strings.HasPrefix(norm, "/") {
+		return "", fmt.Errorf("absolute symlink target is not allowed")
+	}
+
+	var parts []string
+	if dir := path.Dir(curPath); dir != "." && dir != "" {
+		parts = strings.Split(dir, "/")
+	}
+
+	for _, seg := range strings.Split(norm, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(parts) == 0 {
+				return "", fmt.Errorf("symlink target escapes archive root")
+			}
+			parts = parts[:len(parts)-1]
+		default:
+			parts = append(parts, seg)
+		}
+	}
+
+	if len(parts) == 0 {
+		return "", fmt.Errorf("symlink target resolves to archive root")
+	}
+	return strings.Join(parts, "/"), nil
+}
+
+func resolveZipEntry(f *zip.File, entries map[string]*zip.File) (*zip.File, error) {
+	curPath := path.Clean(normalizeZipPath(f.Name))
+	if !isValidZipPath(curPath) {
+		return nil, fmt.Errorf("invalid archive entry path %q", f.Name)
+	}
+
+	cur := f
+	seen := make(map[string]bool)
+
+	for hops := 0; ; hops++ {
+		mode := cur.Mode()
+		if mode&os.ModeSymlink == 0 {
+			if !mode.IsRegular() {
+				return nil, fmt.Errorf("archive entry %q is not a regular file (mode %v)", cur.Name, mode)
+			}
+			return cur, nil
+		}
+
+		if seen[curPath] {
+			return nil, fmt.Errorf("symlink loop detected resolving %q at %q", f.Name, curPath)
+		}
+		if hops >= maxSymlinkHops {
+			return nil, fmt.Errorf("too many symlink hops resolving %q (max %d)", f.Name, maxSymlinkHops)
+		}
+		seen[curPath] = true
+
+		target, err := readSymlinkTarget(cur)
+		if err != nil {
+			return nil, fmt.Errorf("reading symlink %q: %w", cur.Name, err)
+		}
+
+		nextPath, err := resolveSymlinkPath(curPath, target)
+		if err != nil {
+			return nil, fmt.Errorf("resolving symlink %q -> %q: %w", cur.Name, target, err)
+		}
+
+		next, ok := entries[nextPath]
+		if !ok {
+			return nil, fmt.Errorf("symlink %q target %q (%q) not found in archive", cur.Name, target, nextPath)
+		}
+
+		cur = next
+		curPath = nextPath
+	}
+}
+
 func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 	if err := os.MkdirAll(filepath.Join(targetDir, "ffmpeg"), 0755); err != nil {
 		return err
@@ -47,16 +161,26 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 		}
 	}
 
+	entries := make(map[string]*zip.File, len(zipFile.File))
+	for _, f := range zipFile.File {
+		key := path.Clean(normalizeZipPath(f.Name))
+		if !isValidZipPath(key) {
+			continue
+		}
+		entries[key] = f
+	}
+
 	log.Println("Starting unpacking...")
 
 	unpackedBins := 0
+	unpackedLibs := 0
 
 	for _, f := range zipFile.File {
 		if f.FileInfo().IsDir() {
 			continue
 		}
 
-		strName := stripTopDir(strings.ReplaceAll(f.Name, "\\", "/"))
+		strName := stripTopDir(normalizeZipPath(f.Name))
 
 		if strings.HasPrefix(strName, "bin/") {
 			base := strings.TrimPrefix(strName, "bin/")
@@ -69,7 +193,11 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 				dst = filepath.Join(targetDir, "ffmpeg", "bin", base)
 			}
 
-			if err := unpack(f, dst); err != nil {
+			target, err := resolveZipEntry(f, entries)
+			if err != nil {
+				return err
+			}
+			if err := unpack(target, dst); err != nil {
 				return err
 			}
 			unpackedBins++
@@ -83,15 +211,23 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 
 			matches := len(strings.Split(strName, ".")) == 3 // matching lib***.so.version
 			if matches {
-				if err := unpack(f, filepath.Join(targetDir, "ffmpeg", "lib", base)); err != nil {
+				target, err := resolveZipEntry(f, entries)
+				if err != nil {
 					return err
 				}
+				if err := unpack(target, filepath.Join(targetDir, "ffmpeg", "lib", base)); err != nil {
+					return err
+				}
+				unpackedLibs++
 			}
 		}
 	}
 
 	if unpackedBins == 0 {
 		return fmt.Errorf("no ffmpeg binaries unpacked from archive")
+	}
+	if goos == "linux" && unpackedLibs == 0 {
+		return fmt.Errorf("no ffmpeg shared libraries unpacked from archive")
 	}
 
 	return nil

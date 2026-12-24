@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,49 @@ import (
 	"strings"
 	"testing"
 )
+
+type testZipEntry struct {
+	name    string
+	content string
+	mode    os.FileMode
+}
+
+func buildTestZipEntries(t *testing.T, entries []testZipEntry) *zip.Reader {
+	t.Helper()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, entry := range entries {
+		var (
+			w   io.Writer
+			err error
+		)
+		if entry.mode != 0 {
+			hdr := &zip.FileHeader{Name: entry.name}
+			hdr.SetMode(entry.mode)
+			w, err = zw.CreateHeader(hdr)
+		} else {
+			w, err = zw.Create(entry.name)
+		}
+		if err != nil {
+			t.Fatalf("Create(%s): %v", entry.name, err)
+		}
+		if !strings.HasSuffix(entry.name, "/") {
+			if _, err := io.WriteString(w, entry.content); err != nil {
+				t.Fatalf("Write(%s): %v", entry.name, err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("Close zip: %v", err)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+	return zr
+}
 
 func buildTestZip(t *testing.T, entries map[string]string) *zip.Reader {
 	t.Helper()
@@ -158,5 +202,263 @@ func TestUnpackArchiveEmptyFails(t *testing.T) {
 
 	if err := unpackArchive(zr, t.TempDir(), "linux"); err == nil {
 		t.Fatal("expected error when no binaries are unpacked, got nil")
+	}
+}
+
+func TestUnpackArchiveLinuxRequiresLibs(t *testing.T) {
+	zr := buildTestZip(t, map[string]string{
+		"ffmpeg-n8.1/bin/ffmpeg":               "ffmpeg-bin",
+		"ffmpeg-n8.1/lib/libavcodec.so":        "skip-unversioned",
+		"ffmpeg-n8.1/lib/libavcodec.so.62.1.0": "skip-fullver",
+	})
+
+	err := unpackArchive(zr, t.TempDir(), "linux")
+	if err == nil {
+		t.Fatal("expected error when no shared libraries are unpacked on linux, got nil")
+	}
+	if !strings.Contains(err.Error(), "shared libraries") {
+		t.Errorf("error = %q, want substring %q", err.Error(), "shared libraries")
+	}
+}
+
+func TestUnpackArchiveSymlinkResolution(t *testing.T) {
+	const top = "ffmpeg-n8.1-latest-linux64-gpl-shared-8.1/"
+	tests := []struct {
+		name    string
+		entries []testZipEntry
+		want    map[string]string
+		skipped []string
+	}{
+		{
+			name: "single-hop lib symlink before target",
+			entries: []testZipEntry{
+				{name: top + "lib/libavcodec.so.62", content: "libavcodec.so.62.28.103", mode: os.ModeSymlink | 0777},
+				{name: top + "lib/libavcodec.so", content: "broken-skipped-link.so", mode: os.ModeSymlink | 0777},
+				{name: top + "lib/libavcodec.so.62.28.103", content: "REAL-ELF-AVCODEC", mode: 0755},
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+			},
+			want: map[string]string{
+				"ffmpeg/bin/ffmpeg":           "ffmpeg-bin",
+				"ffmpeg/lib/libavcodec.so.62": "REAL-ELF-AVCODEC",
+			},
+			skipped: []string{
+				"ffmpeg/lib/libavcodec.so",
+				"ffmpeg/lib/libavcodec.so.62.28.103",
+			},
+		},
+		{
+			name: "multi-hop lib and bin symlinks before targets",
+			entries: []testZipEntry{
+				{name: top + "lib/libavutil.so.60", content: "libavutil.so", mode: os.ModeSymlink | 0777},
+				{name: top + "lib/libavutil.so", content: "./libavutil.so.60.26.103", mode: os.ModeSymlink | 0777},
+				{name: top + "bin/ffprobe", content: "ffprobe-alias", mode: os.ModeSymlink | 0777},
+				{name: top + "bin/ffprobe-alias", content: "../share/ffprobe-real", mode: os.ModeSymlink | 0777},
+				{name: top + "lib/libavutil.so.60.26.103", content: "REAL-ELF-AVUTIL", mode: 0755},
+				{name: top + "share/ffprobe-real", content: "REAL-FFPROBE", mode: 0755},
+			},
+			want: map[string]string{
+				"ffmpeg/bin/ffprobe":         "REAL-FFPROBE",
+				"ffmpeg/lib/libavutil.so.60": "REAL-ELF-AVUTIL",
+			},
+			skipped: []string{
+				"ffmpeg/lib/libavutil.so",
+				"ffmpeg/lib/libavutil.so.60.26.103",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			zr := buildTestZipEntries(t, tc.entries)
+			tmp := t.TempDir()
+			if err := unpackArchive(zr, tmp, "linux"); err != nil {
+				t.Fatalf("unpackArchive(linux): %v", err)
+			}
+
+			for rel, want := range tc.want {
+				full := filepath.Join(tmp, filepath.FromSlash(rel))
+				info, err := os.Lstat(full)
+				if err != nil {
+					t.Fatalf("Lstat(%s): %v", rel, err)
+				}
+				if !info.Mode().IsRegular() {
+					t.Fatalf("%s mode = %v, want regular file", rel, info.Mode())
+				}
+				data, err := os.ReadFile(full)
+				if err != nil {
+					t.Fatalf("ReadFile(%s): %v", rel, err)
+				}
+				if string(data) != want {
+					t.Errorf("%s = %q, want %q", rel, string(data), want)
+				}
+			}
+
+			for _, rel := range tc.skipped {
+				full := filepath.Join(tmp, filepath.FromSlash(rel))
+				if _, err := os.Lstat(full); !os.IsNotExist(err) {
+					t.Errorf("expected %s to be skipped, lstat err = %v", rel, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnpackArchiveSymlinkRejections(t *testing.T) {
+	const top = "ffmpeg-n8.1/"
+
+	chainEntries := func(hops int) []testZipEntry {
+		entries := make([]testZipEntry, 0, hops+2)
+		entries = append(entries, testZipEntry{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755})
+		for i := 0; i < hops; i++ {
+			name := fmt.Sprintf("%slib/libavcodec.so.%d", top, i)
+			if i == 0 {
+				name = top + "lib/libavcodec.so.62"
+			}
+			target := fmt.Sprintf("libavcodec.so.%d", i+1)
+			if i == hops-1 {
+				target = "libavcodec.so.62.28.103"
+			}
+			entries = append(entries, testZipEntry{name: name, content: target, mode: os.ModeSymlink | 0777})
+		}
+		entries = append(entries, testZipEntry{name: top + "lib/libavcodec.so.62.28.103", content: "REAL-ELF", mode: 0755})
+		return entries
+	}
+
+	tests := []struct {
+		name    string
+		entries []testZipEntry
+		wantErr string
+	}{
+		{
+			name: "missing target",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "libavcodec.so.62.28.103", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "not found",
+		},
+		{
+			name: "absolute posix target",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "/etc/passwd", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "absolute",
+		},
+		{
+			name: "absolute backslash target",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: `\etc\passwd`, mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "absolute",
+		},
+		{
+			name: "escaping archive root from lib",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "../../../etc/passwd", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "escapes archive root",
+		},
+		{
+			name: "escaping archive root from bin",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "../../../bin/sh", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "escapes archive root",
+		},
+		{
+			name: "self loop",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "libavcodec.so.62", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "loop",
+		},
+		{
+			name: "two-node loop",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "libavcodec.so", mode: os.ModeSymlink | 0777},
+				{name: top + "lib/libavcodec.so", content: "libavcodec.so.62", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "loop",
+		},
+		{
+			name:    "too many symlink hops",
+			entries: chainEntries(maxSymlinkHops + 1),
+			wantErr: "too many symlink hops",
+		},
+		{
+			name: "empty target",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "empty symlink target",
+		},
+		{
+			name: "nul byte in target",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "libavcodec.so.62.28.103\x00evil", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "NUL byte",
+		},
+		{
+			name: "oversized target",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: strings.Repeat("a", maxSymlinkTargetLen+1), mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "exceeds",
+		},
+		{
+			name: "symlink to directory",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/subdir/", content: "", mode: os.ModeDir | 0755},
+				{name: top + "lib/libavcodec.so.62", content: "subdir", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "not a regular file",
+		},
+		{
+			name: "symlink to named pipe",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62.28.103", content: "", mode: os.ModeNamedPipe | 0644},
+				{name: top + "lib/libavcodec.so.62", content: "libavcodec.so.62.28.103", mode: os.ModeSymlink | 0777},
+			},
+			wantErr: "not a regular file",
+		},
+		{
+			name: "direct non-regular bin entry",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "", mode: os.ModeNamedPipe | 0644},
+			},
+			wantErr: "not a regular file",
+		},
+		{
+			name: "direct non-regular lib entry",
+			entries: []testZipEntry{
+				{name: top + "bin/ffmpeg", content: "ffmpeg-bin", mode: 0755},
+				{name: top + "lib/libavcodec.so.62", content: "", mode: os.ModeNamedPipe | 0644},
+			},
+			wantErr: "not a regular file",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			zr := buildTestZipEntries(t, tc.entries)
+			err := unpackArchive(zr, t.TempDir(), "linux")
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
 	}
 }
