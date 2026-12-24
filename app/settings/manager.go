@@ -10,7 +10,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,7 +21,11 @@ var currentConfig *Config
 var filePath string
 var watcher *fsnotify.Watcher
 
-var reloadListeners []func()
+var (
+	listenersMu        sync.RWMutex
+	preReloadListeners []func(*Config)
+	reloadListeners    []func()
+)
 
 func initSettings() {
 	if err := os.MkdirAll(env.ConfigDir(), 0755); err != nil {
@@ -107,22 +113,16 @@ func setupWatcher(file string) {
 
 					sFile, _ := os.Open(event.Name)
 
-					currentConfig, err = LoadConfig(sFile)
+					loaded, err := LoadConfig(sFile)
 					if err != nil {
 						panic(err)
 					}
 
 					sFile.Close()
 
-					currentConfig.Save("", false)
+					loaded.Save("", false)
 
-					LoadPatch()
-
-					currentConfig.attachToGlobals()
-
-					for _, f := range reloadListeners {
-						f()
-					}
+					applyReloadedConfig(loaded)
 				}
 			case err, ok := <-watcher.Errors:
 				if !ok {
@@ -153,8 +153,36 @@ func CloseWatcher() {
 	}
 }
 
+func applyReloadedConfig(cfg *Config) {
+	currentConfig = cfg
+	LoadPatch()
+
+	listenersMu.RLock()
+	pre := slices.Clone(preReloadListeners)
+	post := slices.Clone(reloadListeners)
+	listenersMu.RUnlock()
+
+	for _, f := range pre {
+		f(currentConfig)
+	}
+
+	currentConfig.attachToGlobals()
+
+	for _, f := range post {
+		f()
+	}
+}
+
+func AddPreReloadListener(f func(*Config)) {
+	listenersMu.Lock()
+	preReloadListeners = append(preReloadListeners, f)
+	listenersMu.Unlock()
+}
+
 func AddReloadListener(f func()) {
+	listenersMu.Lock()
 	reloadListeners = append(reloadListeners, f)
+	listenersMu.Unlock()
 }
 
 func GetCompressedString() string {

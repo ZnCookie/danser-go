@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Zyko0/go-sdl3/sdl"
@@ -135,6 +136,34 @@ func prescanLangFlag(args []string) (string, bool) {
 	}
 
 	return lang, found
+}
+
+type fullscreenSizeCache struct {
+	mu     sync.RWMutex
+	width  int64
+	height int64
+}
+
+func (c *fullscreenSizeCache) Set(w, h int64) {
+	c.mu.Lock()
+	c.width = w
+	c.height = h
+	c.mu.Unlock()
+}
+
+func (c *fullscreenSizeCache) Apply(cfg *settings.Config, record bool) {
+	if cfg == nil || cfg.Graphics == nil || !cfg.Graphics.Fullscreen || record {
+		return
+	}
+
+	c.mu.RLock()
+	w, h := c.width, c.height
+	c.mu.RUnlock()
+
+	if w > 0 && h > 0 {
+		cfg.Graphics.Width = w
+		cfg.Graphics.Height = h
+	}
 }
 
 func run() {
@@ -531,20 +560,31 @@ func run() {
 			})
 
 		if settings.Graphics.Fullscreen && !settings.RECORD {
+			var fsCache fullscreenSizeCache
+
 			if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
 				fsW, fsH := int64(w), int64(h)
+				fsCache.Set(fsW, fsH)
 				if settings.Graphics.Width != fsW || settings.Graphics.Height != fsH {
 					settings.Graphics.Width = fsW
 					settings.Graphics.Height = fsH
 				}
 			}
 
+			settings.AddPreReloadListener(func(cfg *settings.Config) {
+				fsCache.Apply(cfg, settings.RECORD)
+			})
+
 			settings.AddReloadListener(func() {
 				goroutines.CallNonBlockMain(func() {
 					if settings.Graphics.Fullscreen && !settings.RECORD {
 						if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
-							settings.Graphics.Width = int64(w)
-							settings.Graphics.Height = int64(h)
+							fsW, fsH := int64(w), int64(h)
+							fsCache.Set(fsW, fsH)
+							if settings.Graphics.Width != fsW || settings.Graphics.Height != fsH {
+								settings.Graphics.Width = fsW
+								settings.Graphics.Height = fsH
+							}
 						}
 					}
 				})
