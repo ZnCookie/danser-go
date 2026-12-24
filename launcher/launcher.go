@@ -1592,9 +1592,10 @@ func (l *launcher) tryCreateDefaultConfig() {
 
 func (l *launcher) createConfig(name string) {
 	vm := gcontext.GetPrimaryVideoMode()
+	logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
 
 	conf := settings.NewConfigFile()
-	conf.Graphics.SetDefaults(int64(vm.W), int64(vm.H))
+	conf.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
 	conf.Save(filepath.Join(env.ConfigDir(), name+".json"), true)
 
 	l.createConfigList()

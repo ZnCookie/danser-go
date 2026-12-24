@@ -40,10 +40,25 @@ type experimental struct {
 }
 
 func (gr *graphics) SetDefaults(width, height int64) {
+	gr.SetDefaultsWithLogical(width, height, width, height)
+}
+
+func (gr *graphics) SetDefaultsWithLogical(width, height, logicalWidth, logicalHeight int64) {
 	gr.Width = width
 	gr.Height = height
-	gr.WindowWidth = width * 3 / 4
-	gr.WindowHeight = height * 3 / 4
+
+	winW := width
+	if logicalWidth > 0 && logicalWidth < winW {
+		winW = logicalWidth
+	}
+
+	winH := height
+	if logicalHeight > 0 && logicalHeight < winH {
+		winH = logicalHeight
+	}
+
+	gr.WindowWidth = winW * 3 / 4
+	gr.WindowHeight = winH * 3 / 4
 }
 
 func (gr graphics) GetSize() (int64, int64) {

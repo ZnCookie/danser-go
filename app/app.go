@@ -405,7 +405,8 @@ func run() {
 		monitorHz = int(vm.RefreshRate)
 
 		if newSettings {
-			settings.Graphics.SetDefaults(int64(vm.W), int64(vm.H))
+			logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
+			settings.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
 			settings.Save()
 
 			settings.JsonPatch = *sPatch
@@ -478,9 +479,19 @@ func run() {
 			})
 
 		if settings.Graphics.Fullscreen && !settings.RECORD {
-			if w, h, ok := gcontext.GetFullscreenModeSize(); ok && (int64(w) != settings.Graphics.Width || int64(h) != settings.Graphics.Height) {
-				settings.Graphics.Width = int64(w)
-				settings.Graphics.Height = int64(h)
+			if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
+				fsW, fsH := int64(w), int64(h)
+				if settings.Graphics.Width != fsW || settings.Graphics.Height != fsH {
+					settings.Graphics.Width = fsW
+					settings.Graphics.Height = fsH
+				}
+
+				settings.AddReloadListener(func() {
+					if settings.Graphics.Fullscreen && !settings.RECORD {
+						settings.Graphics.Width = fsW
+						settings.Graphics.Height = fsH
+					}
+				})
 			}
 		}
 
