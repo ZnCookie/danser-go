@@ -124,11 +124,21 @@ func (camera *Camera) calculateView() {
 }
 
 func (camera *Camera) SetOrigin(pos vector.Vector2d) {
-	camera.origin = pos.Scl(-1)
+	pos = pos.Scl(-1)
+
+	if camera.origin == pos {
+		return
+	}
+
+	camera.origin = pos
 	camera.viewDirty = true
 }
 
 func (camera *Camera) SetRotation(rad float64) {
+	if camera.rotation == rad {
+		return
+	}
+
 	camera.rotation = rad
 	camera.viewDirty = true
 }
