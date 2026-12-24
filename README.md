@@ -21,6 +21,15 @@ As danser is in development phase, some things may break. If that happens please
 
 **WARNING**: Because of MacOS' poor OpenGL support, danser-go won't run on that platform. Please use dual-booted Windows/Linux instead.
 
+## Language settings and CJK font support
+
+danser-go includes built-in **English** and **Simplified Chinese** support for the launcher and CLI:
+
+* **Launcher UI**: The language follows the system by default. Click **Launcher settings** in the top-right corner and select **Language** (`Auto (System)`, `简体中文`, or `English`); the change applies immediately and is saved in the launcher settings.
+* **Settings editor search**: Configuration fields can be searched with either English or Chinese keywords (for example, `fps` or `帧率`).
+* **Command line**: Pass `-lang=zh-CN`, `-lang=en`, or `-lang=auto`, or set the `DANSER_LANG` environment variable (for example, `DANSER_LANG=zh-CN`). `auto` uses `DANSER_LANG` when it is set to a non-`auto` value and otherwise falls back to OS/locale settings.
+* **CJK fonts**: The launcher automatically tries common system CJK fonts (Microsoft YaHei / DengXian / SimHei on Windows; Noto Sans CJK / WenQuanYi and `fontconfig` on Linux). For a custom font, name it `cjk.ttf`, `cjk.otf`, `cjk.ttc`, or `cjk.otc` (the `CJK` uppercase prefix is also accepted) and place it in `assets/fonts/` next to the executable or in the `fonts/` folder inside the data directory. In normal portable/source builds, the data directory is the directory containing the executable.
+
 ## Examples
 * [Omoi - Chiisana Koi no Uta (Synth Rock Cover) [Kroytz's EX EX] - TAG2 Mirror Collage](https://youtu.be/Vo0Pbpu113Y)
 * [Sex Whales & Fraxo - Dead To Me (feat. Lox Chatterbox) [extrad1881 (ar 10)] Mirror Collage](https://youtu.be/KCHqrVGdXrk)
@@ -50,6 +59,7 @@ danser-cli <arguments>
 If you try to run *danser-cli* without any arguments there's a surprise waiting for you ;)
 
 ## CLI run arguments
+* `-lang=zh-CN` - sets the language of CLI help and messages (`auto`, `en`, `zh-CN`); defaults to `auto` (uses `DANSER_LANG` when non-`auto`, otherwise system/locale settings)
 * `-artist="NOMA"` or `-a="NOMA"`
 * `-title="Brain Power"` or `-t="Brain Power"`
 * `-difficulty="Overdrive"` or `-d="Overdrive"`
@@ -63,6 +73,7 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
   with speed 1.5
 * `-settings=name` - settings filename - for example `settings/name.json` instead of `settings/default.json`
 * `-debug` - shows additional info when running Danser, overrides `Graphics.DrawFPS` setting
+* `-gldebug` - turns on OpenGL debug logging (may reduce performance heavily)
 * `-play` - play through the map in osu!standard mode
 * `-skip` - skips map's intro like in osu!
 * `-start=20.5` - start the map at a given time (in seconds)
@@ -82,8 +93,8 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
   trigger cursordance with replay UI
 * `-skin` - overrides `Skin.CurrentSkin` in settings
 * `-cs`, `-ar`, `-od`, `-hp` - overrides maps' difficulty settings (values outside of osu!'s normal limits accepted). Ignored if DA (Difficulty Adjust) mod is specified in `-mods2`
-* `-nodbcheck` - skips updating the database with new, changed or deleted maps
-* `-noupdatecheck` - skips checking GitHub for a newer version of danser
+* `-nodbcheck` - skips full database validation and only imports new beatmap sets (useful on slow drives)
+* `-noupdatecheck` - skips checking GitHub for updates on startup (default; pass `-noupdatecheck=false` to enable update checks)
 * `-ss=20.5` - creates a screenshot at the given time in .png format
 * `-quickstart` - skips intro (`-skip` flag), sets `LeadInTime` and `LeadInHold` to 0.
 * `-offset=20` - local audio offset in ms, applies to recordings unlike `Audio.Offset`. ~~Inverted compared to stable~~ not anymore.
@@ -113,7 +124,7 @@ You need to clone it or download as a .zip (and unpack it to desired directory)
 
 #### Prerequisites
 
-* [64-bit go (1.24 at least)](https://go.dev/dl/)
+* 64-bit [Go](https://go.dev/dl/) matching [go.mod](go.mod) (currently Go `1.27.0` with toolchain `go1.27.2`; with the default `GOTOOLCHAIN=auto`, Go can download the required toolchain on first build)
 * gcc/g++ (Linux/Unix), [WinLibs](http://winlibs.com/) MSVCRT+POSIX (Windows, TDM-GCC won't work, mingw-w64 is outdated)
 * OpenGL library (shipped with drivers, `libgl1-mesa-dev` when building on Linux servers)
 * xorg-dev, libgtk-3 and libgtk-3-dev (Linux)
@@ -128,7 +139,7 @@ When you're running it for the first time or if you made any changes type:
 go build
 ```
 
-This will automatically download and build needed dependencies.
+This will download the required Go toolchain (when needed and enabled) and compile dependencies automatically.
 
 Afterwards type:
 

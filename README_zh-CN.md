@@ -25,10 +25,10 @@ danser-go 是一款面向 osu!standard 谱面的图形界面（GUI）/ 命令行
 
 danser-go 内置完整的**简体中文**与**英文**双语支持：
 
-* **启动器界面**：首次启动会自动检测系统语言；你也可以随时点击右上角「**启动器设置 (Launcher settings)**」→「**界面语言 (Language)**」在「跟随系统 / 简体中文 / English」之间实时切换。
+* **启动器界面**：默认自动检测系统语言；你也可以随时点击右上角「**启动器设置 (Launcher settings)**」→「**界面语言 (Language)**」在「跟随系统 (Auto) / 简体中文 / English」之间实时切换，选择会立即生效并保存在启动器设置中。
 * **设置编辑器搜索**：支持同时使用中文和英文关键词搜索配置项（例如搜索「帧率」或 `fps`）。
-* **命令行界面**：默认跟随系统语言，也可以通过 `-lang=zh-CN` / `-lang=en` / `-lang=auto` 参数或 `DANSER_LANG` 环境变量指定语言。
-* **中文字体加载**：启动器会自动加载系统常见中文字体（Windows 微软雅黑/等线/黑体、Linux Noto Sans CJK/文泉驿/fontconfig）。如需自定义中文字体，可将字体文件命名为 `cjk.ttf` / `cjk.otf` / `cjk.ttc` 放入 `assets/fonts/` 或数据目录下的 `fonts/` 文件夹中。
+* **命令行界面**：通过 `-lang=zh-CN` / `-lang=en` / `-lang=auto` 参数或 `DANSER_LANG` 环境变量（例如 `DANSER_LANG=zh-CN`）指定语言。默认使用 `auto`：当 `DANSER_LANG` 设为非 `auto` 值时优先采用它，否则回退到系统/区域设置。
+* **中文字体加载**：启动器会自动尝试系统常见中文字体（Windows 微软雅黑/等线/黑体、Linux Noto Sans CJK/文泉驿及 `fontconfig`）。如需自定义字体，可将字体命名为 `cjk.ttf` / `cjk.otf` / `cjk.ttc` / `cjk.otc`（前缀也支持大写 `CJK`）放入程序旁的 `assets/fonts/` 或数据目录下的 `fonts/` 文件夹中。普通便携/源码构建中，数据目录就是可执行文件所在目录。
 
 ## 效果示例
 * [Omoi - Chiisana Koi no Uta (Synth Rock Cover) [Kroytz's EX EX] - TAG2 Mirror Collage](https://youtu.be/Vo0Pbpu113Y)
@@ -58,7 +58,7 @@ danser-cli <参数>
 如果你不带任何参数运行 *danser-cli*，会有小彩蛋等着你 ;)
 
 ## 命令行运行参数
-* `-lang=zh-CN` - 指定界面/命令行显示语言（`auto`、`en`、`zh-CN`）
+* `-lang=zh-CN` - 指定命令行帮助与消息语言（`auto`、`en`、`zh-CN`）；默认为 `auto`（`DANSER_LANG` 非 `auto` 时优先使用，否则跟随系统/区域设置）
 * `-artist="NOMA"` 或 `-a="NOMA"` - 指定歌曲艺术家
 * `-title="Brain Power"` 或 `-t="Brain Power"` - 指定歌曲标题
 * `-difficulty="Overdrive"` 或 `-d="Overdrive"` - 指定谱面难度名称
@@ -71,6 +71,7 @@ danser-cli <参数>
 * `-pitch=1.5` - 音乐音调；与 `-speed=1.5` 配合设为 1.5 可模拟 Nightcore 效果
 * `-settings=name` - 指定配置文件名（例如加载 `settings/name.json` 而非默认的 `settings/default.json`）
 * `-debug` - 运行时显示谱面与渲染调试信息，覆盖 `Graphics.DrawFPS` 设置
+* `-gldebug` - 开启 OpenGL 调试日志（可能大幅降低性能）
 * `-play` - 进入 osu!standard 游玩练习模式
 * `-skip` - 跳过谱面开头空白部分
 * `-start=20.5` - 从指定时间点开始（单位：秒）
@@ -84,7 +85,7 @@ danser-cli <参数>
 * `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - 使用 Lazer 格式指定模组及模组细分设置；指定后会覆盖 `-replay` 中的模组，同样支持添加 `AT`
 * `-skin` - 临时覆盖配置文件中的 `Skin.CurrentSkin`
 * `-cs`、`-ar`、`-od`、`-hp` - 覆盖谱面难度参数（支持超出 osu! 常规范围的值）；若在 `-mods2` 中指定了 DA（Difficulty Adjust）则会忽略这些参数
-* `-nodbcheck` - 跳过数据库完整性校验，仅导入新增谱面（适合机械硬盘提速）
+* `-nodbcheck` - 跳过完整数据库校验，仅导入新增曲包（适合机械硬盘提速）
 * `-noupdatecheck` - 跳过启动时从 GitHub 检查更新（默认已关闭自动更新检查；传入 `-noupdatecheck=false` 可手动开启）
 * `-ss=20.5` - 在指定时间点截取单帧 PNG 截图
 * `-quickstart` - 等同于启用 `-skip` 并将 `LeadInTime` 和 `LeadInHold` 临时设为 0
@@ -116,7 +117,7 @@ danser-cli <参数>
 
 #### 环境依赖
 
-* [64 位 Go（1.24 或更高版本）](https://go.dev/dl/)
+* 64 位 [Go](https://go.dev/dl/)，版本以 [go.mod](go.mod) 为准（当前为 Go `1.27.0`、工具链 `go1.27.2`；保持默认 `GOTOOLCHAIN=auto` 时，首次构建可由 Go 自动下载所需工具链）
 * `gcc` / `g++`（Linux/Unix），Windows 请使用 [WinLibs](http://winlibs.com/) MSVCRT+POSIX（TDM-GCC 不可用，旧版 mingw-w64 已过时）
 * OpenGL 开发库（通常随显卡驱动提供；在 Linux 服务器上构建可安装 `libgl1-mesa-dev`）
 * `xorg-dev`、`libgtk-3` 与 `libgtk-3-dev`（Linux）
@@ -129,7 +130,7 @@ danser-cli <参数>
 go build
 ```
 
-该命令会自动下载并编译所需依赖。随后即可运行：
+该命令会按 `go.mod` 解析（必要时下载）所需 Go 工具链并编译依赖。随后即可运行：
 
 ```bash
 ./danser-go <参数>
