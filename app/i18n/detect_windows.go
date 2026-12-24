@@ -2,12 +2,7 @@
 
 package i18n
 
-import (
-	"os"
-	"strings"
-
-	"golang.org/x/sys/windows"
-)
+import "golang.org/x/sys/windows"
 
 var (
 	kernel32DLL              = windows.NewLazySystemDLL("kernel32.dll")
@@ -15,22 +10,8 @@ var (
 )
 
 func detectSystemLanguage() string {
-	for _, key := range []string{"DANSER_LANG", "LC_ALL", "LANG"} {
-		val := strings.TrimSpace(os.Getenv(key))
-		if val == "" {
-			continue
-		}
-
-		lower := strings.ToLower(val)
-		if key == "DANSER_LANG" && lower == "auto" {
-			continue
-		}
-
-		if strings.HasPrefix(lower, "zh") {
-			return LangZhCN
-		}
-
-		return LangEn
+	if lang, ok := detectEnvLanguage(); ok {
+		return lang
 	}
 
 	if err := procGetUserDefaultUILang.Find(); err == nil {

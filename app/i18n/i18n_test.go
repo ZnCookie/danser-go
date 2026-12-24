@@ -167,3 +167,76 @@ func TestDetectLocalePrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectEnvLanguageIgnored(t *testing.T) {
+	cases := []struct {
+		name       string
+		danserLang string
+		lcAll      string
+		lcMessages string
+		language   string
+		lang       string
+	}{
+		{
+			name: "all unset or empty",
+		},
+		{
+			name:       "DANSER_LANG=auto only",
+			danserLang: "auto",
+		},
+		{
+			name:  "LC_ALL=C",
+			lcAll: "C",
+		},
+		{
+			name:  "LC_ALL=POSIX",
+			lcAll: "POSIX",
+		},
+		{
+			name:  "LC_ALL=C.UTF-8",
+			lcAll: "C.UTF-8",
+		},
+		{
+			name:  "LC_ALL=c.utf8",
+			lcAll: "c.utf8",
+		},
+		{
+			name: "LANG=C.UTF-8",
+			lang: "C.UTF-8",
+		},
+		{
+			name: "LANG=c.utf8",
+			lang: "c.utf8",
+		},
+		{
+			name:       "LC_MESSAGES=POSIX",
+			lcMessages: "POSIX",
+		},
+		{
+			name:     "LANGUAGE only ignored entries",
+			language: "C:POSIX:C.UTF-8:",
+		},
+		{
+			name:       "all env vars auto or ignored POSIX locales",
+			danserLang: "AUTO",
+			lcAll:      "C",
+			lcMessages: "c.utf8",
+			language:   "C:POSIX:C.UTF-8:",
+			lang:       "POSIX",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DANSER_LANG", tc.danserLang)
+			t.Setenv("LC_ALL", tc.lcAll)
+			t.Setenv("LC_MESSAGES", tc.lcMessages)
+			t.Setenv("LANGUAGE", tc.language)
+			t.Setenv("LANG", tc.lang)
+
+			if got, ok := detectEnvLanguage(); ok || got != "" {
+				t.Errorf("detectEnvLanguage() = (%q, %v), want (\"\", false)", got, ok)
+			}
+		})
+	}
+}
