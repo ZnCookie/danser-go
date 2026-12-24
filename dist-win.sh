@@ -35,26 +35,28 @@ if [[ $# -gt 1 && ${#verParts[@]} -ge 4 ]]; then
   exit 1
 fi
 
-# Windows PE FILEVERSION accepts 16-bit integers (0..65535); note that
+# Windows PE FILEVERSION accepts 16-bit integers (0..65535), while
 # app/utils/update.go enforces tighter bounds (parts <= 4095, snapshot <= 32766)
-# for uint64 TransformVersion packing.
-validate_pe_part() {
+# for uint64 TransformVersion packing. Enforce the tighter bounds here so
+# packaged builds always parse cleanly in the updater.
+validate_version_part() {
   local name=$1
   local val=$2
+  local max=$3
   if [[ ! $val =~ ^[0-9]+$ ]]; then
-    echo "Error: invalid $name '$val' (must be an integer in 0..65535)" >&2
+    echo "Error: invalid $name '$val' (must be an integer in 0..$max)" >&2
     exit 1
   fi
   local normalized=${val#"${val%%[!0]*}"}
   normalized=${normalized:-0}
-  if (( ${#normalized} > 5 || 10#$normalized > 65535 )); then
-    echo "Error: invalid $name '$val' (must be an integer in 0..65535)" >&2
+  if (( ${#normalized} > 5 || 10#$normalized > max )); then
+    echo "Error: invalid $name '$val' (must be an integer in 0..$max)" >&2
     exit 1
   fi
 }
 
 for part in "${verParts[@]}"; do
-  validate_pe_part "version segment" "$part"
+  validate_version_part "version segment" "$part" 4095
 done
 
 verMajor=$((10#${verParts[0]:-0}))
@@ -65,7 +67,7 @@ verBuild=$((10#${verParts[3]:-0}))
 buildMode=${DANSER_BUILD_MODE:-"0"}
 
 if [[ $# -gt 1 ]]; then
-  validate_pe_part "snapshot number" "$2"
+  validate_version_part "snapshot number" "$2" 32766
   exec+='-s'$2
   build+='-snapshot'$2
   verBuild=$((10#$2))
