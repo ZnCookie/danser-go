@@ -16,13 +16,13 @@ func TestGraphicsSetDefaults(t *testing.T) {
 
 func TestGraphicsSetDefaultsWithLogical(t *testing.T) {
 	cases := []struct {
-		name      string
-		width     int64
-		height    int64
-		logicalW  int64
-		logicalH  int64
-		wantWinW  int64
-		wantWinH  int64
+		name     string
+		width    int64
+		height   int64
+		logicalW int64
+		logicalH int64
+		wantWinW int64
+		wantWinH int64
 	}{
 		{
 			name:     "100 percent scale",

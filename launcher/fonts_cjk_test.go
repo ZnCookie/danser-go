@@ -252,8 +252,8 @@ func buildSyntheticSFNT(cmap, cff []byte) []byte {
 
 func buildSyntheticCmap(platformID, encodingID uint16, subtable []byte) []byte {
 	out := make([]byte, 12+len(subtable))
-	binary.BigEndian.PutUint16(out[0:2], 0)  // version
-	binary.BigEndian.PutUint16(out[2:4], 1)  // numTables
+	binary.BigEndian.PutUint16(out[0:2], 0) // version
+	binary.BigEndian.PutUint16(out[2:4], 1) // numTables
 	binary.BigEndian.PutUint16(out[4:6], platformID)
 	binary.BigEndian.PutUint16(out[6:8], encodingID)
 	binary.BigEndian.PutUint32(out[8:12], 12) // subtable offset
