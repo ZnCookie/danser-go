@@ -11,7 +11,12 @@ export TARGET_DIR=./dist/artifacts
 
 exec=$1
 build=$1
-ver=${1//./,}','
+
+IFS='.' read -ra verParts <<< "$1"
+verMajor=${verParts[0]:-0}
+verMinor=${verParts[1]:-0}
+verPatch=${verParts[2]:-0}
+verBuild=${verParts[3]:-0}
 
 buildMode=${DANSER_BUILD_MODE:-"0"}
 
@@ -19,10 +24,10 @@ if [[ $# > 1 ]]
 then
   exec+='-s'$2
   build+='-snapshot'$2
-  ver+=$2
-else
-  ver+='0'
+  verBuild=$2
 fi
+
+ver="${verMajor},${verMinor},${verPatch},${verBuild}"
 
 if [[ $buildMode == "0" || $buildMode == "1" ]]
 then

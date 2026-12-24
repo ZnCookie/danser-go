@@ -42,51 +42,75 @@ func GetLatestVersionFromGitHub() (url string, tag string, err error) {
 	return data.URL, data.Tag, nil
 }
 
-// parseVersion converts a version string into a comparable uint64 without panicking.
-//   - 0.6.7 becomes 600079999
-//   - 0.6.7-s(napshot)12 becomes 600070012
-//   - 1.0.0 becomes 1000000009999
-func parseVersion(version string) (uint64, error) {
+type parsedVersion struct {
+	parts    [4]uint16 // major, minor, patch, revision (missing trailing segments default to 0)
+	snapshot uint16    // 9999 for non-snapshot release, or parsed snapshot number
+}
+
+func (v parsedVersion) compare(other parsedVersion) int {
+	for i := range v.parts {
+		if v.parts[i] < other.parts[i] {
+			return -1
+		}
+		if v.parts[i] > other.parts[i] {
+			return 1
+		}
+	}
+
+	if v.snapshot < other.snapshot {
+		return -1
+	}
+	if v.snapshot > other.snapshot {
+		return 1
+	}
+
+	return 0
+}
+
+// parseVersion parses a 1-to-4-part version string (e.g. 0.12.0, 0.12.0.1, 0.12.0-s12)
+// into a comparable parsedVersion without panicking.
+func parseVersion(version string) (parsedVersion, error) {
 	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if v == "" {
-		return 0, fmt.Errorf("empty version string")
+		return parsedVersion{}, fmt.Errorf("empty version string")
 	}
 
 	currentSplit := strings.Split(v, "-")
 	splitDots := strings.Split(strings.TrimSuffix(currentSplit[0], "b"), ".")
-
-	for i, s := range splitDots {
-		if _, err := strconv.ParseUint(s, 10, 16); err != nil {
-			return 0, fmt.Errorf("invalid version segment %q in %q: %w", s, version, err)
-		}
-		splitDots[i] = fmt.Sprintf("%04s", s)
+	if len(splitDots) > 4 {
+		return parsedVersion{}, fmt.Errorf("too many version segments in %q", version)
 	}
 
-	snapshot := "9999"
+	var parsed parsedVersion
+	for i, s := range splitDots {
+		n, err := strconv.ParseUint(s, 10, 16)
+		if err != nil {
+			return parsedVersion{}, fmt.Errorf("invalid version segment %q in %q: %w", s, version, err)
+		}
+		parsed.parts[i] = uint16(n)
+	}
+
+	parsed.snapshot = 9999
 	if len(currentSplit) > 1 && !strings.HasPrefix(currentSplit[1], "dev") {
 		snapStr := strings.TrimPrefix(strings.TrimPrefix(currentSplit[1], "s"), "napshot")
 		if snapStr != "" {
-			if _, err := strconv.ParseUint(snapStr, 10, 16); err == nil {
-				snapshot = fmt.Sprintf("%04s", snapStr)
+			if n, err := strconv.ParseUint(snapStr, 10, 16); err == nil && n < 9999 {
+				parsed.snapshot = uint16(n)
 			}
 		}
 	}
 
-	versionInt, err := strconv.ParseUint(strings.Join(splitDots, "")+snapshot, 10, 64)
-	if err != nil {
-		return 0, err
-	}
-
-	return versionInt, nil
+	return parsed, nil
 }
 
+// TransformVersion converts a version string into a comparable uint64 (0 on error).
 func TransformVersion(version string) uint64 {
 	v, err := parseVersion(version)
 	if err != nil {
 		return 0
 	}
 
-	return v
+	return (((uint64(v.parts[0])*1000+uint64(v.parts[1]))*1000+uint64(v.parts[2]))*1000+uint64(v.parts[3]))*10000 + uint64(v.snapshot)
 }
 
 type UpdateStatus int
@@ -121,7 +145,7 @@ func CheckForUpdate() (UpdateStatus, string, error) {
 		return Failed, "", err
 	}
 
-	if exeVersion >= githubVersion {
+	if exeVersion.compare(githubVersion) >= 0 {
 		if strings.Contains(build.VERSION, "snapshot") {
 			return Snapshot, "https://github.com/ZnCookie/danser-go/releases", nil
 		} else {
