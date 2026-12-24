@@ -537,14 +537,18 @@ func run() {
 					settings.Graphics.Width = fsW
 					settings.Graphics.Height = fsH
 				}
+			}
 
-				settings.AddReloadListener(func() {
+			settings.AddReloadListener(func() {
+				goroutines.CallNonBlockMain(func() {
 					if settings.Graphics.Fullscreen && !settings.RECORD {
-						settings.Graphics.Width = fsW
-						settings.Graphics.Height = fsH
+						if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
+							settings.Graphics.Width = int64(w)
+							settings.Graphics.Height = int64(h)
+						}
 					}
 				})
-			}
+			})
 		}
 
 		log.Println("Window created!")
