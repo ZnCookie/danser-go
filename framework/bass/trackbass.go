@@ -30,6 +30,12 @@ type TrackBass struct {
 	addedToMixer      bool
 	baseFrequency     float64
 	relativeFrequency float64
+	// relativeVolume caches the last volume applied by SetVolumeRelative.
+	// All BASS_ATTRIB_VOL changes for channel must go through SetVolume or
+	// SetVolumeRelative, otherwise this cache goes stale.
+	volumeRelativeSet bool
+	relativeVolume    float64
+	fftCleared        bool
 }
 
 func NewTrack(path string) *TrackBass {
@@ -125,10 +131,21 @@ func (track *TrackBass) Stop() {
 
 func (track *TrackBass) SetVolume(vol float64) {
 	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(vol))
+
+	track.volumeRelativeSet = false
 }
 
+// SetVolumeRelative skips the BASS call if the combined volume is unchanged.
+// Do not set BASS_ATTRIB_VOL on channel directly, or the cached value will be stale.
 func (track *TrackBass) SetVolumeRelative(vol float64) {
 	combined := settings.Audio.GeneralVolume * settings.Audio.MusicVolume * vol
+
+	if track.volumeRelativeSet && track.relativeVolume == combined {
+		return
+	}
+
+	track.relativeVolume = combined
+	track.volumeRelativeSet = true
 
 	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(combined))
 }
@@ -216,16 +233,29 @@ func (track *TrackBass) GetState() int {
 }
 
 func (track *TrackBass) Update() {
-	if track.playing {
-		if track.addedToMixer {
-			C.BASS_Mixer_ChannelGetData(track.channel, unsafe.Pointer(&track.fft[0]), C.BASS_DATA_FFT1024)
-		} else {
-			C.BASS_ChannelGetData(track.channel, unsafe.Pointer(&track.fft[0]), C.BASS_DATA_FFT1024)
+	if !track.playing {
+		// Zero the analysis data once, then skip until playback resumes
+		if !track.fftCleared {
+			clear(track.fft)
+
+			track.lowMax = 0
+			track.boost = 0
+			track.peak = 0
+			track.leftChannel = 0
+			track.rightChannel = 0
+
+			track.fftCleared = true
 		}
+
+		return
+	}
+
+	track.fftCleared = false
+
+	if track.addedToMixer {
+		C.BASS_Mixer_ChannelGetData(track.channel, unsafe.Pointer(&track.fft[0]), C.BASS_DATA_FFT1024)
 	} else {
-		for i := range track.fft {
-			track.fft[i] = 0
-		}
+		C.BASS_ChannelGetData(track.channel, unsafe.Pointer(&track.fft[0]), C.BASS_DATA_FFT1024)
 	}
 
 	toPeak := 0.0
@@ -253,12 +283,10 @@ func (track *TrackBass) Update() {
 
 	var level int
 
-	if track.playing {
-		if track.addedToMixer {
-			level = int(C.BASS_Mixer_ChannelGetLevel(track.channel))
-		} else {
-			level = int(C.BASS_ChannelGetLevel(track.channel))
-		}
+	if track.addedToMixer {
+		level = int(C.BASS_Mixer_ChannelGetLevel(track.channel))
+	} else {
+		level = int(C.BASS_ChannelGetLevel(track.channel))
 	}
 
 	left := level & 65535
