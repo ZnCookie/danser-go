@@ -14,6 +14,9 @@
 
 danser-go is a GUI/CLI visualisation tool for osu!standard maps. It can also record osu! mode (stable and lazer) replays to mp4.
 
+> [!IMPORTANT]
+> This repository is an **unofficial fork** of [Wieku/danser-go](https://github.com/Wieku/danser-go) (adding Simplified Chinese localization and CJK font support), not the official version of danser. If you encounter any issues while using this fork, **please report them in [this repository's Issues](https://github.com/ZnCookie/danser-go/issues) and do not report them directly to upstream** (unless you have verified that the issue also occurs in the official release).
+
 As danser is in development phase, some things may break. If that happens please fill an issue with as much detail as possible.
 
 **WARNING**: Because of MacOS' poor OpenGL support, danser-go won't run on that platform. Please use dual-booted Windows/Linux instead.

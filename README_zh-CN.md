@@ -14,6 +14,9 @@
 
 danser-go 是一款面向 osu!standard 谱面的图形界面（GUI）/ 命令行（CLI）可视化工具，同时支持将 osu!（stable 与 lazer）回放录制导出为 MP4 等视频格式。
 
+> [!IMPORTANT]
+> 本仓库是 [Wieku/danser-go](https://github.com/Wieku/danser-go) 的**非官方分支（Fork）**（提供简体中文本地化与 CJK 字体支持），并非官方版本的 danser。如果在使用本分支版本时遇到问题，**请在[本仓库的 Issues](https://github.com/ZnCookie/danser-go/issues) 中反馈，不要直接向上游原仓库报告**（除非已确认该问题在官方原版中同样存在）。
+
 由于 danser 仍处于持续开发阶段，部分功能可能会出现问题。如遇异常，请尽量提供详细信息并提交 Issue。
 
 **警告**：由于 macOS 对 OpenGL 的支持较差，danser-go 无法在 macOS 上运行，请使用 Windows 或 Linux 系统。
