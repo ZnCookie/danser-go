@@ -238,6 +238,6 @@ var zhUI = map[string]string{
 	"\n\nDo you want to go there?":                                                                                                   "\n\n是否要打开该链接？",
 	"You're using the newest version of danser.":                                                                                     "当前使用的已是最新版本的 danser。",
 	"Can't get version from GitHub: %v":                                                                                              "无法从 GitHub 获取版本信息：%v",
-	"You're using a snapshot version of danser.\nFor newer version of snapshots please visit the official danser discord server at: %s\n\nDo you want to go there?": "当前使用的是 danser 快照版本。\n如需获取最新快照版本，请访问官方 Discord 服务器：%s\n\n是否要前往？",
+	"You're using a snapshot version of danser.\nFor newer versions please visit: %s\n\nDo you want to go there?": "当前使用的是 danser 快照版本。\n如需获取最新版本，请访问：%s\n\n是否要前往？",
 	"You're using an older version of danser.\nYou can download a newer version here: %s\n\nDo you want to go there?":                                               "当前使用的是旧版本 danser。\n可以在此处下载最新版本：%s\n\n是否要前往？",
 }

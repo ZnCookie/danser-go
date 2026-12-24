@@ -56,7 +56,7 @@ func checkForUpdates(pingUpToDate bool) {
 	case utils.Failed:
 		showMessage(mError, i18n.T("Can't get version from GitHub: %v"), err)
 	case utils.Snapshot:
-		if showMessage(mQuestion, i18n.T("You're using a snapshot version of danser.\nFor newer version of snapshots please visit the official danser discord server at: %s\n\nDo you want to go there?"), url) {
+		if showMessage(mQuestion, i18n.T("You're using a snapshot version of danser.\nFor newer versions please visit: %s\n\nDo you want to go there?"), url) {
 			platform.OpenURL(url)
 		}
 	case utils.UpdateAvailable:

@@ -56,7 +56,7 @@ var zhCLI = map[string]string{
 	"Modes other than osu!standard are not supported":                                           "不支持除 osu!standard 以外的游戏模式",
 	"Replay is missing input data":                                                              "回放文件缺少输入数据",
 	"You're using a snapshot version of danser.":                                                "当前使用的是 danser 快照版本。",
-	"For newer version of snapshots please visit the official danser discord server at: %s":     "如需获取最新快照版本，请访问官方 Discord 服务器：%s",
+	"For newer versions please visit: %s":                                                       "如需获取最新版本，请访问：%s",
 	"You're using an older version of danser.":                                                  "当前使用的是旧版本 danser。",
 	"You can download a newer version here: %s":                                                 "可以在此处下载最新版本：%s",
 }

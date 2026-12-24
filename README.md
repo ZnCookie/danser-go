@@ -8,9 +8,8 @@
 
 # danser-go
 
-[![GitHub release](https://img.shields.io/github/release/wieku/danser-go.svg)](https://github.com/Wieku/danser-go/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/wieku/danser-go/total?label=Downloads)](https://github.com/Wieku/danser-go/releases)
-[![CodeFactor](https://www.codefactor.io/repository/github/wieku/danser-go/badge)](https://www.codefactor.io/repository/github/wieku/danser-go)
+[![GitHub release](https://img.shields.io/github/release/ZnCookie/danser-go.svg)](https://github.com/ZnCookie/danser-go/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ZnCookie/danser-go/total?label=Downloads)](https://github.com/ZnCookie/danser-go/releases)
 [![Discord server](https://img.shields.io/discord/713705871758065685.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/UTPvbe8)
 
 danser-go is a GUI/CLI visualisation tool for osu!standard maps. It can also record osu! mode (stable and lazer) replays to mp4.
@@ -30,7 +29,7 @@ As danser is in development phase, some things may break. If that happens please
 
 ## Running Danser
 
-You can download the newest Windows/Linux 64-bit binaries from [releases](https://github.com/Wieku/danser-go/releases).
+You can download the newest Windows/Linux 64-bit binaries from [releases](https://github.com/ZnCookie/danser-go/releases) (upstream English builds are available at [Wieku/danser-go releases](https://github.com/Wieku/danser-go/releases)).
 
 After unpacking it to your desired directory, you need to run it using launcher (using `danser` executable) or
 a command-line application/terminal:

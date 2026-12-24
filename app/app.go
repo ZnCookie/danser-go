@@ -884,7 +884,7 @@ func checkForUpdates() {
 		log.Println(i18n.T("You're using the newest version of danser."))
 	case utils.Snapshot:
 		log.Println(i18n.T("You're using a snapshot version of danser."))
-		log.Println(i18n.Tf("For newer version of snapshots please visit the official danser discord server at: %s", url))
+		log.Println(i18n.Tf("For newer versions please visit: %s", url))
 	case utils.UpdateAvailable:
 		log.Println(i18n.T("You're using an older version of danser."))
 		log.Println(i18n.Tf("You can download a newer version here: %s", url))

@@ -147,7 +147,7 @@ func drawAbout(dTex texture.Texture) {
 
 		centerTable("aboutgithub", -1, func() {
 			if imgui.Button(i18n.T("GitHub") + "##github") {
-				platform.OpenURL("https://wieku.me/danser")
+				platform.OpenURL("https://github.com/ZnCookie/danser-go")
 			}
 		})
 
