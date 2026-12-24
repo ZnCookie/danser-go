@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/AllenDang/cimgui-go/imgui"
 
@@ -667,14 +668,16 @@ func (m *songSelectPopup) open() {
 }
 
 func compareStrings(l, r string) int {
-	lRa := []rune(l)
-	rRa := []rune(r)
-	lenM := min(len(lRa), len(rRa))
+	for len(l) > 0 && len(r) > 0 {
+		cL, lSize := utf8.DecodeRuneInString(l)
+		cR, rSize := utf8.DecodeRuneInString(r)
 
-	for i := range lenM {
-		cmp.Compare(unicode.ToLower(lRa[i]), unicode.ToLower(rRa[i]))
-		cL := unicode.ToLower(lRa[i])
-		cR := unicode.ToLower(rRa[i])
+		l = l[lSize:]
+		r = r[rSize:]
+
+		cL = unicode.ToLower(cL)
+		cR = unicode.ToLower(cR)
+
 		if cL < cR {
 			return -1
 		} else if cL > cR {
@@ -682,9 +685,11 @@ func compareStrings(l, r string) int {
 		}
 	}
 
-	if len(lRa) == len(rRa) {
+	if len(l) == 0 && len(r) == 0 {
 		return 0
-	} else if len(lRa) > len(rRa) {
+	}
+
+	if len(l) > 0 {
 		return 1
 	}
 
