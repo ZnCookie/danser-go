@@ -102,7 +102,7 @@ func parseVersion(version string) (parsedVersion, error) {
 		return parsedVersion{}, fmt.Errorf("empty version string")
 	}
 
-	currentSplit := strings.Split(v, "-")
+	currentSplit := strings.SplitN(v, "-", 2)
 	splitDots := strings.Split(strings.TrimSuffix(currentSplit[0], "b"), ".")
 	if len(splitDots) > 4 {
 		return parsedVersion{}, fmt.Errorf("too many version segments in %q", version)
@@ -120,22 +120,22 @@ func parseVersion(version string) (parsedVersion, error) {
 		parsed.parts[i] = uint16(n)
 	}
 
-	if len(currentSplit) > 1 && !strings.HasPrefix(currentSplit[1], "dev") {
+	if len(currentSplit) > 1 {
 		suf := currentSplit[1]
-		var snapStr string
-		var isSnapshotSuffix bool
+		if !strings.HasPrefix(suf, "dev") {
+			var snapStr string
+			if rest, ok := strings.CutPrefix(suf, "snapshot"); ok {
+				snapStr = rest
+			} else if rest, ok := strings.CutPrefix(suf, "s"); ok {
+				snapStr = rest
+			} else {
+				return parsedVersion{}, fmt.Errorf("unsupported version suffix %q in %q", suf, version)
+			}
 
-		if rest, ok := strings.CutPrefix(suf, "snapshot"); ok {
-			snapStr = rest
-			isSnapshotSuffix = true
-		} else if suf == "s" {
-			return parsedVersion{}, fmt.Errorf("empty snapshot number in %q", version)
-		} else if rest, ok := strings.CutPrefix(suf, "s"); ok && isAllASCIIDigits(rest) {
-			snapStr = rest
-			isSnapshotSuffix = true
-		}
+			if !isAllASCIIDigits(snapStr) {
+				return parsedVersion{}, fmt.Errorf("invalid snapshot number %q in %q", snapStr, version)
+			}
 
-		if isSnapshotSuffix {
 			n, err := strconv.ParseUint(snapStr, 10, 16)
 			if err != nil {
 				return parsedVersion{}, fmt.Errorf("invalid snapshot number %q in %q: %w", snapStr, version, err)

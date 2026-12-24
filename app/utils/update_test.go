@@ -59,10 +59,10 @@ func TestParseAndCompareVersion(t *testing.T) {
 	equalPairs := [][2]string{
 		{"0.12.0", "0.12.0.0"},
 		{"0.12.0.1", "v0.12.0.1"},
+		{"0.4.1b", "0.4.1"},
 		{"0.6.7-s12", "0.6.7-snapshot12"},
-		{"0.12.1-zh", "0.12.1"},
-		{"0.12.1-stable", "0.12.1"},
 		{"0.12.1-dev", "0.12.1"},
+		{"0.12.1-dev-abc1234", "0.12.1"},
 		{"0.12.1-s10000", "0.12.1-snapshot10000"},
 	}
 	for _, pair := range equalPairs {
@@ -92,12 +92,20 @@ func TestParseAndCompareVersion(t *testing.T) {
 		"4096.0.0",
 		"0.0.0.4096",
 		"0.0.70000",
+		"0.12.1-",
 		"0.12.1-s",
+		"0.12.1-s+1",
+		"0.12.1-s1a",
+		"0.12.1-s1-extra",
 		"0.12.1-s32767",
 		"0.12.1-s99999",
 		"0.12.1-snapshot",
 		"0.12.1-snapshot32767",
 		"0.12.1-snapshotabc",
+		"0.12.1-rc1",
+		"0.12.1-beta1",
+		"0.12.1-zh",
+		"0.12.1-stable",
 	}
 	for _, in := range invalid {
 		if _, err := parseVersion(in); err == nil {
