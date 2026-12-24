@@ -1708,6 +1708,62 @@ func (l *launcher) getRecordStatusText() string {
 	return l.recordStatus
 }
 
+func parseRecordProgressLine(line string) (status string, progress float32, speedText string, speedVal float64, etaText string, ok bool) {
+	idx := strings.Index(line, "Progress:")
+	if idx < 0 {
+		return "", 0, "", 0, "", false
+	}
+
+	rStats := strings.Split(line[idx:], ",")
+	if len(rStats) < 3 {
+		return "", 0, "", 0, "", false
+	}
+
+	kProg, rawProg, hasProg := strings.Cut(rStats[0], ":")
+	if !hasProg || strings.TrimSpace(kProg) != "Progress" {
+		return "", 0, "", 0, "", false
+	}
+
+	status = strings.TrimSpace(rawProg)
+	progNum, hasPct := strings.CutSuffix(status, "%")
+	if !hasPct {
+		return "", 0, "", 0, "", false
+	}
+
+	pct, err := strconv.Atoi(strings.TrimSpace(progNum))
+	if err != nil {
+		return "", 0, "", 0, "", false
+	}
+
+	kSpeed, rawSpeed, hasSpeed := strings.Cut(rStats[1], ":")
+	if !hasSpeed || strings.TrimSpace(kSpeed) != "Speed" {
+		return "", 0, "", 0, "", false
+	}
+
+	speedText = strings.TrimSpace(rawSpeed)
+	speedNum, hasX := strings.CutSuffix(speedText, "x")
+	if !hasX {
+		return "", 0, "", 0, "", false
+	}
+
+	speedVal, err = strconv.ParseFloat(strings.TrimSpace(speedNum), 64)
+	if err != nil {
+		return "", 0, "", 0, "", false
+	}
+
+	kETA, rawETA, hasETA := strings.Cut(rStats[2], ":")
+	if !hasETA || strings.TrimSpace(kETA) != "ETA" {
+		return "", 0, "", 0, "", false
+	}
+
+	etaText = strings.TrimSpace(rawETA)
+	if etaText == "" {
+		return "", 0, "", 0, "", false
+	}
+
+	return status, float32(pct) / 100, speedText, speedVal, etaText, true
+}
+
 func (l *launcher) startDanser() {
 	l.recordProgress = 0
 	l.recordStatus = ""
@@ -1814,31 +1870,19 @@ func (l *launcher) startDanser() {
 				resultFile = filepath.Join(env.DataDir(), "screenshots", resultFile)
 			}
 
-			if strings.Contains(line, "Progress") && l.encodeInProgress {
-				line = line[strings.Index(line, "Progress"):]
+			if l.encodeInProgress {
+				if status, progress, speedText, speedVal, etaText, ok := parseRecordProgressLine(line); ok {
+					l.recordStatus = status
+					l.recordStatusSpeed = speedText
+					l.recordStatusETA = etaText
 
-				rStats := strings.Split(line, ",")
+					l.triangleSpeed.AddEvent(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+500, speedVal)
 
-				spl := strings.TrimSpace(strings.Split(rStats[0], ":")[1])
-
-				l.recordStatus = spl
-
-				speed := strings.TrimSpace(strings.Split(rStats[1], ":")[1])
-				etaVal := strings.TrimSpace(strings.SplitN(rStats[2], ":", 2)[1])
-
-				l.recordStatusSpeed = speed
-				l.recordStatusETA = etaVal
-
-				speedP, _ := strconv.ParseFloat(speed[:len(speed)-1], 32)
-
-				l.triangleSpeed.AddEvent(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+500, speedP)
-
-				at, _ := strconv.Atoi(spl[:len(spl)-1])
-
-				l.recordProgress = float32(at) / 100
-				goroutines.CallMain(func() {
-					gcontext.SetProgress(l.recordProgress)
-				})
+					l.recordProgress = progress
+					goroutines.CallMain(func() {
+						gcontext.SetProgress(l.recordProgress)
+					})
+				}
 			}
 		}
 
