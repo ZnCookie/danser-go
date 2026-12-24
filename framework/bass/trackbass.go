@@ -144,10 +144,10 @@ func (track *TrackBass) SetVolumeRelative(vol float64) {
 		return
 	}
 
-	track.relativeVolume = combined
-	track.volumeRelativeSet = true
-
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(combined))
+	if C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(combined)) != 0 {
+		track.relativeVolume = combined
+		track.volumeRelativeSet = true
+	}
 }
 
 func (track *TrackBass) GetLength() float64 {
