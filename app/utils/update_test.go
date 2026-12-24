@@ -92,6 +92,7 @@ func TestParseAndCompareVersion(t *testing.T) {
 		"4096.0.0",
 		"0.0.0.4096",
 		"0.0.70000",
+		"0.12.1-s",
 		"0.12.1-s32767",
 		"0.12.1-s99999",
 		"0.12.1-snapshot",

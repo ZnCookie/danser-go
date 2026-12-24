@@ -128,6 +128,8 @@ func parseVersion(version string) (parsedVersion, error) {
 		if rest, ok := strings.CutPrefix(suf, "snapshot"); ok {
 			snapStr = rest
 			isSnapshotSuffix = true
+		} else if suf == "s" {
+			return parsedVersion{}, fmt.Errorf("empty snapshot number in %q", version)
 		} else if rest, ok := strings.CutPrefix(suf, "s"); ok && isAllASCIIDigits(rest) {
 			snapStr = rest
 			isSnapshotSuffix = true

@@ -35,6 +35,9 @@ if [[ $# -gt 1 && ${#verParts[@]} -ge 4 ]]; then
   exit 1
 fi
 
+# Windows PE FILEVERSION accepts 16-bit integers (0..65535); note that
+# app/utils/update.go enforces tighter bounds (parts <= 4095, snapshot <= 32766)
+# for uint64 TransformVersion packing.
 validate_pe_part() {
   local name=$1
   local val=$2
