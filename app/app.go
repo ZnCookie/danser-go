@@ -260,7 +260,7 @@ func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *boo
 	f.skin = fs.String("skin", "", i18n.T("Replace Skin.CurrentSkin setting temporarily"))
 
 	f.noDbCheck = fs.Bool("nodbcheck", false, i18n.T("Don't validate the database and only import new beatmap sets if there are any. Useful for slow drives."))
-	f.noUpdCheck = fs.Bool("noupdatecheck", true, i18n.T("Don't check for updates. Speeds up startup if older version of danser is needed for various reasons. Has no effect if danser is running as a linux package"))
+	f.noUpdCheck = fs.Bool("noupdatecheck", true, i18n.T("Skip checking for updates on startup; pass -noupdatecheck=false to enable update checks"))
 
 	f.ar = fs.Float64("ar", math.NaN(), i18n.T("Modify map's AR, only in cursordance/play modes"))
 	f.od = fs.Float64("od", math.NaN(), i18n.T("Modify map's OD, only in cursordance/play modes"))
