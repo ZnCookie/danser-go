@@ -3,6 +3,7 @@ package gcontext
 import (
 	"fmt"
 	"log"
+	"math"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -107,16 +108,36 @@ func SDLCreateWindow(width, height int, title string, props OptionalProps) {
 	}
 
 	if props.Fullscreen {
-		md, err := sdl.GetPrimaryDisplay().CurrentDisplayMode()
-		if err != nil {
-			panic(err)
+		display := sdl.GetPrimaryDisplay()
+
+		var refreshRate float32
+		if cur, err := display.CurrentDisplayMode(); err == nil && cur != nil {
+			refreshRate = cur.RefreshRate
+		} else if err != nil {
+			log.Println("Failed to query current display mode:", err)
 		}
 
-		md.W = int32(width)
-		md.H = int32(height)
+		mode, err := display.ClosestFullscreenDisplayMode(int32(width), int32(height), refreshRate, false)
+		if (err != nil || mode == nil) && refreshRate != 0 {
+			mode, err = display.ClosestFullscreenDisplayMode(int32(width), int32(height), 0, false)
+		}
 
-		if err = sdlWindow.SetFullscreenMode(md); err != nil {
-			panic(err)
+		if err != nil || mode == nil {
+			log.Printf("No matching fullscreen display mode for %dx%d (%v), falling back to borderless fullscreen", width, height, err)
+			if err = sdlWindow.SetFullscreenMode(nil); err != nil {
+				panic(err)
+			}
+		} else {
+			if int(mode.W) != width || int(mode.H) != height {
+				log.Printf("Requested fullscreen resolution %dx%d unavailable, using closest mode %dx%d", width, height, mode.W, mode.H)
+			}
+
+			if err = sdlWindow.SetFullscreenMode(mode); err != nil {
+				log.Printf("Failed to set fullscreen display mode %dx%d (%v), falling back to borderless fullscreen", mode.W, mode.H, err)
+				if err = sdlWindow.SetFullscreenMode(nil); err != nil {
+					panic(err)
+				}
+			}
 		}
 
 		if err = sdlWindow.SetFullscreen(true); err != nil {
@@ -155,6 +176,19 @@ func GetFramebufferSize() (int, int) {
 	}
 
 	return int(w), int(h)
+}
+
+func GetFullscreenModeSize() (int, int, bool) {
+	if sdlWindow == nil || !fullscreen {
+		return 0, 0, false
+	}
+
+	mode := sdlWindow.FullscreenMode()
+	if mode == nil {
+		return 0, 0, false
+	}
+
+	return int(mode.W), int(mode.H), true
 }
 
 func IsHovered() bool {
@@ -356,6 +390,65 @@ func GetPrimaryRefreshRate() float32 {
 	return data.RefreshRate
 }
 
+func findNearestStandardMode(display sdl.DisplayID, physW, physH int32, refreshRate, pixelDensity float32) (*sdl.DisplayMode, bool) {
+	tol := math.Max(2, math.Ceil(float64(pixelDensity)))
+
+	if closest, err := display.ClosestFullscreenDisplayMode(physW, physH, refreshRate, false); err == nil && closest != nil &&
+		math.Abs(float64(closest.W-physW)) <= tol && math.Abs(float64(closest.H-physH)) <= tol {
+		return closest, true
+	}
+
+	if refreshRate != 0 {
+		if closest, err := display.ClosestFullscreenDisplayMode(physW, physH, 0, false); err == nil && closest != nil &&
+			math.Abs(float64(closest.W-physW)) <= tol && math.Abs(float64(closest.H-physH)) <= tol {
+			return closest, true
+		}
+	}
+
+	modes, err := display.FullscreenDisplayModes()
+	if err != nil {
+		return nil, false
+	}
+
+	var best *sdl.DisplayMode
+	var bestDist float64
+	var bestHzDiff float64
+
+	for _, m := range modes {
+		if m == nil || m.PixelDensity > 1 {
+			continue
+		}
+
+		if math.Abs(float64(m.W-physW)) > tol || math.Abs(float64(m.H-physH)) > tol {
+			continue
+		}
+
+		dw := float64(m.W - physW)
+		dh := float64(m.H - physH)
+		dist := dw*dw + dh*dh
+		hzDiff := math.Abs(float64(m.RefreshRate - refreshRate))
+
+		better := false
+		if best == nil || dist < bestDist {
+			better = true
+		} else if dist == bestDist {
+			if refreshRate > 0 {
+				better = hzDiff < bestHzDiff
+			} else {
+				better = m.RefreshRate > best.RefreshRate
+			}
+		}
+
+		if better {
+			best = m
+			bestDist = dist
+			bestHzDiff = hzDiff
+		}
+	}
+
+	return best, best != nil
+}
+
 func GetPrimaryVideoMode() sdl.DisplayMode {
 	if offscreenCtx {
 		return sdl.DisplayMode{
@@ -365,12 +458,29 @@ func GetPrimaryVideoMode() sdl.DisplayMode {
 		}
 	}
 
-	data, err := sdl.GetPrimaryDisplay().CurrentDisplayMode()
+	display := sdl.GetPrimaryDisplay()
+
+	data, err := display.CurrentDisplayMode()
 	if err != nil {
 		panic(err)
 	}
 
-	return *data
+	mode := *data
+
+	if mode.PixelDensity > 1 {
+		physW := int32(math.Round(float64(mode.W) * float64(mode.PixelDensity)))
+		physH := int32(math.Round(float64(mode.H) * float64(mode.PixelDensity)))
+
+		if closest, ok := findNearestStandardMode(display, physW, physH, mode.RefreshRate, mode.PixelDensity); ok {
+			return *closest
+		}
+
+		mode.W = physW
+		mode.H = physH
+		mode.PixelDensity = 1
+	}
+
+	return mode
 }
 
 func AddToClipboard(text string) {

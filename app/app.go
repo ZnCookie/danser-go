@@ -477,6 +477,13 @@ func run() {
 				Fullscreen:     settings.Graphics.Fullscreen,
 			})
 
+		if settings.Graphics.Fullscreen && !settings.RECORD {
+			if w, h, ok := gcontext.GetFullscreenModeSize(); ok && (int64(w) != settings.Graphics.Width || int64(h) != settings.Graphics.Height) {
+				settings.Graphics.Width = int64(w)
+				settings.Graphics.Height = int64(h)
+			}
+		}
+
 		log.Println("Window created!")
 
 		err = gcontext.GLInit(*gldebug)
