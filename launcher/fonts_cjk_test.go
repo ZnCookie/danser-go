@@ -137,6 +137,19 @@ func TestSubfontCJKCoverageAndValidation(t *testing.T) {
 		t.Errorf("expected CFF with out-of-bounds CharStrings offset to be rejected")
 	}
 
+	// Synthetic CFF with empty CharStrings INDEX (count=0) must be rejected
+	emptyCharStringsCFF := []byte{
+		1, 0, 4, 1, // header (4 -> 4)
+		0, 1, 1, 1, 2, 'A', // Name INDEX (6 -> 10)
+		0, 1, 1, 1, 3, 160, 17, // Top DICT INDEX: CharStrings=21 (160-139) (7 -> 17)
+		0, 0, // String INDEX (2 -> 19)
+		0, 0, // Global Subr INDEX (2 -> 21)
+		0, 0, // CharStrings INDEX at 21 (count=0)
+	}
+	if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, emptyCharStringsCFF), -1); ok {
+		t.Errorf("expected CFF with empty CharStrings INDEX (count=0) to be rejected")
+	}
+
 	// Synthetic CFF with out-of-bounds Private DICT must be rejected
 	oobPrivateCFF := []byte{
 		1, 0, 4, 1, // header (4)

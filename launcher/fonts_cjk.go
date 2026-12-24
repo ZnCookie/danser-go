@@ -366,12 +366,13 @@ func isValidCFFTable(cff []byte) bool {
 		return false
 	}
 
-	// CharStrings offset (key 17) must be non-zero and point to a valid INDEX inside CFF.
+	// CharStrings offset (key 17) must be non-zero and point to a non-empty valid INDEX inside CFF.
 	csOffs := vals[17]
 	if len(csOffs) == 0 || csOffs[0] <= 0 || uint64(csOffs[0]) >= uint64(len(cff)) {
 		return false
 	}
-	if _, _, _, ok := parseCFFIndex(cff, uint64(csOffs[0])); !ok {
+	csCount, _, _, ok := parseCFFIndex(cff, uint64(csOffs[0]))
+	if !ok || csCount < 1 {
 		return false
 	}
 
