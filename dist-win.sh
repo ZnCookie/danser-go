@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
+if [[ $# -lt 1 || $# -gt 2 ]]; then
   echo "Usage: $0 <version> [snapshot]" >&2
   exit 1
 fi
@@ -65,6 +65,10 @@ verPatch=$((10#${verParts[2]:-0}))
 verBuild=$((10#${verParts[3]:-0}))
 
 buildMode=${DANSER_BUILD_MODE:-"0"}
+if [[ $buildMode != "0" && $buildMode != "1" && $buildMode != "2" ]]; then
+  echo "Error: invalid DANSER_BUILD_MODE '$buildMode' (expected 0, 1, or 2)" >&2
+  exit 1
+fi
 
 if [[ $# -gt 1 ]]; then
   validate_version_part "snapshot number" "$2" 32766
@@ -107,6 +111,7 @@ END
 2 ICON assets/textures/favicon.ico
 '
 
+rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 
 run_windres() {
@@ -121,21 +126,23 @@ run_windres <<< "$resCore"
 
 go run tools/assets/assets.go ./ "$BUILD_DIR/"
 
+trap 'rm -f danser.syso' EXIT
 cp "$BUILD_DIR/danser.syso" danser.syso
 
 go build -trimpath -ldflags "-s -w -X 'github.com/wieku/danser-go/build.VERSION=$build' -X 'github.com/wieku/danser-go/build.Stream=Release'" -buildmode=c-shared -o "$BUILD_DIR/danser-core.dll" -v -x -tags "exclude_cimgui_glfw exclude_cimgui_sdli"
 
 rm -f danser.syso
+trap - EXIT
 
 run_windres <<< "$resDanser"
 
 cp {bass.dll,bass_fx.dll,bassmix.dll,libyuv.dll,SDL3.dll} "$BUILD_DIR/"
 
-$CC <<< --verbose -O3 -o "$BUILD_DIR/danser-cli.exe" -I. cmain/main_danser.c -I"$BUILD_DIR/" -L"$BUILD_DIR/" -ldanser-core "$BUILD_DIR/danser.syso" -municode
+$CC --verbose -O3 -o "$BUILD_DIR/danser-cli.exe" -I. cmain/main_danser.c -I"$BUILD_DIR/" -L"$BUILD_DIR/" -ldanser-core "$BUILD_DIR/danser.syso" -municode
 
 run_windres <<< "$resLauncher"
 
-$CC <<< --verbose -O3 -D LAUNCHER -o "$BUILD_DIR/danser.exe" -I. cmain/main_danser.c -I"$BUILD_DIR/" -L"$BUILD_DIR/" -ldanser-core "$BUILD_DIR/danser.syso" -municode
+$CC --verbose -O3 -D LAUNCHER -o "$BUILD_DIR/danser.exe" -I. cmain/main_danser.c -I"$BUILD_DIR/" -L"$BUILD_DIR/" -ldanser-core "$BUILD_DIR/danser.syso" -municode
 
 rm -f "$BUILD_DIR/danser.syso" "$BUILD_DIR/danser-core.h"
 

@@ -2,6 +2,8 @@ package main
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -22,8 +24,10 @@ const (
 )
 
 var (
-	downloadTimeout = 10 * time.Minute
-	linuxSonameRe   = regexp.MustCompile(`^lib[^/]+\.so\.\d+$`)
+	downloadTimeout           = 10 * time.Minute
+	maxDownloadBytes    int64 = 512 << 20
+	maxUnpackEntryBytes int64 = 256 << 20
+	linuxSonameRe             = regexp.MustCompile(`^lib[^/]+\.so\.\d+$`)
 )
 
 func isLinuxSonameLib(base string) bool {
@@ -184,6 +188,7 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 	log.Println("Starting unpacking...")
 
 	unpackedBins := 0
+	unpackedWinExe := false
 	unpackedLibs := 0
 
 	for _, f := range zipFile.File {
@@ -191,7 +196,11 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 			continue
 		}
 
-		strName := stripTopDir(normalizeZipPath(f.Name))
+		cleanName := path.Clean(normalizeZipPath(f.Name))
+		if !isValidZipPath(cleanName) {
+			continue
+		}
+		strName := stripTopDir(cleanName)
 
 		if strings.HasPrefix(strName, "bin/") {
 			base := strings.TrimPrefix(strName, "bin/")
@@ -212,6 +221,9 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 				return err
 			}
 			unpackedBins++
+			if goos == "windows" && strings.HasSuffix(strings.ToLower(base), ".exe") {
+				unpackedWinExe = true
+			}
 		}
 
 		if goos == "linux" && strings.HasPrefix(strName, "lib/lib") {
@@ -235,6 +247,9 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 
 	if unpackedBins == 0 {
 		return fmt.Errorf("no ffmpeg binaries unpacked from archive")
+	}
+	if goos == "windows" && !unpackedWinExe {
+		return fmt.Errorf("no ffmpeg executable unpacked from archive")
 	}
 	if goos == "linux" && unpackedLibs == 0 {
 		return fmt.Errorf("no ffmpeg shared libraries unpacked from archive")
@@ -291,21 +306,36 @@ func unpack(f *zip.File, s string) error {
 
 	zEntry, err := f.Open()
 	if err != nil {
-		out.Close()
+		_ = out.Close()
+		_ = os.Remove(s)
 		return err
 	}
 
-	_, copyErr := io.Copy(out, zEntry)
+	written, copyErr := io.Copy(out, io.LimitReader(zEntry, maxUnpackEntryBytes+1))
 	closeEntryErr := zEntry.Close()
 	closeOutErr := out.Close()
 
 	if copyErr != nil {
+		_ = os.Remove(s)
 		return copyErr
 	}
+	if written > maxUnpackEntryBytes {
+		_ = os.Remove(s)
+		return fmt.Errorf("archive entry %q exceeds maximum unpacked size of %d bytes", f.Name, maxUnpackEntryBytes)
+	}
 	if closeEntryErr != nil {
+		_ = os.Remove(s)
 		return closeEntryErr
 	}
-	return closeOutErr
+	if closeOutErr != nil {
+		_ = os.Remove(s)
+		return closeOutErr
+	}
+	if err := os.Chmod(s, 0755); err != nil {
+		_ = os.Remove(s)
+		return err
+	}
+	return nil
 }
 
 func download(url string) (*os.File, error) {
@@ -327,15 +357,31 @@ func download(url string) (*os.File, error) {
 		return nil, err
 	}
 
-	if _, err = io.Copy(out, resp.Body); err != nil {
-		out.Close()
-		os.Remove(out.Name())
+	hasher := sha256.New()
+	written, err := io.Copy(io.MultiWriter(out, hasher), io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
+		_ = out.Close()
+		_ = os.Remove(out.Name())
 		return nil, err
+	}
+	if written > maxDownloadBytes {
+		_ = out.Close()
+		_ = os.Remove(out.Name())
+		return nil, fmt.Errorf("download %s exceeds maximum size of %d bytes", url, maxDownloadBytes)
+	}
+
+	if expected := strings.TrimSpace(os.Getenv("FFMPEG_ARCHIVE_SHA256")); expected != "" {
+		actual := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(actual, expected) {
+			_ = out.Close()
+			_ = os.Remove(out.Name())
+			return nil, fmt.Errorf("download %s sha256 mismatch: got %s, want %s", url, actual, expected)
+		}
 	}
 
 	if _, err = out.Seek(0, 0); err != nil {
-		out.Close()
-		os.Remove(out.Name())
+		_ = out.Close()
+		_ = os.Remove(out.Name())
 		return nil, err
 	}
 

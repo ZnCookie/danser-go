@@ -18,24 +18,53 @@ func isWithinOrEqual(base, target string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+const maxSymlinkResolveHops = 40
+
 func resolvePathWithSymlinks(p string) (string, bool) {
 	p = filepath.Clean(p)
-	var tail []string
-	for {
-		resolved, err := filepath.EvalSymlinks(p)
-		if err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
+	for hops := 0; hops < maxSymlinkResolveHops; hops++ {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
 			return resolved, true
 		}
-		parent := filepath.Dir(p)
-		if parent == p {
+
+		// Follow dangling symlinks so non-existent targets inside srcDir are still caught.
+		var tail []string
+		cur := p
+		followed := false
+		for {
+			if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+				for i := len(tail) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, tail[i])
+				}
+				return resolved, true
+			}
+			if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				target, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", false
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				for i := len(tail) - 1; i >= 0; i-- {
+					target = filepath.Join(target, tail[i])
+				}
+				p = filepath.Clean(target)
+				followed = true
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return "", false
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+		}
+		if !followed {
 			return "", false
 		}
-		tail = append(tail, filepath.Base(p))
-		p = parent
 	}
+	return "", false
 }
 
 func packDir(dstFile, srcDir string) error {
@@ -49,13 +78,24 @@ func packDir(dstFile, srcDir string) error {
 		return err
 	}
 
-	if isWithinOrEqual(srcAbs, dstAbs) {
+	srcInfo, err := os.Stat(srcAbs)
+	if err != nil {
+		return err
+	}
+	if !srcInfo.IsDir() {
+		return fmt.Errorf("source path %q is not a directory", srcAbs)
+	}
+
+	srcWalkRoot := srcAbs
+	if resolved, err := filepath.EvalSymlinks(srcAbs); err == nil {
+		srcWalkRoot = resolved
+	}
+
+	if isWithinOrEqual(srcAbs, dstAbs) || isWithinOrEqual(srcWalkRoot, dstAbs) {
 		return fmt.Errorf("output archive %q cannot be inside source directory %q", dstAbs, srcAbs)
 	}
-	if srcReal, ok := resolvePathWithSymlinks(srcAbs); ok {
-		if dstReal, ok := resolvePathWithSymlinks(dstAbs); ok && isWithinOrEqual(srcReal, dstReal) {
-			return fmt.Errorf("output archive %q resolves inside source directory %q", dstAbs, srcAbs)
-		}
+	if dstReal, ok := resolvePathWithSymlinks(dstAbs); ok && (isWithinOrEqual(srcAbs, dstReal) || isWithinOrEqual(srcWalkRoot, dstReal)) {
+		return fmt.Errorf("output archive %q resolves inside source directory %q", dstAbs, srcAbs)
 	}
 
 	file, err := os.Create(dstAbs)
@@ -63,15 +103,18 @@ func packDir(dstFile, srcDir string) error {
 		return err
 	}
 
+	dstInfo, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		_ = os.Remove(dstAbs)
+		return err
+	}
+
 	writer := zip.NewWriter(file)
 
-	walkErr := filepath.Walk(srcAbs, func(osFilePath string, info os.FileInfo, err error) error {
+	walkErr := filepath.Walk(srcWalkRoot, func(osFilePath string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
-		}
-
-		if osFilePath == dstAbs {
-			return nil
 		}
 
 		if info.IsDir() {
@@ -95,7 +138,11 @@ func packDir(dstFile, srcDir string) error {
 			return fmt.Errorf("entry %q is not a regular file (mode %v)", osFilePath, info.Mode())
 		}
 
-		rel, err := filepath.Rel(srcAbs, osFilePath)
+		if os.SameFile(headerInfo, dstInfo) {
+			return fmt.Errorf("entry %q resolves to output archive %q", osFilePath, dstAbs)
+		}
+
+		rel, err := filepath.Rel(srcWalkRoot, osFilePath)
 		if err != nil {
 			return err
 		}

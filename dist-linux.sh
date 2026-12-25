@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
+if [[ $# -lt 1 || $# -gt 2 ]]; then
   echo "Usage: $0 <version> [snapshot]" >&2
   exit 1
 fi
@@ -61,6 +61,7 @@ if [[ $# -gt 1 ]]; then
   build+='-snapshot'$2
 fi
 
+rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 
 go run tools/assets/assets.go ./ "$BUILD_DIR/"

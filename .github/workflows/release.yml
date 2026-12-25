@@ -1,13 +1,13 @@
 name: Build danser
 
 permissions:
-  contents: write
+  contents: read
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Danser version'
+        description: 'Danser version (<version>[ <snapshot>])'
         type: string
         required: true
       draft:
@@ -29,7 +29,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Checkout master branch
+      - name: Checkout branch
         uses: actions/checkout@v4
 
       - name: Install winlibs
@@ -41,32 +41,55 @@ jobs:
           go-version: '1.27.2'
           cache: true
 
-      - name: Build danser
+      - name: Validate signing configuration
+        if: ${{ inputs.sign == true || inputs.sign == 'true' }}
+        env:
+          SIGN_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          SIGN_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          SIGN_PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
         run: |
-          version="${{ inputs.version }}"
+          set -euo pipefail
+          if [[ -z "$SIGN_ENDPOINT" || -z "$SIGN_ACCOUNT" || -z "$SIGN_PROFILE" ]]; then
+            echo "Error: AZURE_SIGNING_ENDPOINT, AZURE_TRUSTED_SIGNING_ACCOUNT, and AZURE_CERTIFICATE_PROFILE repository variables must be set when sign=true" >&2
+            exit 1
+          fi
+
+      - name: Build danser
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          set -f
+          read -r -a parts <<< "$INPUT_VERSION"
+          if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
+            echo "Error: version must be '<version>' or '<version> <snapshot>'" >&2
+            exit 1
+          fi
+
+          exec_ver="${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 ]]; then
+            exec_ver+="-s${parts[1]}"
+          fi
 
           export DANSER_BUILD_MODE=0
 
           if [[ ${{ inputs.sign }} == 'true' || ${{ inputs.sign }} == true ]]
           then
-          export DANSER_BUILD_MODE=1
-          
-          ./dist-win.sh $version
+            export DANSER_BUILD_MODE=1
 
-          if [ ! -f "dist/build-win/danser-core.dll" ]; then
-            echo "Danser failed to build"
-            exit 1
-          fi
-          
+            ./dist-win.sh "${parts[@]}"
+
+            if [ ! -f "dist/build-win/danser-core.dll" ]; then
+              echo "Danser failed to build"
+              exit 1
+            fi
           else
-          
-          ./dist-win.sh $version
-          
-          if [ ! -f "dist/artifacts/danser-${version// /-s}-win.zip" ]; then
-            echo "Danser failed to build"
-            exit 1
-          fi
-          
+            ./dist-win.sh "${parts[@]}"
+
+            if [ ! -f "dist/artifacts/danser-${exec_ver}-win.zip" ]; then
+              echo "Danser failed to build"
+              exit 1
+            fi
           fi
 
         id: build
@@ -78,9 +101,9 @@ jobs:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
           azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: https://weu.codesigning.azure.net/
-          trusted-signing-account-name: mailatwiekume
-          certificate-profile-name: danser
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
           files-folder: ${{ github.workspace }}/dist/build-win
           files-folder-filter: exe,dll
           files-folder-recurse: true
@@ -90,21 +113,34 @@ jobs:
 
       - name: Pack danser
         if: ${{ inputs.sign == true || inputs.sign == 'true' }}
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version="${{ inputs.version }}"
+          set -euo pipefail
+          set -f
+          read -r -a parts <<< "$INPUT_VERSION"
+          if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
+            echo "Error: version must be '<version>' or '<version> <snapshot>'" >&2
+            exit 1
+          fi
+
+          exec_ver="${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 ]]; then
+            exec_ver+="-s${parts[1]}"
+          fi
 
           export DANSER_BUILD_MODE=2
 
-          ./dist-win.sh $version
+          ./dist-win.sh "${parts[@]}"
 
-          if [ ! -f "dist/artifacts/danser-${version// /-s}-win.zip" ]; then
+          if [ ! -f "dist/artifacts/danser-${exec_ver}-win.zip" ]; then
             echo "Danser failed to build"
             exit 1
           fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
-        if: ${{ !failure() && steps.build.conclusion != 'failure' }}
+        if: ${{ !failure() }}
         with:
           name: danser-win
           path: dist/artifacts/*
@@ -119,7 +155,7 @@ jobs:
       - name: Install needed packages
         run: |
           sudo apt-get update
-          sudo apt-get install xorg-dev libgl1-mesa-dev libgtk-3-dev
+          sudo apt-get install -y xorg-dev libgl1-mesa-dev libgtk-3-dev
 
       - name: Install golang
         uses: actions/setup-go@v4
@@ -128,13 +164,26 @@ jobs:
           cache: true
 
       - name: Build danser
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version="${{ inputs.version }}"
-          
+          set -euo pipefail
+          set -f
+          read -r -a parts <<< "$INPUT_VERSION"
+          if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
+            echo "Error: version must be '<version>' or '<version> <snapshot>'" >&2
+            exit 1
+          fi
+
+          exec_ver="${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 ]]; then
+            exec_ver+="-s${parts[1]}"
+          fi
+
           chmod +x dist-linux.sh
-          ./dist-linux.sh $version
-          
-          if [ ! -f "dist/artifacts/danser-${version// /-s}-linux.zip" ]; then
+          ./dist-linux.sh "${parts[@]}"
+
+          if [ ! -f "dist/artifacts/danser-${exec_ver}-linux.zip" ]; then
             echo "Danser failed to build"
             exit 1
           fi
@@ -142,13 +191,15 @@ jobs:
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
-        if: ${{ !failure() && steps.build.conclusion != 'failure' }}
+        if: ${{ !failure() }}
         with:
           name: danser-linux
           path: dist/artifacts/*
 
   publish_release:
     name: Publish draft release
+    permissions:
+      contents: write
     if: ${{ !cancelled() && needs.build_windows.result == 'success' && needs.build_linux.result == 'success' && (inputs.draft == true || inputs.draft == 'true') }}
     needs: [build_windows, build_linux]
     runs-on: ubuntu-latest
@@ -163,15 +214,33 @@ jobs:
           merge-multiple: true
       - name: Create release
         id: create_release
-        run: |
-          set -xe
-          shopt -s nullglob
-
-          version="${{ inputs.version }}"
-
-          NAME="${version// / snapshot }"
-          TAGNAME="${version// /-s}"
-
-          gh release create "$TAGNAME" --draft -t "$NAME" --target "master" $(for a in artifacts/*.{zip,tar.xz}; do echo $a; done)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          set -f
+          read -r -a parts <<< "$INPUT_VERSION"
+          if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
+            echo "Error: version must be '<version>' or '<version> <snapshot>'" >&2
+            exit 1
+          fi
+
+          NAME="${parts[0]}"
+          TAGNAME="${parts[0]}"
+          extra_args=()
+          if [[ ${#parts[@]} -eq 2 ]]; then
+            NAME+=" snapshot ${parts[1]}"
+            TAGNAME+="-s${parts[1]}"
+            extra_args+=(--prerelease)
+          fi
+
+          set +f
+          shopt -s nullglob
+          artifacts=(artifacts/*.zip artifacts/*.tar.xz)
+          if [[ ${#artifacts[@]} -eq 0 ]]; then
+            echo "Error: no release artifacts found" >&2
+            exit 1
+          fi
+
+          gh release create "$TAGNAME" --draft -t "$NAME" --target "$GITHUB_SHA" "${extra_args[@]}" "${artifacts[@]}"

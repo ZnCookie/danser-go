@@ -264,3 +264,126 @@ func TestPackDirRejectsOutputInsideSource(t *testing.T) {
 		})
 	}
 }
+
+func TestPackDirHardeningRegressions(t *testing.T) {
+	t.Run("missing source does not clobber existing dst", func(t *testing.T) {
+		tmp := t.TempDir()
+		dstZip := filepath.Join(tmp, "existing.zip")
+		want := []byte("keep-me")
+		if err := os.WriteFile(dstZip, want, 0644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+
+		if err := packDir(dstZip, filepath.Join(tmp, "missing")); err == nil {
+			t.Fatal("expected error for missing source")
+		}
+		got, err := os.ReadFile(dstZip)
+		if err != nil {
+			t.Fatalf("existing dst was removed or unreadable: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("existing dst = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("regular file source is rejected", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcFile := filepath.Join(tmp, "single.txt")
+		if err := os.WriteFile(srcFile, []byte("hi"), 0644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		dstZip := filepath.Join(tmp, "out.zip")
+		if err := packDir(dstZip, srcFile); err == nil {
+			t.Fatal("expected error when srcDir is a regular file")
+		}
+		if _, statErr := os.Stat(dstZip); !os.IsNotExist(statErr) {
+			t.Errorf("expected output zip not to be created, stat err = %v", statErr)
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	t.Run("dangling symlink dst pointing inside source is rejected", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcDir := filepath.Join(tmp, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		targetInside := filepath.Join(srcDir, "new.zip")
+		dstLink := filepath.Join(tmp, "dangling.zip")
+		if err := os.Symlink(targetInside, dstLink); err != nil {
+			t.Fatalf("Symlink failed: %v", err)
+		}
+		if err := packDir(dstLink, srcDir); err == nil {
+			t.Fatal("expected error for dangling symlink dst targeting inside srcDir")
+		}
+		if _, statErr := os.Stat(targetInside); !os.IsNotExist(statErr) {
+			t.Errorf("expected target inside srcDir not to be created, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("symlink inside source pointing to external dst is rejected", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcDir := filepath.Join(tmp, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		dstZip := filepath.Join(tmp, "out.zip")
+		if err := os.Symlink(dstZip, filepath.Join(srcDir, "self.zip")); err != nil {
+			t.Fatalf("Symlink failed: %v", err)
+		}
+		if err := packDir(dstZip, srcDir); err == nil {
+			t.Fatal("expected error when symlink inside srcDir points to dstFile")
+		}
+		if _, statErr := os.Stat(dstZip); !os.IsNotExist(statErr) {
+			t.Errorf("expected partial zip to be removed, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("symlink loop inside source is rejected", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcDir := filepath.Join(tmp, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(srcDir, "b"), filepath.Join(srcDir, "a")); err != nil {
+			t.Fatalf("Symlink a failed: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(srcDir, "a"), filepath.Join(srcDir, "b")); err != nil {
+			t.Fatalf("Symlink b failed: %v", err)
+		}
+		dstZip := filepath.Join(tmp, "out.zip")
+		if err := packDir(dstZip, srcDir); err == nil {
+			t.Fatal("expected error for symlink loop")
+		}
+	})
+
+	t.Run("symlink to directory as srcDir succeeds", func(t *testing.T) {
+		tmp := t.TempDir()
+		realSrc := filepath.Join(tmp, "real-src")
+		if err := os.MkdirAll(realSrc, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(realSrc, "hello.txt"), []byte("world"), 0644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		linkSrc := filepath.Join(tmp, "link-src")
+		if err := os.Symlink(realSrc, linkSrc); err != nil {
+			t.Fatalf("Symlink failed: %v", err)
+		}
+		dstZip := filepath.Join(tmp, "out.zip")
+		if err := packDir(dstZip, linkSrc); err != nil {
+			t.Fatalf("packDir on symlink-to-directory failed: %v", err)
+		}
+		zr, err := zip.OpenReader(dstZip)
+		if err != nil {
+			t.Fatalf("OpenReader failed: %v", err)
+		}
+		defer zr.Close()
+		if len(zr.File) != 1 || zr.File[0].Name != "hello.txt" {
+			t.Fatalf("unexpected zip entries: %+v", zr.File)
+		}
+	})
+}

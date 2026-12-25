@@ -3,6 +3,8 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -511,4 +513,98 @@ func TestUnpackArchiveSymlinkRejections(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDownloadSizeLimitAndSHA256(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	sum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	t.Run("exceeding maxDownloadBytes fails", func(t *testing.T) {
+		orig := maxDownloadBytes
+		maxDownloadBytes = 8
+		t.Cleanup(func() { maxDownloadBytes = orig })
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+
+		if _, err := download(srv.URL); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("download error = %v, want size limit error", err)
+		}
+	})
+
+	t.Run("matching sha256 succeeds", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", strings.ToUpper(wantHex))
+
+		f, err := download(srv.URL)
+		if err != nil {
+			t.Fatalf("download failed: %v", err)
+		}
+		defer func() {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}()
+		got, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("ReadAll failed: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Errorf("downloaded = %q, want %q", got, payload)
+		}
+	})
+
+	t.Run("mismatched sha256 fails", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "deadbeef")
+
+		if _, err := download(srv.URL); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+			t.Fatalf("download error = %v, want sha256 mismatch error", err)
+		}
+	})
+}
+
+func TestUnpackHardening(t *testing.T) {
+	t.Run("cleans leading dot-slash and duplicate slashes", func(t *testing.T) {
+		zr := buildTestZip(t, map[string]string{
+			"./ffmpeg-n8.1//bin/ffmpeg":           "ffmpeg-bin",
+			"./ffmpeg-n8.1//lib/libavcodec.so.62": "avcodec-bytes",
+		})
+		tmp := t.TempDir()
+		if err := unpackArchive(zr, tmp, "linux"); err != nil {
+			t.Fatalf("unpackArchive failed: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(tmp, "ffmpeg", "bin", "ffmpeg")); err != nil || string(data) != "ffmpeg-bin" {
+			t.Fatalf("unexpected ffmpeg binary: data=%q err=%v", data, err)
+		}
+	})
+
+	t.Run("windows requires at least one exe", func(t *testing.T) {
+		zr := buildTestZip(t, map[string]string{
+			"ffmpeg-n8.1/bin/avcodec-62.dll": "dll-only",
+		})
+		if err := unpackArchive(zr, t.TempDir(), "windows"); err == nil || !strings.Contains(err.Error(), "executable") {
+			t.Fatalf("expected missing executable error, got %v", err)
+		}
+	})
+
+	t.Run("exceeding maxUnpackEntryBytes removes partial file", func(t *testing.T) {
+		orig := maxUnpackEntryBytes
+		maxUnpackEntryBytes = 4
+		t.Cleanup(func() { maxUnpackEntryBytes = orig })
+
+		zr := buildTestZip(t, map[string]string{
+			"ffmpeg-n8.1/bin/ffmpeg":           "0123456789",
+			"ffmpeg-n8.1/lib/libavcodec.so.62": "ok",
+		})
+		tmp := t.TempDir()
+		if err := unpackArchive(zr, tmp, "linux"); err == nil || !strings.Contains(err.Error(), "exceeds maximum unpacked size") {
+			t.Fatalf("expected unpacked size limit error, got %v", err)
+		}
+		dst := filepath.Join(tmp, "ffmpeg", "bin", "ffmpeg")
+		if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+			t.Errorf("expected partial file %q to be removed, stat err = %v", dst, statErr)
+		}
+	})
 }
