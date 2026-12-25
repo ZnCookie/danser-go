@@ -138,7 +138,7 @@ When adding/changing flags in `app/app.go`:
   - `SettingDialog` -> `zhSettingsDialogs` -> `zhUI`.
 - Translate display text only—never JSON field names, stored enum values, CLI flag names, or machine identifiers. Keep ImGui `##ID` suffixes outside `i18n.T` (`i18n.T("Reset") + "##Mods"`, never `i18n.T("Reset##Mods")`) and unique within the window.
 - Keep settings editor search matching both English tag labels and `SettingLabel`. The launcher language selector updates `launcherConfig.Language`, calls `i18n.SetLanguage`, saves `launcher.json`, and updates the window title; preserve that persistence path and keep dynamic status text/search/tooltips language-correct.
-- Preserve `NormalizeLanguage` (`auto`, `en`, `zh-CN` and prefix/case rules) and locale precedence across `detect_windows.go`, POSIX env vars (`DANSER_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, `LANG`, `C`/`POSIX` skipping), and existing tests.
+- Preserve `NormalizeLanguage` (`auto`, `en`, `zh-CN` and prefix/case rules) and locale precedence across `detect_windows.go`, POSIX env vars (`DANSER_LANG` > non-empty `LC_ALL` locking strictly including `C`/`POSIX`/`C.UTF-8` > `LANGUAGE` scanning for supported `zh*`/`en*` while skipping unsupported and `C`/`POSIX` entries > `LC_MESSAGES`/`LANG` skipping `C`/`POSIX`/`C.UTF-8`), and existing tests.
 - CJK font validation in `launcher/fonts_cjk.go` handles untrusted SFNT/TTC/OTC and CFF data: preserve strict bounds/overflow checks on offsets, INDEX/DICT/CharStrings tables, `cmap` subtables, subfont counts, and CJK glyph coverage. Preserve lookup order: `assets/fonts` custom names -> lib/data override font dirs -> OS font paths -> Linux `fc-match`, including selected collection subfont index and ImGui merge.
 
 ### Settings and live reload
