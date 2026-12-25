@@ -84,11 +84,21 @@ func loadSettings(version string, startWatch bool) bool {
 
 	if startWatch && !RECORD {
 		configMu.Lock()
-		setupWatcher(filePath)
+		replaceWatcherLocked(filePath)
 		configMu.Unlock()
 	}
 
 	return newFile
+}
+
+func replaceWatcherLocked(file string) {
+	if watcher != nil {
+		if err := watcher.Close(); err != nil {
+			log.Println(err)
+		}
+		watcher = nil
+	}
+	setupWatcher(file)
 }
 
 func StartWatcher() {

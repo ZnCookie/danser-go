@@ -167,4 +167,17 @@ func TestStartAndCloseWatcherRaceFree(t *testing.T) {
 		}()
 		wg.Wait()
 	}
+
+	// Repeated replacement via replaceWatcherLocked closes the previous watcher cleanly.
+	configMu.Lock()
+	replaceWatcherLocked(tmpFile)
+	first := watcher
+	replaceWatcherLocked(tmpFile)
+	second := watcher
+	configMu.Unlock()
+
+	if first == nil || second == nil || first == second {
+		t.Fatalf("expected distinct active watchers on replace, got first=%v second=%v", first, second)
+	}
+	CloseWatcher()
 }
