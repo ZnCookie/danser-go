@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wieku/danser-go/app/audio"
@@ -66,7 +67,8 @@ type BeatMap struct {
 
 	LocalOffset int
 
-	pathCache *files.FileMap
+	pathCacheMu sync.Mutex
+	pathCache   *files.FileMap
 
 	stackCalcCache map[int64]bool
 }
@@ -218,6 +220,9 @@ func (beatMap *BeatMap) UpdatePlayStats() {
 }
 
 func (beatMap *BeatMap) getPathCache() *files.FileMap {
+	beatMap.pathCacheMu.Lock()
+	defer beatMap.pathCacheMu.Unlock()
+
 	if beatMap.pathCache == nil {
 		beatMap.pathCache, _ = files.NewFileMap(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir))
 	}
