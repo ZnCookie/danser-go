@@ -13,11 +13,21 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/wieku/danser-go/app/settings"
 )
 
-var masterMixer C.HSTREAM
+var (
+	bassMu      sync.Mutex
+	initialized bool
+	masterMixer atomic.Uint32
+)
+
+func getMasterMixer() C.HSTREAM {
+	return C.HSTREAM(masterMixer.Load())
+}
 
 var sampleRate = 44100
 
@@ -79,17 +89,36 @@ func Init(offscreen bool) {
 			log.Println("BASS Audio Latency: ", fmt.Sprintf("%dms", getLatency()))
 		}
 
-		masterMixer = C.BASS_Mixer_StreamCreate(C.DWORD(sampleRate), 2, C.DWORD(mixerFlags))
-		C.BASS_ChannelSetAttribute(masterMixer, C.BASS_ATTRIB_BUFFER, 0)
-		C.BASS_ChannelSetDevice(masterMixer, C.BASS_GetDevice())
+		mixer := C.BASS_Mixer_StreamCreate(C.DWORD(sampleRate), 2, C.DWORD(mixerFlags))
+		C.BASS_ChannelSetAttribute(mixer, C.BASS_ATTRIB_BUFFER, 0)
+		C.BASS_ChannelSetDevice(mixer, C.BASS_GetDevice())
 
 		if !offscreen {
-			C.BASS_ChannelPlay(masterMixer, 0)
+			C.BASS_ChannelPlay(mixer, 0)
 		}
+
+		bassMu.Lock()
+		masterMixer.Store(uint32(mixer))
+		initialized = true
+		bassMu.Unlock()
 	} else {
 		err := GetError()
 		panic(fmt.Sprintf("Failed to run BASS, error id: %d, message: %s", err, err.Message()))
 	}
+}
+
+// Close frees BASS resources and open file handles if Init succeeded.
+// Calling Close when BASS is not initialized or multiple times is a no-op.
+func Close() {
+	bassMu.Lock()
+	defer bassMu.Unlock()
+	if !initialized {
+		return
+	}
+	initialized = false
+	masterMixer.Store(0)
+
+	C.BASS_Free()
 }
 
 func parseVersion(version int) string {

@@ -11,9 +11,19 @@ import (
 )
 
 func GetMixerRequiredBufferSize(seconds float64) int {
-	return int(C.BASS_ChannelSeconds2Bytes(masterMixer, C.double(seconds)))
+	mixer := getMasterMixer()
+	if mixer == 0 {
+		return 0
+	}
+
+	return int(C.BASS_ChannelSeconds2Bytes(mixer, C.double(seconds)))
 }
 
 func ProcessMixer(buffer []byte) {
-	C.BASS_ChannelGetData(masterMixer, unsafe.Pointer(&buffer[0]), C.DWORD(len(buffer)))
+	mixer := getMasterMixer()
+	if mixer == 0 || len(buffer) == 0 {
+		return
+	}
+
+	C.BASS_ChannelGetData(mixer, unsafe.Pointer(&buffer[0]), C.DWORD(len(buffer)))
 }

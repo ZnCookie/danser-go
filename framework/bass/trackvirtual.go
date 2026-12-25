@@ -46,10 +46,19 @@ func (track *TrackVirtual) PlayV(_ float64) {
 	track.playInternal()
 }
 
+func getMixerPosSeconds() float64 {
+	mixer := getMasterMixer()
+	if mixer == 0 {
+		return 0
+	}
+
+	return float64(C.BASS_ChannelBytes2Seconds(mixer, C.BASS_ChannelGetPosition(mixer, C.BASS_POS_BYTE)))
+}
+
 func (track *TrackVirtual) playInternal() {
 	track.playing = true
 
-	track.startTime = float64(C.BASS_ChannelBytes2Seconds(masterMixer, C.BASS_ChannelGetPosition(masterMixer, C.BASS_POS_BYTE)))
+	track.startTime = getMixerPosSeconds()
 	track.previousPosition = 0
 }
 
@@ -83,7 +92,7 @@ func (track *TrackVirtual) GetLength() float64 {
 
 func (track *TrackVirtual) SetPosition(pos float64) {
 	track.previousPosition = pos
-	track.startTime = float64(C.BASS_ChannelBytes2Seconds(masterMixer, C.BASS_ChannelGetPosition(masterMixer, C.BASS_POS_BYTE)))
+	track.startTime = getMixerPosSeconds()
 }
 
 func (track *TrackVirtual) GetPosition() float64 {
@@ -91,7 +100,7 @@ func (track *TrackVirtual) GetPosition() float64 {
 		return track.previousPosition
 	}
 
-	currentPos := float64(C.BASS_ChannelBytes2Seconds(masterMixer, C.BASS_ChannelGetPosition(masterMixer, C.BASS_POS_BYTE)))
+	currentPos := getMixerPosSeconds()
 
 	pos := track.previousPosition + (currentPos-track.startTime)*track.speed*track.rFreq
 
@@ -104,7 +113,7 @@ func (track *TrackVirtual) SetTempo(tempo float64) {
 	}
 
 	track.previousPosition = track.GetPosition()
-	track.startTime = float64(C.BASS_ChannelBytes2Seconds(masterMixer, C.BASS_ChannelGetPosition(masterMixer, C.BASS_POS_BYTE)))
+	track.startTime = getMixerPosSeconds()
 
 	track.speed = tempo
 }
@@ -127,7 +136,7 @@ func (track *TrackVirtual) SetRelativeFrequency(rFreq float64) {
 	}
 
 	track.previousPosition = track.GetPosition()
-	track.startTime = float64(C.BASS_ChannelBytes2Seconds(masterMixer, C.BASS_ChannelGetPosition(masterMixer, C.BASS_POS_BYTE)))
+	track.startTime = getMixerPosSeconds()
 
 	track.rFreq = rFreq
 }
