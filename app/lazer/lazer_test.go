@@ -1,0 +1,562 @@
+package lazer
+
+import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/wieku/danser-go/app/lazer/realm"
+)
+
+func TestValidateSHA256(t *testing.T) {
+	valid := strings.Repeat("a", 64)
+	if err := ValidateSHA256(valid); err != nil {
+		t.Fatalf("valid lower hash rejected: %v", err)
+	}
+	if err := ValidateSHA256(strings.ToUpper(valid)); err != nil {
+		t.Fatalf("valid upper hash rejected: %v", err)
+	}
+	for _, bad := range []string{"", "abc", valid[:63], valid[:63] + "g", strings.Repeat("z", 64)} {
+		if err := ValidateSHA256(bad); err == nil {
+			t.Fatalf("bad hash %q accepted", bad)
+		}
+	}
+}
+
+func TestSafeFileName(t *testing.T) {
+	good := []string{"audio.mp3", "SB/normal.png", "Sub Dir/0-0.png", "replay.osr"}
+	for _, name := range good {
+		if got, err := SafeFileName(name); err != nil || got != name {
+			t.Fatalf("SafeFileName(%q) = %q, %v", name, got, err)
+		}
+	}
+	bad := []string{"", ".", "..", "../escape.mp3", "SB/../../x", "/abs.mp3", "C:/x.mp3", "foo.osu:bar", "SB/a:stream", ":hidden", "a\\b", "a\x00b", string([]byte{0xff, 0xfe})}
+	for _, name := range bad {
+		if _, err := SafeFileName(name); err == nil {
+			t.Fatalf("SafeFileName(%q) accepted unsafe name", name)
+		}
+	}
+}
+
+func TestFilePath(t *testing.T) {
+	dir := t.TempDir()
+	s := &Store{FilesDir: dir}
+	hash := strings.Repeat("ab", 32)
+	p, err := s.FilePath(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(dir, "a", "ab", hash)
+	if p != want {
+		t.Fatalf("FilePath = %q, want %q", p, want)
+	}
+	if _, err := s.FilePath("../" + strings.Repeat("a", 61)); err == nil {
+		t.Fatal("path traversal hash accepted")
+	}
+}
+
+func TestClassifySkin(t *testing.T) {
+	cases := []struct {
+		info string
+		want SkinKind
+	}{
+		{"", SkinLegacy},
+		{"osu.Game.Skinning.LegacySkin, osu.Game", SkinLegacy},
+		{"osu.Game.Skinning.DefaultLegacySkin, osu.Game", SkinLegacyPartial},
+		{"osu.Game.Skinning.RetroSkin, osu.Game", SkinLegacyPartial},
+		{"osu.Game.Skinning.ArgonSkin, osu.Game", SkinOther},
+		{"osu.Game.Skinning.TrianglesSkin, osu.Game", SkinOther},
+	}
+	for _, tc := range cases {
+		got := ClassifySkin(tc.info)
+		if got != tc.want {
+			t.Fatalf("ClassifySkin(%q) = %q, want %q", tc.info, got, tc.want)
+		}
+		if supported := got == SkinLegacy; supported != (tc.want == SkinLegacy) {
+			t.Fatalf("legacy support mismatch for %q", tc.info)
+		}
+	}
+}
+
+func writeBString(buf *[]byte, s string) {
+	*buf = append(*buf, 11) // rplpa string marker
+	*buf = append(*buf, byte(len(s)))
+	*buf = append(*buf, s...)
+}
+
+func writeLE[T interface {
+	~int8 | ~int16 | ~int32 | ~int64 | ~uint16 | ~uint32
+}](buf *[]byte, v T) {
+	var tmp [8]byte
+	switch any(v).(type) {
+	case int8:
+		tmp[0] = byte(int8(v))
+		*buf = append(*buf, tmp[:1]...)
+	case uint16:
+		binary.LittleEndian.PutUint16(tmp[:2], uint16(v))
+		*buf = append(*buf, tmp[:2]...)
+	case int32:
+		binary.LittleEndian.PutUint32(tmp[:4], uint32(int32(v)))
+		*buf = append(*buf, tmp[:4]...)
+	case uint32:
+		binary.LittleEndian.PutUint32(tmp[:4], uint32(v))
+		*buf = append(*buf, tmp[:4]...)
+	case int64:
+		binary.LittleEndian.PutUint64(tmp[:8], uint64(int64(v)))
+		*buf = append(*buf, tmp[:8]...)
+	}
+}
+
+func minValidOSR() []byte {
+	var b []byte
+	writeLE(&b, int8(0))         // PlayMode
+	writeLE(&b, int32(30000019)) // OsuVersion (lazer)
+	writeBString(&b, "0123456789abcdef0123456789abcdef")
+	writeBString(&b, "tester")
+	writeBString(&b, "")
+	for i := 0; i < 6; i++ {
+		writeLE(&b, uint16(0)) // hit counts
+	}
+	writeLE(&b, int32(123456)) // Score
+	writeLE(&b, uint16(50))    // MaxCombo
+	writeLE(&b, int8(1))       // Fullcombo
+	writeLE(&b, uint32(0))     // Mods
+	writeBString(&b, "")       // Lifebar
+	writeLE(&b, int64(638000000000000000))
+	writeLE(&b, int32(0)) // ReplayData length
+	writeLE(&b, int64(0)) // ScoreID
+	return b
+}
+
+func TestParseReplayInfo(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "valid.osr")
+	if err := os.WriteFile(valid, minValidOSR(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ParseReplayInfo(valid)
+	if err != nil {
+		t.Fatalf("valid .osr: %v", err)
+	}
+	if info.OsuVersion != 30000019 || !info.Lazer || info.Frames != 0 || info.PlayMode != 0 || info.Score != 123456 {
+		t.Fatalf("unexpected replay info: %+v", info)
+	}
+
+	broken := filepath.Join(dir, "broken.osr")
+	if err := os.WriteFile(broken, []byte("not a replay"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseReplayInfo(broken); err == nil {
+		t.Fatal("expected error for malformed .osr")
+	}
+	if _, err := ParseReplayInfo(filepath.Join(dir, "missing.osr")); err == nil {
+		t.Fatal("expected error for missing .osr")
+	}
+}
+
+// TestRealStoreIntegration is skipped unless DANSER_LAZER_REALM points at a
+// real client.realm. It never writes to the Realm file or files/ directory.
+func TestRealStoreIntegration(t *testing.T) {
+	realmPath := os.Getenv("DANSER_LAZER_REALM")
+	if realmPath == "" {
+		t.Skip("set DANSER_LAZER_REALM to run real database integration check")
+	}
+	store, err := Open(realmPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allSets, err := store.BeatmapSets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sets, err := store.OsuBeatmapSets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sets) == 0 || len(sets) > len(allSets) {
+		t.Fatalf("unexpected osu set count: %d of %d", len(sets), len(allSets))
+	}
+	maps, err := store.Beatmaps(true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(maps) == 0 {
+		t.Fatal("no beatmaps found")
+	}
+	for _, bm := range maps {
+		if bm.RulesetShort != "osu" {
+			t.Fatalf("Beatmaps(true) returned non-osu ruleset %q for %s", bm.RulesetShort, bm.DifficultyName)
+		}
+	}
+	stats, err := store.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Beatmaps != len(maps) || stats.BeatmapSets != len(sets) || stats.BeatmapSetsAll != len(allSets) {
+		t.Fatalf("Stats mismatch: %+v (maps=%d sets=%d allSets=%d)", stats, len(maps), len(sets), len(allSets))
+	}
+	withOSU := 0
+	for _, bm := range maps {
+		if bm.OSU.Exists && bm.Audio.Exists {
+			withOSU++
+		}
+	}
+	if withOSU == 0 {
+		t.Fatal("no beatmap with existing .osu and audio files")
+	}
+	skins, err := store.Skins(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sk := range skins {
+		if sk.LegacySupported != (sk.Kind == SkinLegacy) {
+			t.Fatalf("skin %q legacy support mismatch: kind=%s supported=%v", sk.Name, sk.Kind, sk.LegacySupported)
+		}
+	}
+	if _, err := store.Scores(false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// syntheticRealmBuilder builds minimal valid Realm v24 files for store tests.
+type syntheticRealmBuilder struct {
+	buf    bytes.Buffer
+	tables []namedTableRef
+}
+
+type namedTableRef struct {
+	name string
+	ref  uint64
+}
+
+func newSyntheticRealmBuilder() *syntheticRealmBuilder {
+	b := &syntheticRealmBuilder{}
+	b.buf.Write(make([]byte, 24)) // file header placeholder
+	return b
+}
+
+func (b *syntheticRealmBuilder) node(inner bool, wtype, width uint8, size uint32, payload []byte) uint64 {
+	off := uint64(b.buf.Len())
+	var widthEnc uint8
+	for enc := uint8(0); enc <= 7; enc++ {
+		w := uint8(0)
+		if enc > 0 {
+			w = 1 << (enc - 1)
+		}
+		if w == width {
+			widthEnc = enc
+			break
+		}
+	}
+	flags := (wtype&3)<<3 | (widthEnc & 7)
+	if inner {
+		flags |= 0x80
+	}
+	b.buf.Write([]byte{'A', 'A', 'A', 'A', flags, byte(size >> 16), byte(size >> 8), byte(size)})
+	b.buf.Write(payload)
+	return off
+}
+
+func (b *syntheticRealmBuilder) bits(width uint8, elems []uint64) uint64 {
+	var p bytes.Buffer
+	var cur uint64
+	curBits := uint8(0)
+	for _, v := range elems {
+		mask := uint64(1<<width) - 1
+		if width == 64 {
+			mask = ^uint64(0)
+		}
+		cur |= (v & mask) << curBits
+		curBits += width
+		for curBits >= 8 {
+			p.WriteByte(byte(cur))
+			cur >>= 8
+			curBits -= 8
+		}
+	}
+	if curBits > 0 {
+		p.WriteByte(byte(cur))
+	}
+	return b.node(false, 0, width, uint32(len(elems)), p.Bytes())
+}
+
+func (b *syntheticRealmBuilder) shortStrings(width int, vals []string) uint64 {
+	var p bytes.Buffer
+	for _, s := range vals {
+		slot := make([]byte, width)
+		copy(slot, s)
+		slot[width-1] = byte(width - 1 - len(s))
+		p.Write(slot)
+	}
+	return b.node(false, 1, uint8(width), uint32(len(vals)), p.Bytes())
+}
+
+func (b *syntheticRealmBuilder) colKey(idx uint16, typ realm.ColumnType, attr realm.ColumnAttr) uint64 {
+	return uint64(idx) | (uint64(typ) << 16) | (uint64(attr) << 22) | (1 << 30)
+}
+
+func (b *syntheticRealmBuilder) stringRefs(vals []string) uint64 {
+	refs := make([]uint64, len(vals))
+	for i, s := range vals {
+		data := append([]byte(s), 0)
+		refs[i] = b.node(false, 2, 0, uint32(len(data)), data)
+	}
+	return b.bits(32, refs)
+}
+
+type synthCol struct {
+	name    string
+	typ     realm.ColumnType
+	attr    realm.ColumnAttr
+	leafRef uint64
+}
+
+func (b *syntheticRealmBuilder) addTable(name string, rowCount uint64, cols []synthCol) {
+	types := make([]uint64, len(cols))
+	attrs := make([]uint64, len(cols))
+	keys := make([]uint64, len(cols))
+	names := make([]string, len(cols))
+	clusterElems := make([]uint64, 0, len(cols)+1)
+	clusterElems = append(clusterElems, (rowCount<<1)|1)
+	for i, c := range cols {
+		types[i] = uint64(c.typ)
+		attrs[i] = uint64(c.attr)
+		keys[i] = b.colKey(uint16(i), c.typ, c.attr)
+		names[i] = c.name
+		clusterElems = append(clusterElems, c.leafRef)
+	}
+	spec := b.bits(32, []uint64{
+		b.bits(8, types),
+		b.shortStrings(32, names),
+		b.bits(8, attrs),
+		0, 0,
+		b.bits(32, keys),
+	})
+	cluster := b.bits(32, clusterElems)
+	top := b.bits(32, []uint64{spec, 0, cluster, 1})
+	b.tables = append(b.tables, namedTableRef{name: name, ref: top})
+}
+
+func (b *syntheticRealmBuilder) finish(t *testing.T) []byte {
+	t.Helper()
+	names := make([]string, len(b.tables))
+	refs := make([]uint64, len(b.tables))
+	for i, tbl := range b.tables {
+		names[i] = tbl.name
+		refs[i] = tbl.ref
+	}
+	group := b.bits(32, []uint64{
+		b.shortStrings(64, names),
+		b.bits(32, refs),
+	})
+	data := b.buf.Bytes()
+	binary.LittleEndian.PutUint64(data[0:8], group)
+	copy(data[16:20], "T-DB")
+	data[20] = 24
+	return data
+}
+
+func openSyntheticStore(t *testing.T, filesDir string, b *syntheticRealmBuilder) *Store {
+	t.Helper()
+	dir := t.TempDir()
+	realmPath := filepath.Join(dir, "client.realm")
+	if err := os.WriteFile(realmPath, b.finish(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(realmPath, filesDir)
+	if err != nil {
+		t.Fatalf("Open synthetic store: %v", err)
+	}
+	return st
+}
+
+func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
+	filesDir := t.TempDir()
+	osuFile := makeSourceFile(t, filesDir, "song.osu", "osu data")
+	audioFile := makeSourceFile(t, filesDir, "audio.mp3", "audio data")
+	taikoFile := makeSourceFile(t, filesDir, "taiko.osu", "taiko data")
+
+	b := newSyntheticRealmBuilder()
+	b.addTable("class_Ruleset", 2, []synthCol{
+		{name: "ShortName", typ: realm.TypeString, leafRef: b.stringRefs([]string{"osu", "taiko"})},
+	})
+	b.addTable("class_RealmUser", 1, []synthCol{
+		{name: "Username", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Mapper"})},
+	})
+	b.addTable("class_File", 3, []synthCol{
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{osuFile.Hash, audioFile.Hash, taikoFile.Hash})},
+	})
+	b.addTable("class_RealmNamedFileUsage", 3, []synthCol{
+		{name: "Filename", typ: realm.TypeString, leafRef: b.stringRefs([]string{"song.osu", "audio.mp3", "taiko.osu"})},
+		{name: "File", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 2, 3})},
+	})
+	b.addTable("class_BeatmapMetadata", 2, []synthCol{
+		{name: "Title", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Osu Song", "Taiko Song"})},
+		{name: "Artist", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Artist A", "Artist B"})},
+		{name: "AudioFile", typ: realm.TypeString, leafRef: b.stringRefs([]string{"audio.mp3", ""})},
+		{name: "BackgroundFile", typ: realm.TypeString, leafRef: b.stringRefs([]string{"", ""})},
+		{name: "Author", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1})},
+	})
+	b.addTable("class_Beatmap", 3, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"bm-osu", "bm-hidden", "bm-taiko"})},
+		{name: "DifficultyName", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Hard", "Hidden", "Oni"})},
+		{name: "MD5Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{"AABBCCDD", "11223344", "DEADBEEF"})},
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{osuFile.Hash, osuFile.Hash, taikoFile.Hash})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{1001, 1002, 2001})},
+		{name: "Hidden", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 1, 0})},
+		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1, 2})},
+		{name: "Metadata", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1, 2})},
+	})
+	set0BMs := b.bits(16, []uint64{0, 1})
+	set1BMs := b.bits(16, []uint64{2})
+	set0Files := b.bits(16, []uint64{0, 1})
+	set1Files := b.bits(16, []uint64{2})
+	b.addTable("class_BeatmapSet", 2, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"set-osu", "set-taiko"})},
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{sha256HexOf("set-osu"), sha256HexOf("set-taiko")})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{500, 600})},
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 0})},
+		{name: "Beatmaps", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{set0BMs, set1BMs})},
+		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{set0Files, set1Files})},
+	})
+
+	store := openSyntheticStore(t, filesDir, b)
+
+	// resolveFiles=false returns metadata with no FileRefs populated.
+	metaOnly, err := store.BeatmapsWithOptions(true, false, false)
+	if err != nil {
+		t.Fatalf("BeatmapsWithOptions(metadata only): %v", err)
+	}
+	if len(metaOnly) != 1 || metaOnly[0].Title != "Osu Song" || metaOnly[0].MD5Hash != "AABBCCDD" {
+		t.Fatalf("unexpected metaOnly: %+v", metaOnly)
+	}
+	if len(metaOnly[0].SetFiles) != 0 || metaOnly[0].OSU.Filename != "" || metaOnly[0].Audio.Filename != "" {
+		t.Fatalf("resolveFiles=false must not populate files: %+v", metaOnly[0])
+	}
+
+	// Beatmaps(true, false) resolves files for the matching osu set only.
+	resolved, err := store.Beatmaps(true, false)
+	if err != nil {
+		t.Fatalf("Beatmaps(true, false): %v", err)
+	}
+	if len(resolved) != 1 || !resolved[0].OSU.Exists || !resolved[0].Audio.Exists || len(resolved[0].SetFiles) != 2 {
+		t.Fatalf("unexpected resolved beatmaps: %+v", resolved)
+	}
+
+	// FindBeatmap matches by onlineID and case-insensitive MD5.
+	byID, err := store.FindBeatmap(true, "", 1001)
+	if err != nil || byID == nil || byID.ID != "bm-osu" || !byID.OSU.Exists || len(byID.SetFiles) != 2 {
+		t.Fatalf("FindBeatmap by ID: %+v err=%v", byID, err)
+	}
+	byMD5, err := store.FindBeatmap(true, "aabbccdd", -1)
+	if err != nil || byMD5 == nil || byMD5.ID != "bm-osu" || !byMD5.Audio.Exists {
+		t.Fatalf("FindBeatmap by MD5: %+v err=%v", byMD5, err)
+	}
+	// Hidden and taiko beatmaps are excluded when osuOnly=true.
+	if got, err := store.FindBeatmap(true, "11223344", -1); err != nil || got != nil {
+		t.Fatalf("expected nil for hidden beatmap, got %+v err=%v", got, err)
+	}
+	if got, err := store.FindBeatmap(true, "", 2001); err != nil || got != nil {
+		t.Fatalf("expected nil for taiko beatmap with osuOnly=true, got %+v err=%v", got, err)
+	}
+	if got, err := store.FindBeatmap(false, "", 2001); err != nil || got == nil || got.ID != "bm-taiko" {
+		t.Fatalf("expected taiko beatmap with osuOnly=false, got %+v err=%v", got, err)
+	}
+	if got, err := store.FindBeatmap(true, "", -1); err != nil || got != nil {
+		t.Fatalf("expected nil for empty query, got %+v err=%v", got, err)
+	}
+
+	// BeatmapSummaries computes paths without calling os.Stat and leaves SetFiles nil.
+	summaries, err := store.BeatmapSummaries(true, false)
+	if err != nil {
+		t.Fatalf("BeatmapSummaries: %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Title != "Osu Song" {
+		t.Fatalf("unexpected summaries: %+v", summaries)
+	}
+	if summaries[0].SetFiles != nil {
+		t.Fatalf("BeatmapSummaries must leave SetFiles nil, got %d items", len(summaries[0].SetFiles))
+	}
+	if summaries[0].OSU.Path != osuFile.Path || summaries[0].OSU.Exists {
+		t.Fatalf("BeatmapSummaries OSU mismatch: %+v (want Path=%q Exists=false)", summaries[0].OSU, osuFile.Path)
+	}
+	if summaries[0].Audio.Path != audioFile.Path || summaries[0].Audio.Exists {
+		t.Fatalf("BeatmapSummaries Audio mismatch: %+v (want Path=%q Exists=false)", summaries[0].Audio, audioFile.Path)
+	}
+
+	// FindBeatmapSet resolves Files (with os.Stat) only for the matched set.
+	foundSet, err := store.FindBeatmapSet("SET-OSU", "")
+	if err != nil || foundSet == nil || foundSet.ID != "set-osu" || len(foundSet.Files) != 2 || !foundSet.Files[0].Exists {
+		t.Fatalf("FindBeatmapSet by ID: %+v err=%v", foundSet, err)
+	}
+	foundByHash, err := store.FindBeatmapSet("", strings.ToUpper(sha256HexOf("set-taiko")))
+	if err != nil || foundByHash == nil || foundByHash.ID != "set-taiko" || len(foundByHash.Files) != 1 || !foundByHash.Files[0].Exists {
+		t.Fatalf("FindBeatmapSet by Hash: %+v err=%v", foundByHash, err)
+	}
+	if got, err := store.FindBeatmapSet("missing", ""); err != nil || got != nil {
+		t.Fatalf("expected nil for missing set, got %+v err=%v", got, err)
+	}
+	if got, err := store.FindBeatmapSet("  ", "  "); err != nil || got != nil {
+		t.Fatalf("expected nil for empty set query, got %+v err=%v", got, err)
+	}
+}
+
+func TestScoresWithOptions(t *testing.T) {
+	filesDir := t.TempDir()
+	badOSR := makeSourceFile(t, filesDir, "bad.osr", "corrupt replay bytes")
+
+	b := newSyntheticRealmBuilder()
+	b.addTable("class_Ruleset", 1, []synthCol{
+		{name: "ShortName", typ: realm.TypeString, leafRef: b.stringRefs([]string{"osu"})},
+	})
+	b.addTable("class_RealmUser", 1, []synthCol{
+		{name: "Username", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Player1"})},
+	})
+	b.addTable("class_File", 1, []synthCol{
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{badOSR.Hash})},
+	})
+	b.addTable("class_RealmNamedFileUsage", 1, []synthCol{
+		{name: "Filename", typ: realm.TypeString, leafRef: b.stringRefs([]string{"bad.osr"})},
+		{name: "File", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1})},
+	})
+	scoreFiles := b.bits(16, []uint64{0})
+	b.addTable("class_Score", 1, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"score-1"})},
+		{name: "BeatmapHash", typ: realm.TypeString, leafRef: b.stringRefs([]string{"AABB"})},
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{badOSR.Hash})},
+		{name: "Mods", typ: realm.TypeString, leafRef: b.stringRefs([]string{"[]"})},
+		{name: "TotalScore", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{123456})},
+		{name: "MaxCombo", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{50})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{0})},
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0})},
+		{name: "User", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1})},
+		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1})},
+		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{scoreFiles})},
+	})
+
+	store := openSyntheticStore(t, filesDir, b)
+
+	// Without replay parsing, corrupt .osr is not read or parsed.
+	noParse, err := store.ScoresWithOptions(false, false)
+	if err != nil {
+		t.Fatalf("ScoresWithOptions(false, false): %v", err)
+	}
+	if len(noParse) != 1 || noParse[0].Username != "Player1" || !noParse[0].Replay.Exists {
+		t.Fatalf("unexpected score metadata: %+v", noParse)
+	}
+	if noParse[0].ReplayInfo != nil || noParse[0].ReplayParseError != "" {
+		t.Fatalf("parseReplays=false must not parse .osr: %+v", noParse[0])
+	}
+
+	// Default Scores parses the .osr and records the parse error.
+	parsed, err := store.Scores(false)
+	if err != nil {
+		t.Fatalf("Scores(false): %v", err)
+	}
+	if len(parsed) != 1 || parsed[0].ReplayParseError == "" {
+		t.Fatalf("expected ReplayParseError for corrupt .osr, got %+v", parsed)
+	}
+}
