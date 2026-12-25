@@ -10,7 +10,7 @@
 
 [![GitHub release](https://img.shields.io/github/release/ZnCookie/danser-go.svg)](https://github.com/ZnCookie/danser-go/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ZnCookie/danser-go/total?label=Downloads)](https://github.com/ZnCookie/danser-go/releases)
-[![Discord server](https://img.shields.io/discord/713705871758065685.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/UTPvbe8)
+[![Upstream Discord server](https://img.shields.io/discord/713705871758065685.svg?label=Upstream%20Discord&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/UTPvbe8)
 
 danser-go is a GUI/CLI visualisation tool for osu!standard maps. It can also record osu! mode (stable and lazer) replays to mp4.
 
@@ -72,7 +72,7 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
 * `-pitch=1.5` - music pitch. Value of 1.5 is equal to osu!'s Nightcore pitch. To recreate osu!'s Nightcore mod, use
   with speed 1.5
 * `-settings=name` - settings filename - for example `settings/name.json` instead of `settings/default.json`
-* `-debug` - shows additional info when running Danser, overrides `Graphics.DrawFPS` setting
+* `-debug` - shows additional info when running Danser, overrides `Graphics.ShowFPS` setting
 * `-gldebug` - turns on OpenGL debug logging (may reduce performance heavily)
 * `-play` - play through the map in osu!standard mode
 * `-skip` - skips map's intro like in osu!
@@ -88,7 +88,7 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
 * `-replay="path_to_replay.osr"` or `-r="path_to_replay.osr"` - plays a given replay file. Be sure to replace `\`
   with `\\` or `/`. Overrides all map selection arguments
 * `-mods=HDHR` - displays the map with given mods. `-mods=AT` will
-  trigger cursordance with replay UI. If specified, it will override `-replay` mods
+  trigger cursordance with replay UI. Does not override `-replay` mods (use `-mods2` to override replay mods)
 * `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - displays the map with given mods. It's using lazer's mod structure to support mod settings. If specified, it will override `-replay` mods. As above, adding AT will
   trigger cursordance with replay UI
 * `-skin` - overrides `Skin.CurrentSkin` in settings

@@ -20,7 +20,7 @@ Preserve these fork behaviors unless the task explicitly changes them:
 
 - English, Simplified Chinese, and `auto` language modes; `-lang`, `DANSER_LANG`; live launcher language switching; CJK font discovery/merge for `.ttf`, `.otf`, `.ttc`, and `.otc`.
 - Auto-update checks disabled by default (`-noupdatecheck` defaults to `true`; `-noupdatecheck=false` enables them), querying `ZnCookie/danser-go` releases.
-- Fork version/snapshot compatibility across `app/utils/update.go`, `dist-win.sh`, and `dist-linux.sh`: 1-to-4 numeric parts (each <= 4095), snapshot <= 32766, no 4-part + snapshot combination; `-sN` artifact suffixes and `-snapshotN` embedded `build.VERSION`. Keep `parseVersion`/`TransformVersion`, Windows PE version bounds, `dist-win.sh`, `dist-linux.sh`, tests, and docs synchronized.
+- Fork version/snapshot compatibility across `app/utils/update.go`, `dist-win.sh`, and `dist-linux.sh`: 1-to-4 numeric parts (each <= 4095), snapshot <= 32766, no 4-part + snapshot combination; `-sN` artifact suffixes and `-snapshotN` embedded `build.VERSION`. Keep `parseVersion`/`TransformVersion`, Windows PE version bounds, `dist-win.sh`, `dist-linux.sh`, tests, and docs synchronized. Note that `dist-win.sh` and `dist-linux.sh` forbid combining a 4-part version with a snapshot (due to 4-field Windows PE `FILEVERSION`), while `app/utils/update.go` parses 4-part + snapshot versions cleanly (e.g. `0.12.0.1-s1`).
 
 Licensing matters: source is GPLv3 (see `LICENSE`), third-party assets have their own terms in `CREDITS.md`, and BASS is free for non-commercial use but requires a paid license for commercial use. Do not bundle proprietary fonts (such as Microsoft YaHei) or unlicensed assets; update `CREDITS.md` when adding redistributable third-party assets.
 
@@ -75,6 +75,13 @@ LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" go test -race -count
 
 # Fast targeted loop.
 LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" go test -count=1 ./app/i18n ./app/settings ./launcher
+
+# Standalone tools/* modules are excluded from root ./... commands.
+(cd tools/ffmpeg && go vet ./... && go test -race -count=1 ./...)
+(cd tools/pack2 && go vet ./... && go test -race -count=1 ./...)
+(cd tools/assets && go vet ./...)
+(cd tools/pack && go vet ./...)
+(cd tools/config-extractor && go vet ./...)
 ```
 
 **Why `LD_LIBRARY_PATH` is needed:** cgo sets `-rpath,$ORIGIN`, which resolves to the temporary/cache directory containing `*.test`, not the repo root. Plain `go test ./...` can pass only because cached results were reused; uncached `app` and `launcher` test binaries otherwise fail at startup with `libbass.so: cannot open shared object file`.
@@ -138,7 +145,7 @@ When adding/changing flags in `app/app.go`:
   - `SettingDialog` -> `zhSettingsDialogs` -> `zhUI`.
 - Translate display text only—never JSON field names, stored enum values, CLI flag names, or machine identifiers. Keep ImGui `##ID` suffixes outside `i18n.T` (`i18n.T("Reset") + "##Mods"`, never `i18n.T("Reset##Mods")`) and unique within the window.
 - Keep settings editor search matching both English tag labels and `SettingLabel`. The launcher language selector updates `launcherConfig.Language`, calls `i18n.SetLanguage`, saves `launcher.json`, and updates the window title; preserve that persistence path and keep dynamic status text/search/tooltips language-correct.
-- Preserve `NormalizeLanguage` (`auto`, `en`, `zh-CN` and prefix/case rules) and locale precedence across `detect_windows.go`, POSIX env vars (`DANSER_LANG` > non-empty `LC_ALL` locking strictly including `C`/`POSIX`/`C.UTF-8` > `LANGUAGE` scanning for supported `zh*`/`en*` while skipping unsupported and `C`/`POSIX` entries > `LC_MESSAGES`/`LANG` skipping `C`/`POSIX`/`C.UTF-8`), and existing tests.
+- Preserve `NormalizeLanguage` (`auto`, `en`, `zh-CN` and prefix/case rules) and locale precedence across `detect_windows.go`, POSIX env vars (`DANSER_LANG` > non-empty `LC_ALL` locking strictly including `C`/`POSIX`/`C.UTF-8` > `LANGUAGE` scanning for supported `zh*`/`en*` while skipping unsupported and `C`/`POSIX` entries > non-empty `LC_MESSAGES` locking strictly including `C`/`POSIX`/`C.UTF-8` > `LANG` skipping `C`/`POSIX`/`C.UTF-8`), and existing tests.
 - CJK font validation in `launcher/fonts_cjk.go` handles untrusted SFNT/TTC/OTC and CFF data: preserve strict bounds/overflow checks on offsets, INDEX/DICT/CharStrings tables, `cmap` subtables, subfont counts, and CJK glyph coverage. Preserve lookup order: `assets/fonts` custom names -> lib/data override font dirs -> OS font paths -> Linux `fc-match`, including selected collection subfont index and ImGui merge.
 
 ### Settings and live reload

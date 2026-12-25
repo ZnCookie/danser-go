@@ -10,7 +10,7 @@
 
 [![GitHub release](https://img.shields.io/github/release/ZnCookie/danser-go.svg)](https://github.com/ZnCookie/danser-go/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ZnCookie/danser-go/total?label=Downloads)](https://github.com/ZnCookie/danser-go/releases)
-[![Discord server](https://img.shields.io/discord/713705871758065685.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/UTPvbe8)
+[![上游社区 Discord](https://img.shields.io/discord/713705871758065685.svg?label=%E4%B8%8A%E6%B8%B8%20Discord&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/UTPvbe8)
 
 danser-go 是一款面向 osu!standard 谱面的图形界面（GUI）/ 命令行（CLI）可视化工具，同时支持将 osu!（stable 与 lazer）回放录制导出为 MP4 等视频格式。
 
@@ -70,7 +70,7 @@ danser-cli <参数>
 * `-speed=1.5` - 音乐播放速度；设为 1.5 等同于 DoubleTime 效果（在 `-play` 模式下若同时启用变速模组则会忽略此项）
 * `-pitch=1.5` - 音乐音调；与 `-speed=1.5` 配合设为 1.5 可模拟 Nightcore 效果
 * `-settings=name` - 指定配置文件名（例如加载 `settings/name.json` 而非默认的 `settings/default.json`）
-* `-debug` - 运行时显示谱面与渲染调试信息，覆盖 `Graphics.DrawFPS` 设置
+* `-debug` - 运行时显示谱面与渲染调试信息，覆盖 `Graphics.ShowFPS` 设置
 * `-gldebug` - 开启 OpenGL 调试日志（可能大幅降低性能）
 * `-play` - 进入 osu!standard 游玩练习模式
 * `-skip` - 跳过谱面开头空白部分
@@ -81,7 +81,7 @@ danser-cli <参数>
 * `-record` - 将画面录制输出为视频文件，需要可用的 [FFmpeg](https://github.com/Wieku/danser-go/wiki/FFmpeg)
 * `-out=abcd` - 覆盖 `-record` 参数并指定输出文件名（扩展名由配置文件决定）；配合 `-ss` 使用时指定截图文件名
 * `-replay="path_to_replay.osr"` 或 `-r="path_to_replay.osr"` - 播放指定的 `.osr` 回放文件（请将 `\` 替换为 `\\` 或 `/`），会覆盖所有谱面选择参数
-* `-mods=HDHR` - 使用指定经典模组播放谱面；`-mods=AT` 会启用带回放界面的光标舞蹈；指定后会覆盖 `-replay` 中的模组
+* `-mods=HDHR` - 使用指定经典模组播放谱面；`-mods=AT` 会启用带回放界面的光标舞蹈；不会覆盖 `-replay` 中的模组（如需覆盖回放模组请使用 `-mods2`）
 * `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - 使用 Lazer 格式指定模组及模组细分设置；指定后会覆盖 `-replay` 中的模组，同样支持添加 `AT`
 * `-skin` - 临时覆盖配置文件中的 `Skin.CurrentSkin`
 * `-cs`、`-ar`、`-od`、`-hp` - 覆盖谱面难度参数（支持超出 osu! 常规范围的值）；若在 `-mods2` 中指定了 DA（Difficulty Adjust）则会忽略这些参数
