@@ -635,3 +635,101 @@ func TestMaterializeConcurrentReuse(t *testing.T) {
 		t.Fatalf("missing materialized file after concurrent run: %v", err)
 	}
 }
+
+func TestMaterializeSkipsMissingOptionalFilesAndRebuildsWhenRestored(t *testing.T) {
+	srcRoot := t.TempDir()
+	cacheRoot := t.TempDir()
+
+	osu := makeSourceFile(t, srcRoot, "song.osu", "osu data")
+	missingPath := filepath.Join(srcRoot, "missing-bg.jpg")
+	missingHash := sha256HexOf("bg data")
+	missing := FileRef{Filename: "bg.jpg", Hash: missingHash, Path: missingPath}
+
+	set := BeatmapSet{
+		ID:    "partial-set",
+		Hash:  sha256HexOf("partial-set"),
+		Files: []FileRef{osu, missing},
+	}
+
+	first, err := MaterializeBeatmapSet(cacheRoot, set)
+	if err != nil {
+		t.Fatalf("MaterializeBeatmapSet with missing optional file failed: %v", err)
+	}
+	if len(first.Files) != 1 || first.Files[0] != "song.osu" {
+		t.Fatalf("materialized files = %v, want [song.osu]", first.Files)
+	}
+	if _, err := os.Stat(filepath.Join(first.Root, "song.osu")); err != nil {
+		t.Fatalf("song.osu missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(first.Root, "bg.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("bg.jpg unexpectedly exists: err=%v", err)
+	}
+
+	// Restoring the missing file must invalidate the previous cache and materialize it.
+	if err := os.WriteFile(missingPath, []byte("bg data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second, err := MaterializeBeatmapSet(cacheRoot, set)
+	if err != nil {
+		t.Fatalf("MaterializeBeatmapSet after restore failed: %v", err)
+	}
+	if second.Reused {
+		t.Fatal("expected rebuild after missing optional file appeared on disk")
+	}
+	if len(second.Files) != 2 {
+		t.Fatalf("materialized files after restore = %v, want 2 files", second.Files)
+	}
+	if _, err := os.Stat(filepath.Join(second.Root, "bg.jpg")); err != nil {
+		t.Fatalf("bg.jpg missing after restore: %v", err)
+	}
+
+	// Missing files with unsafe names or invalid hashes must still be rejected.
+	badCases := []FileRef{
+		{Filename: "../escape.jpg", Hash: missingHash, Path: filepath.Join(srcRoot, "nonexistent-1")},
+		{Filename: "bad-hash.jpg", Hash: "not-a-sha256", Path: filepath.Join(srcRoot, "nonexistent-2")},
+	}
+	for _, bad := range badCases {
+		badSet := BeatmapSet{ID: "bad-missing", Hash: sha256HexOf("bad-missing"), Files: []FileRef{osu, bad}}
+		if _, err := MaterializeBeatmapSet(cacheRoot, badSet); err == nil {
+			t.Errorf("expected error for invalid missing file %+v", bad)
+		}
+	}
+}
+
+func TestMaterializeSkinMissingOptionalAndAllMissing(t *testing.T) {
+	srcRoot := t.TempDir()
+	cacheRoot := t.TempDir()
+
+	ini := makeSourceFile(t, srcRoot, "skin.ini", "[General]\nName: Test\n")
+	missing := FileRef{Filename: "cursor.png", Hash: sha256HexOf("cursor"), Path: filepath.Join(srcRoot, "missing-cursor.png")}
+
+	partial := Skin{
+		ID:              "partial-skin",
+		Name:            "Partial",
+		Hash:            sha256HexOf("partial-skin"),
+		Kind:            SkinLegacy,
+		LegacySupported: true,
+		FileCount:       2,
+		Files:           []FileRef{ini, missing},
+	}
+	res, err := MaterializeSkin(cacheRoot, partial)
+	if err != nil {
+		t.Fatalf("MaterializeSkin with missing optional file failed: %v", err)
+	}
+	if len(res.Files) != 1 || res.Files[0] != "skin.ini" || res.SkinINI != "skin.ini" {
+		t.Fatalf("unexpected materialized skin result: %+v", res)
+	}
+
+	allMissing := Skin{
+		ID:              "empty-disk-skin",
+		Name:            "AllMissing",
+		Hash:            sha256HexOf("empty-disk-skin"),
+		Kind:            SkinLegacy,
+		LegacySupported: true,
+		FileCount:       1,
+		Files:           []FileRef{missing},
+	}
+	if _, err := MaterializeSkin(cacheRoot, allMissing); err == nil || !strings.Contains(err.Error(), "no available files") {
+		t.Fatalf("expected all-missing skin error, got %v", err)
+	}
+}

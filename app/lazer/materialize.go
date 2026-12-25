@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -166,6 +167,10 @@ func prepareFiles(files []FileRef) ([]FileRef, error) {
 		}
 		info, err := os.Lstat(f.Path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				log.Printf("WARNING: skipping missing osu!lazer source file %q (%s): %v", f.Filename, f.Hash, err)
+				continue
+			}
 			return nil, fmt.Errorf("file[%d] %q source: %w", i, f.Filename, err)
 		}
 		if !info.Mode().IsRegular() {
@@ -257,6 +262,9 @@ func MaterializeSkin(cacheRoot string, skin Skin) (MaterializedCache, error) {
 	files, err := prepareFiles(skin.Files)
 	if err != nil {
 		return MaterializedCache{}, fmt.Errorf("skin %q: %w", skin.Name, err)
+	}
+	if len(files) == 0 {
+		return MaterializedCache{}, fmt.Errorf("skin %q has no available files on disk", skin.Name)
 	}
 	res, err := materialize(cacheRoot, skinsDirName, "skin", key, skin.Hash, files)
 	if err != nil {

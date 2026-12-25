@@ -439,3 +439,43 @@ func TestLoadBeatmapRealDataIntegration(t *testing.T) {
 	t.Logf("loaded %s - %s [%s]: %d objects, length=%d, BaseDir=%s",
 		loaded.Artist, loaded.Name, loaded.Difficulty, len(loaded.HitObjects), loaded.Length, loaded.BaseDir)
 }
+
+func TestLoadBeatmapMissingOptionalAssetAndMissingOSU(t *testing.T) {
+	srcRoot := t.TempDir()
+	cacheRoot := t.TempDir()
+
+	osu := makeSourceFile(t, srcRoot, "song.osu", syntheticOSU)
+	audio := makeSourceFile(t, srcRoot, "audio.mp3", "fake audio")
+	missingBG := FileRef{Filename: "bg.jpg", Hash: sha256HexOf("missing-bg"), Path: filepath.Join(srcRoot, "no-bg.jpg")}
+
+	bm := Beatmap{
+		SetID:          "set-missing-bg",
+		SetHash:        sha256HexOf("set-missing-bg"),
+		RulesetShort:   "osu",
+		DifficultyName: "Normal",
+		Hash:           osu.Hash,
+		OSU:            osu,
+		Audio:          audio,
+		Background:     missingBG,
+		SetFiles:       []FileRef{osu, audio, missingBG},
+	}
+
+	loaded, err := LoadBeatmap(cacheRoot, bm)
+	if err != nil {
+		t.Fatalf("LoadBeatmap with missing optional background failed: %v", err)
+	}
+	if loaded.File != "song.osu" || loaded.Audio != "audio.mp3" {
+		t.Fatalf("unexpected loaded map: File=%q Audio=%q", loaded.File, loaded.Audio)
+	}
+
+	missingOSU := FileRef{Filename: "missing.osu", Hash: sha256HexOf("missing-osu"), Path: filepath.Join(srcRoot, "no.osu")}
+	bmMissingOSU := bm
+	bmMissingOSU.SetID = "set-missing-osu"
+	bmMissingOSU.SetHash = sha256HexOf("set-missing-osu")
+	bmMissingOSU.Hash = missingOSU.Hash
+	bmMissingOSU.OSU = missingOSU
+	bmMissingOSU.SetFiles = []FileRef{missingOSU, audio}
+	if _, err := LoadBeatmap(cacheRoot, bmMissingOSU); err == nil {
+		t.Fatal("expected error when requested .osu file is missing")
+	}
+}
