@@ -44,6 +44,13 @@ const (
 	TypeUUID      ColumnType = 17
 )
 
+// Additional realm-core column types rejected with explicit errors when read.
+const (
+	typeMixed    ColumnType = 6
+	typeDecimal  ColumnType = 11
+	typeObjectID ColumnType = 15
+)
+
 func (t ColumnType) String() string {
 	switch t {
 	case TypeInt:
@@ -54,18 +61,24 @@ func (t ColumnType) String() string {
 		return "String"
 	case TypeBinary:
 		return "Binary"
+	case typeMixed:
+		return "Mixed"
 	case TypeTimestamp:
 		return "Timestamp"
 	case TypeFloat:
 		return "Float"
 	case TypeDouble:
 		return "Double"
+	case typeDecimal:
+		return "Decimal"
 	case TypeLink:
 		return "Link"
 	case TypeLinkList:
 		return "LinkList"
 	case TypeBackLink:
 		return "BackLink"
+	case typeObjectID:
+		return "ObjectId"
 	case TypeUUID:
 		return "UUID"
 	default:
@@ -88,10 +101,12 @@ const (
 
 // nodeHeader describes an 8-byte Realm node header.
 type nodeHeader struct {
-	inner bool
-	wtype uint8
-	width uint8 // bits for wtypeBits, bytes for wtypeMultiply
-	size  uint32
+	inner       bool
+	hasRefs     bool
+	contextFlag bool
+	wtype       uint8
+	width       uint8 // bits for wtypeBits, bytes for wtypeMultiply
+	size        uint32
 }
 
 func parseNodeHeader(b []byte) (nodeHeader, error) {
@@ -108,10 +123,12 @@ func parseNodeHeader(b []byte) (nodeHeader, error) {
 		width = 1 << (widthEnc - 1)
 	}
 	return nodeHeader{
-		inner: flags&0x80 != 0,
-		wtype: (flags & 0x18) >> 3,
-		width: width,
-		size:  uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7]),
+		inner:       flags&0x80 != 0,
+		hasRefs:     flags&0x40 != 0,
+		contextFlag: flags&0x20 != 0,
+		wtype:       (flags & 0x18) >> 3,
+		width:       width,
+		size:        uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7]),
 	}, nil
 }
 
@@ -152,6 +169,9 @@ func slice(data []byte, off, n uint64) ([]byte, error) {
 
 // nodeAt returns header and payload of the node at off.
 func nodeAt(data []byte, off uint64) (nodeHeader, []byte, error) {
+	if off < fileHeaderSize || off&7 != 0 {
+		return nodeHeader{}, nil, fmt.Errorf("node at %#x: invalid offset (must be >= %d and 8-byte aligned)", off, fileHeaderSize)
+	}
 	hdrBytes, err := slice(data, off, nodeHeaderSize)
 	if err != nil {
 		return nodeHeader{}, nil, err
@@ -200,10 +220,10 @@ func readBitsElem(payload []byte, i uint64, width uint8) (uint64, error) {
 		return (uint64(payload[byteIdx]) >> shift) & mask, nil
 	case 8, 16, 32, 64:
 		byteWidth := uint64(width / 8)
-		off := i * byteWidth
-		if off > uint64(len(payload)) || byteWidth > uint64(len(payload))-off {
+		if i >= uint64(len(payload))/byteWidth {
 			return 0, fmt.Errorf("bit element %d out of bounds", i)
 		}
+		off := i * byteWidth
 		switch width {
 		case 8:
 			return uint64(payload[off]), nil
@@ -225,10 +245,10 @@ func readMultiplyElem(payload []byte, i uint64, width uint8) ([]byte, error) {
 	if w == 0 {
 		return nil, errors.New("multiply width is zero")
 	}
-	off := i * w
-	if off > uint64(len(payload)) || w > uint64(len(payload))-off {
+	if i >= uint64(len(payload))/w {
 		return nil, fmt.Errorf("multiply element %d out of bounds", i)
 	}
+	off := i * w
 	return payload[off : off+w], nil
 }
 

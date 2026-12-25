@@ -1,10 +1,17 @@
 package realm
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"io"
+	"math/bits"
 	"sync"
 	"time"
+)
+
+const (
+	maxRealmFileSize = 2 << 30 // 2 GiB safety limit
+	maxOpenRetries   = 3
 )
 
 // File is a read-only parsed Realm database.
@@ -14,15 +21,86 @@ type File struct {
 	Version     uint8
 	tables      []*Table
 	tableByName map[string]*Table
+	totalRows   uint64
 }
 
-// Open reads a Realm file from disk without modifying it.
+// Open reads a Realm file from disk without modifying it. If a live writer
+// commits while the file is being read (header or size changes), Open retries
+// up to three times before failing.
 func Open(path string) (*File, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt <= maxOpenRetries; attempt++ {
+		data, retry, err := readStableSnapshot(path)
+		if err == nil {
+			return FromBytes(data)
+		}
+		if !retry {
+			return nil, err
+		}
+		lastErr = err
+		if attempt < maxOpenRetries {
+			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+		}
 	}
-	return FromBytes(data)
+	return nil, lastErr
+}
+
+func readStableSnapshot(path string) (data []byte, retry bool, err error) {
+	f, err := openReadOnly(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+
+	info1, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !info1.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("realm path %q is not a regular file", path)
+	}
+	size := info1.Size()
+	if size < fileHeaderSize {
+		return nil, false, fmt.Errorf("file too small (%d bytes, need %d)", size, fileHeaderSize)
+	}
+	if size > maxRealmFileSize {
+		return nil, false, fmt.Errorf("realm file too large (%d bytes, max %d)", size, maxRealmFileSize)
+	}
+
+	var hdr1 [fileHeaderSize]byte
+	if _, err := io.ReadFull(f, hdr1[:]); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			return nil, true, fmt.Errorf("realm file changed while reading header: %w", err)
+		}
+		return nil, false, err
+	}
+
+	data = make([]byte, size)
+	copy(data[:fileHeaderSize], hdr1[:])
+	if size > fileHeaderSize {
+		if _, err := io.ReadFull(f, data[fileHeaderSize:]); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				return nil, true, fmt.Errorf("realm file truncated while reading: %w", err)
+			}
+			return nil, false, err
+		}
+	}
+
+	info2, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	var hdr2 [fileHeaderSize]byte
+	if _, err := f.ReadAt(hdr2[:], 0); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			return nil, true, fmt.Errorf("realm file changed while re-reading header: %w", err)
+		}
+		return nil, false, err
+	}
+	if info2.Size() != size || hdr1 != hdr2 {
+		return nil, true, fmt.Errorf("realm file %q changed concurrently during read", path)
+	}
+	return data, false, nil
 }
 
 // FromBytes parses a Realm database from an in-memory byte slice.
@@ -75,6 +153,7 @@ func (f *File) parseGroup() error {
 	if len(refs) < count {
 		count = len(refs)
 	}
+	seenTableRefs := make(map[uint64]struct{}, count)
 	for i := 0; i < count; i++ {
 		name, ok := names[i].String()
 		if !ok || name == "" {
@@ -83,6 +162,13 @@ func (f *File) parseGroup() error {
 		if refs[i] == 0 {
 			continue
 		}
+		if _, seen := seenTableRefs[refs[i]]; seen {
+			return fmt.Errorf("duplicate table reference %#x for %q", refs[i], name)
+		}
+		if _, exists := f.tableByName[name]; exists {
+			return fmt.Errorf("duplicate table name %q", name)
+		}
+		seenTableRefs[refs[i]] = struct{}{}
 		t, err := f.parseTable(name, refs[i])
 		if err != nil {
 			return fmt.Errorf("table %q: %w", name, err)
@@ -182,6 +268,9 @@ func (f *File) parseTable(name string, tableRef uint64) (*Table, error) {
 	}
 	namePos := 0
 	for i, ti := range typeInts {
+		if ti > 0x3F {
+			return nil, fmt.Errorf("column %d has invalid type code %d", i, ti)
+		}
 		leafIdx, keyType, _ := decodeColKey(keyInts[i])
 		typ := ColumnType(ti)
 		if i < len(keyInts) && keyType != typ {
@@ -203,6 +292,9 @@ func (f *File) parseTable(name string, tableRef uint64) (*Table, error) {
 		if colName != "" {
 			t.colIndex[colName] = len(t.Columns) - 1
 		}
+	}
+	if clusterRoot == 0 {
+		return t, nil
 	}
 	visited := make(map[uint64]struct{})
 	if err := f.collectRows(t, clusterRoot, 0, 0, visited); err != nil {
@@ -242,6 +334,12 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 		if len(elems) < 3 {
 			return fmt.Errorf("inner cluster node at %#x has too few elements (%d)", ref, len(elems))
 		}
+		if elems[0]&1 != 0 {
+			return fmt.Errorf("inner cluster node at %#x has tagged integer in keys_ref slot", ref)
+		}
+		if elems[1]&1 == 0 {
+			return fmt.Errorf("inner cluster node at %#x has untagged sub_tree_depth %#x", ref, elems[1])
+		}
 		hasKeys := elems[0] != 0
 		var keys []uint64
 		if hasKeys {
@@ -250,10 +348,11 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 				return fmt.Errorf("inner cluster keys: %w", err)
 			}
 		}
-		shift := (elems[1] >> 1) * clusterNodeShift
-		if !hasKeys && shift >= 64 && len(elems) > 4 {
-			return fmt.Errorf("inner cluster node at %#x has excessive shift %d", ref, shift)
+		subDepth := elems[1] >> 1
+		if !hasKeys && subDepth >= 8 && len(elems) > 4 {
+			return fmt.Errorf("inner cluster node at %#x has excessive shift depth %d", ref, subDepth)
 		}
+		shift := subDepth * clusterNodeShift
 		for i := 3; i < len(elems); i++ {
 			ci := i - 3
 			child := elems[i]
@@ -266,10 +365,17 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 					return fmt.Errorf("inner cluster keys length %d < child index %d", len(keys), ci)
 				}
 				childOff = keys[ci]
-			} else {
+			} else if ci != 0 {
+				if shift >= 64 || bits.Len64(uint64(ci))+int(shift) > 64 {
+					return fmt.Errorf("inner cluster node at %#x child offset overflow (shift=%d, index=%d)", ref, shift, ci)
+				}
 				childOff = uint64(ci) << uint(shift)
 			}
-			if err := f.collectRows(t, child, keyOffset+childOff, depth+1, visited); err != nil {
+			nextOff, carry := bits.Add64(keyOffset, childOff, 0)
+			if carry != 0 {
+				return fmt.Errorf("inner cluster node at %#x key offset overflow", ref)
+			}
+			if err := f.collectRows(t, child, nextOff, depth+1, visited); err != nil {
 				return err
 			}
 		}
@@ -288,11 +394,15 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 	if head&1 != 0 {
 		// Compact cluster form: tagged size in element 0, relative keys are 0..rows-1.
 		rows = head >> 1
-		if rows > maxRows || uint64(len(t.locations)) > maxRows-rows {
+		if rows > maxRows || f.totalRows > maxRows-rows {
 			return fmt.Errorf("cluster at %#x has implausible row count %d", ref, rows)
 		}
 		for i := uint64(0); i < rows; i++ {
-			t.appendRow(rowLoc{cluster: ref, index: i}, keyOffset+i)
+			objKey, carry := bits.Add64(keyOffset, i, 0)
+			if carry != 0 {
+				return fmt.Errorf("cluster at %#x ObjKey overflow", ref)
+			}
+			t.appendRow(rowLoc{cluster: ref, index: i}, objKey)
 		}
 	} else if head != 0 {
 		// General form: element 0 is a ref to the relative key array.
@@ -301,13 +411,18 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 			return fmt.Errorf("cluster keys: %w", err)
 		}
 		rows = uint64(len(keys))
-		if rows > maxRows || uint64(len(t.locations)) > maxRows-rows {
+		if rows > maxRows || f.totalRows > maxRows-rows {
 			return fmt.Errorf("cluster at %#x has implausible row count %d", ref, rows)
 		}
 		for i := 0; i < len(keys); i++ {
-			t.appendRow(rowLoc{cluster: ref, index: uint64(i)}, keyOffset+keys[i])
+			objKey, carry := bits.Add64(keyOffset, keys[i], 0)
+			if carry != 0 {
+				return fmt.Errorf("cluster at %#x ObjKey overflow", ref)
+			}
+			t.appendRow(rowLoc{cluster: ref, index: uint64(i)}, objKey)
 		}
 	}
+	f.totalRows += rows
 	t.clusterRows[ref] = int(rows)
 	return nil
 }
@@ -332,7 +447,7 @@ func (t *Table) columnValues(f *File, cluster uint64, colIdx int) ([]Value, erro
 
 	clusterArr, err := readArray(f.data, cluster)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("column %q: %w", t.Columns[colIdx].Name, err)
 	}
 	col := t.Columns[colIdx]
 	slotIdx := uint64(col.LeafIndex) + 1
@@ -355,10 +470,11 @@ func (t *Table) columnValues(f *File, cluster uint64, colIdx int) ([]Value, erro
 	return values, nil
 }
 
-// Row is a read-only single row accessor for one table.
+// Row is a lazy read-only single row accessor for one table. Columns are
+// decoded and cached per (cluster, column) only when accessed via Get.
 type Row struct {
-	table  *Table
-	values []Value
+	table *Table
+	loc   rowLoc
 }
 
 // RowByKey returns the row identified by its Realm ObjKey (link value).
@@ -375,27 +491,26 @@ func (t *Table) Row(idx int) (Row, error) {
 	if idx < 0 || idx >= len(t.locations) {
 		return Row{}, fmt.Errorf("row index %d out of range (%d rows)", idx, len(t.locations))
 	}
-	loc := t.locations[idx]
-	vals := make([]Value, len(t.Columns))
-	for ci := range t.Columns {
-		colVals, err := t.columnValues(t.file, loc.cluster, ci)
-		if err != nil {
-			return Row{}, fmt.Errorf("column %q: %w", t.Columns[ci].Name, err)
-		}
-		if loc.index < uint64(len(colVals)) {
-			vals[ci] = colVals[loc.index]
-		}
-	}
-	return Row{table: t, values: vals}, nil
+	return Row{table: t, loc: t.locations[idx]}, nil
 }
 
 // Get returns a named column's decoded value.
 func (r Row) Get(name string) (Value, error) {
+	if r.table == nil {
+		return nullValue(), errors.New("row is empty")
+	}
 	idx := r.table.ColumnIndex(name)
 	if idx < 0 {
 		return nullValue(), fmt.Errorf("column %q not found in %q", name, r.table.Name)
 	}
-	return r.values[idx], nil
+	colVals, err := r.table.columnValues(r.table.file, r.loc.cluster, idx)
+	if err != nil {
+		return nullValue(), err
+	}
+	if colVals == nil || r.loc.index >= uint64(len(colVals)) {
+		return nullValue(), nil
+	}
+	return colVals[r.loc.index], nil
 }
 
 func (r Row) String(name string) (string, error) {

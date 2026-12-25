@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -88,8 +91,14 @@ func shortSlot(width int, s string) []byte {
 }
 
 func appendAt(buf *bytes.Buffer, nodes ...[]byte) uint64 {
+	for buf.Len()%8 != 0 {
+		buf.WriteByte(0)
+	}
 	off := uint64(buf.Len())
 	for _, n := range nodes {
+		for buf.Len()%8 != 0 {
+			buf.WriteByte(0)
+		}
 		buf.Write(n)
 	}
 	return off
@@ -400,7 +409,13 @@ func TestMalformedInputsNeverPanic(t *testing.T) {
 			}
 			for _, tbl := range f.Tables() {
 				for i := 0; i < tbl.RowCount(); i++ {
-					_, _ = tbl.Row(i)
+					r, err := tbl.Row(i)
+					if err != nil {
+						continue
+					}
+					for _, col := range tbl.Columns {
+						_, _ = r.Get(col.Name)
+					}
 				}
 			}
 		}()
@@ -1023,4 +1038,638 @@ func TestScalarListLeafNullLink(t *testing.T) {
 	if vals[2].Kind != KindLink || vals[2].I != 4 {
 		t.Fatalf("vals[2] = %+v, want Link(4)", vals[2])
 	}
+}
+
+func TestCollectLeafRefsGuards(t *testing.T) {
+	t.Run("null ref rejected", func(t *testing.T) {
+		data := make([]byte, fileHeaderSize)
+		if _, err := collectLeafRefs(data, 0, 0); err == nil {
+			t.Fatal("expected error for ref == 0")
+		}
+	})
+
+	t.Run("DAG diamond rejected", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		leaf := appendAt(buf, bitsNode(32, []uint64{1}))
+		inner := appendAt(buf, bitsInnerNode32([]uint64{leaf, leaf, 5}))
+		if _, err := collectLeafRefs(buf.Bytes(), inner, 0); err == nil || !strings.Contains(err.Error(), "duplicate node reference") {
+			t.Fatalf("expected duplicate node reference error, got %v", err)
+		}
+	})
+
+	t.Run("self cycle rejected", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		selfRef := uint64(fileHeaderSize)
+		appendAt(buf, bitsInnerNode32([]uint64{selfRef, 3}))
+		if _, err := collectLeafRefs(buf.Bytes(), selfRef, 0); err == nil || !strings.Contains(err.Error(), "duplicate node reference") {
+			t.Fatalf("expected cycle error, got %v", err)
+		}
+	})
+}
+
+func TestScalarListLeafZeroWidthGuards(t *testing.T) {
+	t.Run("zero-width bits oversized rejected", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		ref := appendAt(buf, makeHeader(false, wtypeBits, 0, 0xFFFFFF))
+		if _, err := scalarListLeaf(buf.Bytes(), ref, TypeInt, false); err == nil {
+			t.Fatal("expected error for oversized zero-width bit list")
+		}
+	})
+
+	t.Run("zero-width multiply non-zero size rejected", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		ref := appendAt(buf, makeHeader(false, wtypeMultiply, 0, 4))
+		if _, err := scalarListLeaf(buf.Bytes(), ref, TypeInt, false); err == nil {
+			t.Fatal("expected error for zero multiply width with non-zero size")
+		}
+	})
+
+	t.Run("zero-width multiply zero size empty", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		ref := appendAt(buf, makeHeader(false, wtypeMultiply, 0, 0))
+		vals, err := scalarListLeaf(buf.Bytes(), ref, TypeInt, false)
+		if err != nil || len(vals) != 0 {
+			t.Fatalf("got vals=%v err=%v, want empty nil error", vals, err)
+		}
+	})
+}
+
+func TestParseGroupDuplicateAndRowBudgetGuards(t *testing.T) {
+	makeFileWithTables := func(names []string, buildTable func(buf *bytes.Buffer, idx int) uint64) ([]byte, error) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		tableRefs := make([]uint64, len(names))
+		nameSlots := make([][]byte, len(names))
+		for i, n := range names {
+			tableRefs[i] = buildTable(buf, i)
+			nameSlots[i] = shortSlot(32, n)
+		}
+		groupNames := appendAt(buf, multiplyNode(32, nameSlots))
+		groupTables := appendAt(buf, bitsNode(32, tableRefs))
+		groupRef := appendAt(buf, bitsNode(32, []uint64{groupNames, groupTables}))
+		data := buf.Bytes()
+		binary.LittleEndian.PutUint64(data[0:8], groupRef)
+		copy(data[16:20], "T-DB")
+		data[20] = supportedVersion
+		_, err := FromBytes(data)
+		return data, err
+	}
+
+	t.Run("duplicate table ref rejected", func(t *testing.T) {
+		var shared uint64
+		_, err := makeFileWithTables([]string{"class_A", "class_B"}, func(buf *bytes.Buffer, idx int) uint64 {
+			if idx == 0 {
+				specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt)}))
+				specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "V")}))
+				specAttrs := appendAt(buf, bitsNode(8, []uint64{0}))
+				specKeys := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeInt, 0)}))
+				specRef := appendAt(buf, bitsNode(16, []uint64{specTypes, specNames, specAttrs, 0, 0, specKeys}))
+				shared = appendAt(buf, bitsNode(16, []uint64{specRef, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+			}
+			return shared
+		})
+		if err == nil || !strings.Contains(err.Error(), "duplicate table reference") {
+			t.Fatalf("expected duplicate table reference error, got %v", err)
+		}
+	})
+
+	t.Run("duplicate table name rejected", func(t *testing.T) {
+		_, err := makeFileWithTables([]string{"class_A", "class_A"}, func(buf *bytes.Buffer, idx int) uint64 {
+			specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt)}))
+			specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "V")}))
+			specAttrs := appendAt(buf, bitsNode(8, []uint64{0}))
+			specKeys := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeInt, 0)}))
+			specRef := appendAt(buf, bitsNode(16, []uint64{specTypes, specNames, specAttrs, 0, 0, specKeys}))
+			return appendAt(buf, bitsNode(16, []uint64{specRef, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+		})
+		if err == nil || !strings.Contains(err.Error(), "duplicate table name") {
+			t.Fatalf("expected duplicate table name error, got %v", err)
+		}
+	})
+
+	t.Run("file-wide row budget across tables rejected", func(t *testing.T) {
+		_, err := makeFileWithTables([]string{"class_A", "class_B"}, func(buf *bytes.Buffer, idx int) uint64 {
+			specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt)}))
+			specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "V")}))
+			specAttrs := appendAt(buf, bitsNode(8, []uint64{0}))
+			specKeys := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeInt, 0)}))
+			specRef := appendAt(buf, bitsNode(16, []uint64{specTypes, specNames, specAttrs, 0, 0, specKeys}))
+			// Each table claims 400 rows; individually < file size (~550B), combined > file size.
+			cluster := appendAt(buf, bitsNode(32, []uint64{(400 << 1) | 1}))
+			return appendAt(buf, bitsNode(16, []uint64{specRef, 0, cluster, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+		})
+		if err == nil || !strings.Contains(err.Error(), "implausible row count") {
+			t.Fatalf("expected implausible row count error, got %v", err)
+		}
+	})
+}
+
+func TestReadListItemsDoesNotMisclassifyIntOrLinkLists(t *testing.T) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+
+	// Create valid offsets/blob/nulls nodes so 2- and 3-element lists whose values
+	// equal those exact node offsets match isCompactStringRefs == true.
+	offsets := appendAt(buf, bitsNode(16, []uint64{6}))
+	blob := appendAt(buf, ignoreNode([]byte("alpha\x00")))
+	nulls := appendAt(buf, bitsNode(1, []uint64{0}))
+	list2 := appendAt(buf, bitsNode(32, []uint64{offsets, blob}))
+	list3 := appendAt(buf, bitsNode(32, []uint64{offsets, blob, nulls}))
+	data := buf.Bytes()
+
+	if !isCompactStringRefs(data, []uint64{offsets, blob}) || !isCompactStringRefs(data, []uint64{offsets, blob, nulls}) {
+		t.Fatal("test setup failed: expected offsets/blob(/nulls) to satisfy isCompactStringRefs")
+	}
+
+	intCol := Column{Name: "Ints", Type: TypeInt, Attr: AttrList}
+	linkCol := Column{Name: "Links", Type: TypeLink, Attr: AttrList}
+
+	gotInt2, err := readListItems(data, list2, intCol)
+	if err != nil || len(gotInt2) != 2 || gotInt2[0].Kind != KindInt || gotInt2[0].I != int64(offsets) || gotInt2[1].I != int64(blob) {
+		t.Fatalf("List<Int> len=2 misclassified: got=%+v err=%v", gotInt2, err)
+	}
+	gotLink3, err := readListItems(data, list3, linkCol)
+	if err != nil || len(gotLink3) != 3 || gotLink3[0].Kind != KindLink || gotLink3[0].I != int64(offsets) || gotLink3[2].I != int64(nulls) {
+		t.Fatalf("List<Link> len=3 misclassified: got=%+v err=%v", gotLink3, err)
+	}
+}
+
+func TestNullableStringListsAndBinaryPreservation(t *testing.T) {
+	nullSlot := func(width int) []byte {
+		s := make([]byte, width)
+		s[width-1] = byte(width)
+		return s
+	}
+
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+	// Compact nullable strings without nulls bitmap: zero-byte entry => null; "a\x00" => "a".
+	blob := appendAt(buf, ignoreNode([]byte("a\x00\x00")))
+	offs := appendAt(buf, bitsNode(8, []uint64{2, 2, 3})) // "a\x00", "" (null), "\x00" (empty string)
+	compactNoBitmap := appendAt(buf, bitsNode(16, []uint64{offs, blob}))
+
+	// Short string nullable list.
+	shortList := appendAt(buf, multiplyNode(16, [][]byte{shortSlot(16, "ok"), nullSlot(16)}))
+
+	// Binary payload preserving trailing 0x00.
+	binPayload := appendAt(buf, ignoreNode([]byte{'x', 'y', 0}))
+	binPerRow := appendAt(buf, bitsNode(32, []uint64{binPayload}))
+	binOffs := appendAt(buf, bitsNode(8, []uint64{3}))
+	binCompact := appendAt(buf, bitsNode(16, []uint64{binOffs, binPayload}))
+
+	data := buf.Bytes()
+
+	t.Run("nullable compact string list without nulls bitmap", func(t *testing.T) {
+		col := Column{Name: "S", Type: TypeString, Attr: AttrList | AttrNullable}
+		vals, err := readListItems(data, compactNoBitmap, col)
+		if err != nil {
+			t.Fatalf("readListItems: %v", err)
+		}
+		if len(vals) != 3 || vals[0].S != "a" || !vals[1].IsNull() || vals[2].Kind != KindString || vals[2].S != "" {
+			t.Fatalf("got %+v", vals)
+		}
+	})
+
+	t.Run("nullable short string list", func(t *testing.T) {
+		col := Column{Name: "S", Type: TypeString, Attr: AttrList | AttrNullable}
+		vals, err := readListItems(data, shortList, col)
+		if err != nil {
+			t.Fatalf("readListItems: %v", err)
+		}
+		if len(vals) != 2 || vals[0].S != "ok" || !vals[1].IsNull() {
+			t.Fatalf("got %+v", vals)
+		}
+	})
+
+	t.Run("TypeBinary preserves trailing NUL", func(t *testing.T) {
+		col := Column{Name: "B", Type: TypeBinary}
+		for _, tc := range []struct {
+			name string
+			ref  uint64
+		}{
+			{"direct ignore", binPayload},
+			{"per-row ignore", binPerRow},
+			{"compact", binCompact},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				vals, err := decodeColumn(data, tc.ref, col, 1)
+				if err != nil {
+					t.Fatalf("decodeColumn: %v", err)
+				}
+				if len(vals) != 1 || vals[0].S != "xy\x00" {
+					t.Fatalf("got %q, want %q", vals[0].S, "xy\x00")
+				}
+			})
+		}
+	})
+}
+
+func TestUUIDColumnValidation(t *testing.T) {
+	u1 := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	u2 := []byte{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}
+
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+	validLeaf := appendAt(buf, ignoreNode(append(append([]byte{0}, u1...), u2...)))
+	leaf1 := appendAt(buf, ignoreNode(append([]byte{0}, u1...)))
+	leaf2 := appendAt(buf, ignoreNode(append([]byte{0}, u2...)))
+	bptree := appendAt(buf, bitsInnerNode32([]uint64{leaf1, leaf2, 5}))
+	nonZeroFlag := appendAt(buf, ignoreNode(append([]byte{1}, u1...)))
+	truncated := appendAt(buf, ignoreNode(append([]byte{0}, u1[:10]...)))
+	data := buf.Bytes()
+
+	col := Column{Name: "ID", Type: TypeUUID, Attr: AttrNullable}
+	t.Run("valid leaf", func(t *testing.T) {
+		vals, err := decodeColumn(data, validLeaf, col, 2)
+		if err != nil {
+			t.Fatalf("decodeColumn: %v", err)
+		}
+		if vals[0].S != "000102030405060708090a0b0c0d0e0f" || vals[1].S != "101112131415161718191a1b1c1d1e1f" {
+			t.Fatalf("got %+v", vals)
+		}
+	})
+	t.Run("valid B+tree", func(t *testing.T) {
+		vals, err := decodeColumn(data, bptree, col, 2)
+		if err != nil {
+			t.Fatalf("decodeColumn: %v", err)
+		}
+		if vals[0].S != "000102030405060708090a0b0c0d0e0f" || vals[1].S != "101112131415161718191a1b1c1d1e1f" {
+			t.Fatalf("got %+v", vals)
+		}
+	})
+	t.Run("nonzero flag rejected", func(t *testing.T) {
+		if _, err := decodeColumn(data, nonZeroFlag, col, 1); err == nil {
+			t.Fatal("expected error for payload[0] != 0")
+		}
+	})
+	t.Run("truncated stride rejected", func(t *testing.T) {
+		if _, err := decodeColumn(data, truncated, col, 1); err == nil {
+			t.Fatal("expected error for truncated UUID payload")
+		}
+	})
+	t.Run("fewer UUIDs than rows rejected", func(t *testing.T) {
+		if _, err := decodeColumn(data, leaf1, col, 2); err == nil {
+			t.Fatal("expected error when UUID column has fewer values than rows")
+		}
+	})
+}
+
+func TestNullableBoolPre1970TimestampAndSignedLink(t *testing.T) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+
+	// ArrayBoolNull: sentinel 2, rows [false, true, null].
+	boolRef := appendAt(buf, bitsNode(2, []uint64{2, 0, 1, 2}))
+	// Timestamp pre-1970 with negative 32-bit nanoseconds (-500_000_000).
+	secRef := appendAt(buf, bitsNode(32, []uint64{0x7fffffff, uint64(uint32(^uint32(10) + 1))})) // -10s
+	nanoRef := appendAt(buf, bitsNode(32, []uint64{uint64(uint32(^uint32(500000000) + 1))}))
+	tsRef := appendAt(buf, bitsNode(32, []uint64{secRef, nanoRef}))
+	// Non-nullable 16-bit link value 0xFFFF -> -1.
+	linkRef := appendAt(buf, bitsNode(16, []uint64{0xFFFF, 5}))
+	data := buf.Bytes()
+
+	t.Run("nullable bool", func(t *testing.T) {
+		vals, err := decodeColumn(data, boolRef, Column{Name: "B", Type: TypeBool, Attr: AttrNullable}, 3)
+		if err != nil {
+			t.Fatalf("decodeColumn: %v", err)
+		}
+		if vals[0].Kind != KindBool || vals[0].B || vals[1].Kind != KindBool || !vals[1].B || !vals[2].IsNull() {
+			t.Fatalf("got %+v", vals)
+		}
+	})
+
+	t.Run("pre-1970 negative nanos", func(t *testing.T) {
+		vals, err := decodeColumn(data, tsRef, Column{Name: "T", Type: TypeTimestamp, Attr: AttrNullable}, 1)
+		if err != nil {
+			t.Fatalf("decodeColumn: %v", err)
+		}
+		if vals[0].Kind != KindTimestamp || vals[0].I != -10 || vals[0].Nanos != -500000000 {
+			t.Fatalf("got %+v, want I=-10 Nanos=-500000000", vals[0])
+		}
+	})
+
+	t.Run("non-nullable link sign extension", func(t *testing.T) {
+		vals, err := decodeColumn(data, linkRef, Column{Name: "L", Type: TypeLink}, 2)
+		if err != nil {
+			t.Fatalf("decodeColumn: %v", err)
+		}
+		if vals[0].Kind != KindLink || vals[0].I != -1 || vals[1].I != 5 {
+			t.Fatalf("got %+v, want [-1, 5]", vals)
+		}
+	})
+
+	t.Run("decodeColumn null slot returns nil without alloc", func(t *testing.T) {
+		vals, err := decodeColumn(data, 0, Column{Name: "X", Type: TypeInt}, 10)
+		if err != nil || vals != nil {
+			t.Fatalf("got vals=%v err=%v, want nil, nil", vals, err)
+		}
+	})
+}
+
+func TestLazyRowSkipsUnsupportedColumnsAndZeroValue(t *testing.T) {
+	var zero Row
+	if _, err := zero.Get("X"); err == nil {
+		t.Fatal("expected error on zero-value Row.Get")
+	}
+
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+	goodCol := appendAt(buf, bitsNode(16, []uint64{123}))
+	dummySlot := appendAt(buf, ignoreNode([]byte("unsupported")))
+	cluster := appendAt(buf, bitsNode(32, []uint64{3, goodCol, dummySlot, dummySlot}))
+
+	specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt), uint64(TypeInt), uint64(typeMixed)}))
+	specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "Good"), shortSlot(32, "Dict"), shortSlot(32, "Mix")}))
+	specAttrs := appendAt(buf, bitsNode(8, []uint64{0, uint64(AttrDictionary), 0}))
+	specKeys := appendAt(buf, bitsNode(32, []uint64{
+		decodeColKeyVal(0, TypeInt, 0),
+		decodeColKeyVal(1, TypeInt, AttrDictionary),
+		decodeColKeyVal(2, typeMixed, 0),
+	}))
+	specRef := appendAt(buf, bitsNode(16, []uint64{specTypes, specNames, specAttrs, 0, 0, specKeys}))
+	tableTop := appendAt(buf, bitsNode(16, []uint64{specRef, 0, cluster, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+	groupNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "class_Lazy")}))
+	groupTables := appendAt(buf, bitsNode(32, []uint64{tableTop}))
+	groupRef := appendAt(buf, bitsNode(32, []uint64{groupNames, groupTables}))
+	data := buf.Bytes()
+	binary.LittleEndian.PutUint64(data[0:8], groupRef)
+	copy(data[16:20], "T-DB")
+	data[20] = supportedVersion
+
+	f, err := FromBytes(data)
+	if err != nil {
+		t.Fatalf("FromBytes: %v", err)
+	}
+	r, err := f.Table("class_Lazy").Row(0)
+	if err != nil {
+		t.Fatalf("Row(0) should be lazy and succeed, got %v", err)
+	}
+	if v, err := r.Int64("Good"); err != nil || v != 123 {
+		t.Fatalf("Good = %d, err=%v", v, err)
+	}
+	if _, err := r.Get("Dict"); err == nil || !strings.Contains(err.Error(), "dictionary") {
+		t.Fatalf("expected unsupported dictionary error, got %v", err)
+	}
+	if _, err := r.Get("Mix"); err == nil || !strings.Contains(err.Error(), "Mixed") {
+		t.Fatalf("expected unsupported Mixed error, got %v", err)
+	}
+}
+
+func TestCollectRowsOverflowGuards(t *testing.T) {
+	buildWithRoot := func(makeRoot func(buf *bytes.Buffer) uint64) error {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt)}))
+		specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "V")}))
+		specAttrs := appendAt(buf, bitsNode(8, []uint64{0}))
+		specKeys := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeInt, 0)}))
+		specRef := appendAt(buf, bitsNode(16, []uint64{specTypes, specNames, specAttrs, 0, 0, specKeys}))
+		root := makeRoot(buf)
+		tableTop := appendAt(buf, bitsNode(16, []uint64{specRef, 0, root, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+		groupNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "class_T")}))
+		groupTables := appendAt(buf, bitsNode(32, []uint64{tableTop}))
+		groupRef := appendAt(buf, bitsNode(32, []uint64{groupNames, groupTables}))
+		data := buf.Bytes()
+		binary.LittleEndian.PutUint64(data[0:8], groupRef)
+		copy(data[16:20], "T-DB")
+		data[20] = supportedVersion
+		_, err := FromBytes(data)
+		return err
+	}
+
+	t.Run("tagged keys_ref rejected", func(t *testing.T) {
+		err := buildWithRoot(func(buf *bytes.Buffer) uint64 {
+			return appendAt(buf, bitsInnerNode32([]uint64{1, 3, 3, 0}))
+		})
+		if err == nil || !strings.Contains(err.Error(), "keys_ref") {
+			t.Fatalf("expected keys_ref error, got %v", err)
+		}
+	})
+
+	t.Run("untagged sub_tree_depth rejected", func(t *testing.T) {
+		err := buildWithRoot(func(buf *bytes.Buffer) uint64 {
+			return appendAt(buf, bitsInnerNode32([]uint64{0, 2, 3, 0}))
+		})
+		if err == nil || !strings.Contains(err.Error(), "untagged sub_tree_depth") {
+			t.Fatalf("expected untagged depth error, got %v", err)
+		}
+	})
+
+	t.Run("shift overflow rejected", func(t *testing.T) {
+		err := buildWithRoot(func(buf *bytes.Buffer) uint64 {
+			leaf := appendAt(buf, bitsNode(32, []uint64{3}))
+			return appendAt(buf, bitsInnerNode32([]uint64{0, (8 << 1) | 1, 5, leaf, leaf}))
+		})
+		if err == nil || !strings.Contains(err.Error(), "shift depth") {
+			t.Fatalf("expected shift depth error, got %v", err)
+		}
+	})
+
+	t.Run("keyOffset addition overflow rejected", func(t *testing.T) {
+		err := buildWithRoot(func(buf *bytes.Buffer) uint64 {
+			keys := appendAt(buf, bitsNode(64, []uint64{math.MaxUint64}))
+			leaf := appendAt(buf, bitsNode(32, []uint64{5})) // 2 rows: keyOffset + 1 overflows!
+			return appendAt(buf, bitsInnerNode32([]uint64{keys, 3, 5, leaf}))
+		})
+		if err == nil || !strings.Contains(err.Error(), "overflow") {
+			t.Fatalf("expected overflow error, got %v", err)
+		}
+	})
+}
+
+func TestAlignmentAndHeaderBounds(t *testing.T) {
+	data := make([]byte, 64)
+	for _, off := range []uint64{0, 8, 16, 25, 31, 33} {
+		if _, _, err := nodeAt(data, off); err == nil {
+			t.Fatalf("nodeAt(%#x) succeeded, want alignment/header bounds error", off)
+		}
+		if _, err := nodeHeaderAt(data, off); err == nil {
+			t.Fatalf("nodeHeaderAt(%#x) succeeded, want alignment/header bounds error", off)
+		}
+	}
+}
+
+func TestStringRefAmplificationBudgetAndSizeCheck(t *testing.T) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+	// A 16-byte string repeated 100 times -> 1600 bytes total.
+	big := appendAt(buf, ignoreNode([]byte("0123456789abcdef")))
+	refs := make([]uint64, 100)
+	for i := range refs {
+		refs[i] = big
+	}
+	arr := appendAt(buf, bitsNode(32, refs))
+	multiBad := appendAt(buf, multiplyNode(16, [][]byte{shortSlot(16, "a"), shortSlot(16, "b")}))
+	multiRef := appendAt(buf, bitsNode(32, []uint64{multiBad}))
+	data := buf.Bytes()
+
+	vals, err := readStringLeaf(data, arr, false)
+	if err != nil || len(vals) != 100 || vals[99].S != "0123456789abcdef" {
+		t.Fatalf("cached repeated refs: len=%d err=%v", len(vals), err)
+	}
+	if _, err := readStringLeaf(data, multiRef, false); err == nil {
+		t.Fatal("expected error for per-row multiply ref with size != 1")
+	}
+}
+
+func TestListTimestampAndUUID(t *testing.T) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+	sec := appendAt(buf, bitsNode(32, []uint64{0x7fffffff, 100, 200}))
+	nsec := appendAt(buf, bitsNode(32, []uint64{10, 20}))
+	tsList := appendAt(buf, bitsNode(32, []uint64{sec, nsec}))
+	u := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	uuidList := appendAt(buf, ignoreNode(append([]byte{0}, u...)))
+	data := buf.Bytes()
+
+	tsVals, err := readListItems(data, tsList, Column{Name: "Ts", Type: TypeTimestamp, Attr: AttrList})
+	if err != nil || len(tsVals) != 2 || tsVals[0].I != 100 || tsVals[1].Nanos != 20 {
+		t.Fatalf("List<Timestamp>: got %+v err=%v", tsVals, err)
+	}
+	uVals, err := readListItems(data, uuidList, Column{Name: "Ids", Type: TypeUUID, Attr: AttrList})
+	if err != nil || len(uVals) != 1 || uVals[0].S != "0102030405060708090a0b0c0d0e0f10" {
+		t.Fatalf("List<UUID>: got %+v err=%v", uVals, err)
+	}
+}
+
+func TestElementBitsNoOverflow(t *testing.T) {
+	for _, w := range []uint8{8, 16, 32, 64} {
+		h := nodeHeader{wtype: wtypeMultiply, width: w}
+		if got := elementBits(h); got != 64 {
+			t.Fatalf("elementBits(width=%d) = %d, want 64", w, got)
+		}
+	}
+}
+
+func TestOpenHappyPathAndNonRegular(t *testing.T) {
+	fix := buildFixture()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client.realm")
+	if err := os.WriteFile(path, fix.data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if len(f.Tables()) != 2 {
+		t.Fatalf("tables = %d, want 2", len(f.Tables()))
+	}
+	if _, err := Open(dir); err == nil {
+		t.Fatal("expected error when opening a directory")
+	}
+}
+
+func TestConcurrentTableRowAccess(t *testing.T) {
+	fix := buildFixture()
+	f, err := FromBytes(fix.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := f.Table("class_Test")
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 50; iter++ {
+				for i := 0; i < tbl.RowCount(); i++ {
+					r, err := tbl.Row(i)
+					if err != nil {
+						t.Errorf("Row(%d): %v", i, err)
+						return
+					}
+					for _, col := range tbl.Columns {
+						if _, err := r.Get(col.Name); err != nil {
+							t.Errorf("Get(%q): %v", col.Name, err)
+							return
+						}
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestStringColumnStopsAfterOutFull(t *testing.T) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+
+	// First leaf provides the single row's value; trailing leaves are oversized
+	// zero-width bit arrays that would error (and waste work) if decoded.
+	goodLeaf := appendAt(buf, multiplyNode(16, [][]byte{shortSlot(16, "ok")}))
+	const extraLeaves = 300
+	children := make([]uint64, 0, extraLeaves+2)
+	children = append(children, goodLeaf)
+	for i := 0; i < extraLeaves; i++ {
+		children = append(children, appendAt(buf, makeHeader(false, wtypeBits, 0, 0xFFFFFF)))
+	}
+	children = append(children, 3) // trailing tagged total element count
+	strRoot := appendAt(buf, bitsInnerNode32(children))
+
+	cluster := appendAt(buf, bitsNode(32, []uint64{3, strRoot})) // 1 row tagged
+	typRef := appendAt(buf, bitsNode(8, []uint64{uint64(TypeString)}))
+	nameRef := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "Name")}))
+	attrRef := appendAt(buf, bitsNode(8, []uint64{uint64(AttrNullable)}))
+	keyRef := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeString, AttrNullable)}))
+	specRef := appendAt(buf, bitsNode(16, []uint64{typRef, nameRef, attrRef, 0, 0, keyRef}))
+	tableTop := appendAt(buf, bitsNode(16, []uint64{specRef, 0, cluster, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+	groupNames := appendAt(buf, multiplyNode(64, [][]byte{shortSlot(64, "class_One")}))
+	groupTables := appendAt(buf, bitsNode(32, []uint64{tableTop}))
+	groupRef := appendAt(buf, bitsNode(32, []uint64{groupNames, groupTables}))
+
+	data := buf.Bytes()
+	binary.LittleEndian.PutUint64(data[0:8], groupRef)
+	binary.LittleEndian.PutUint64(data[8:16], uint64(len(data)))
+	copy(data[16:20], "T-DB")
+	data[20] = supportedVersion
+
+	f, err := FromBytes(data)
+	if err != nil {
+		t.Fatalf("FromBytes: %v", err)
+	}
+	r, err := f.Table("class_One").Row(0)
+	if err != nil {
+		t.Fatalf("Row(0): %v", err)
+	}
+	got, err := r.String("Name")
+	if err != nil {
+		t.Fatalf("Row.String(Name) decoded past len(out): %v", err)
+	}
+	if got != "ok" {
+		t.Fatalf("Name = %q, want %q", got, "ok")
+	}
+}
+
+func FuzzFromBytes(f *testing.F) {
+	fix := buildFixture()
+	f.Add(fix.data)
+	f.Add([]byte("T-DB"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		db, err := FromBytes(data)
+		if err != nil {
+			return
+		}
+		for _, tbl := range db.Tables() {
+			limit := tbl.RowCount()
+			if limit > 32 {
+				limit = 32
+			}
+			for i := 0; i < limit; i++ {
+				r, err := tbl.Row(i)
+				if err != nil {
+					continue
+				}
+				for _, col := range tbl.Columns {
+					_, _ = r.Get(col.Name)
+				}
+			}
+		}
+	})
 }
