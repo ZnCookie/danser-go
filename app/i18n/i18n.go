@@ -96,7 +96,7 @@ func Tf(en string, args ...any) string {
 	return fmt.Sprintf(T(en), args...)
 }
 
-// SettingLabel translates a settings category, subsection, or field label.
+// SettingLabel returns the localized label for the active language.
 func SettingLabel(en string) string {
 	if !IsChinese() {
 		return en
@@ -111,6 +111,20 @@ func SettingLabel(en string) string {
 	}
 
 	return en
+}
+
+// SettingLabelChinese returns the Simplified Chinese label regardless of the active language,
+// or an empty string if no Chinese translation exists. Used for bilingual settings search.
+func SettingLabelChinese(en string) string {
+	if v, ok := zhSettingsLabels[en]; ok {
+		return v
+	}
+
+	if v, ok := zhUI[en]; ok {
+		return v
+	}
+
+	return ""
 }
 
 // SettingTooltip translates a settings field tooltip.

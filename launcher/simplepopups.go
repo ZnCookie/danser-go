@@ -158,6 +158,9 @@ func drawAbout(dTex texture.Texture) {
 			if imgui.Button(i18n.T("Donate") + "##donate") {
 				platform.OpenURL("https://wieku.me/donate")
 			}
+			if imgui.IsItemHovered() {
+				setTooltip(i18n.T("Upstream author donation (Wieku)"))
+			}
 		})
 
 		imgui.TableNextColumn()
@@ -165,6 +168,9 @@ func drawAbout(dTex texture.Texture) {
 		centerTable("aboutdiscord", -1, func() {
 			if imgui.Button(i18n.T("Discord") + "##discord") {
 				platform.OpenURL("https://wieku.me/lair")
+			}
+			if imgui.IsItemHovered() {
+				setTooltip(i18n.T("Upstream community Discord (Wieku)"))
 			}
 		})
 

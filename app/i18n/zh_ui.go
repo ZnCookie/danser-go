@@ -57,12 +57,14 @@ var zhUI = map[string]string{
 	"Preview volume":                                                      "预览音量",
 
 	// About popup
-	"Check for updates":                 "检查更新",
-	"Advanced visualisation multi-tool": "高级 osu! 可视化",
-	"for osu!":                          "多功能工具",
-	"GitHub":                            "GitHub",
-	"Donate":                            "赞助",
-	"Discord":                           "Discord",
+	"Check for updates":                  "检查更新",
+	"Advanced visualisation multi-tool":  "高级 osu! 可视化",
+	"for osu!":                           "多功能工具",
+	"GitHub":                             "GitHub",
+	"Donate":                             "赞助",
+	"Discord":                            "Discord",
+	"Upstream author donation (Wieku)":   "赞助上游原作者 (Wieku)",
+	"Upstream community Discord (Wieku)": "上游原版社区 Discord（请勿反馈本分支专属问题）",
 
 	// Simple popups (Speed/Pitch, Mirrors/Tags, Record/Screenshot)
 	"Speed":             "速度",
@@ -163,6 +165,8 @@ var zhUI = map[string]string{
 	"DifficultyAdjust": "DifficultyAdjust (难度调整)",
 	"Mirror":           "Mirror (镜像)",
 	"Traceable":        "Traceable (仅缩圈)",
+	"Target":           "Target (靶心练习)",
+	"Cinema":           "Cinema (影院)",
 
 	// Settings Editor UI strings
 	"Danser is running! Click":         "danser 正在运行！点击",

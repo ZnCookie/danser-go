@@ -56,11 +56,14 @@ func detectEnvLanguage() (string, bool) {
 		}
 	}
 
-	// 4. POSIX LC_MESSAGES and LANG fallbacks
-	for _, key := range []string{"LC_MESSAGES", "LANG"} {
-		if val := strings.TrimSpace(os.Getenv(key)); !isIgnoredLocale(val) {
-			return localeToLanguage(val), true
-		}
+	// 4. POSIX LC_MESSAGES (explicit message override, including C/POSIX/C.UTF-8)
+	if val := strings.TrimSpace(os.Getenv("LC_MESSAGES")); val != "" {
+		return localeToLanguage(val), true
+	}
+
+	// 5. POSIX LANG fallback (skip C/POSIX/C.UTF-8 so Windows UI language fallback can apply)
+	if val := strings.TrimSpace(os.Getenv("LANG")); !isIgnoredLocale(val) {
+		return localeToLanguage(val), true
 	}
 
 	return "", false

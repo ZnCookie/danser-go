@@ -78,6 +78,50 @@ func TestPrescanLangFlag(t *testing.T) {
 			wantLang: "zh-CN",
 			wantOK:   true,
 		},
+		{
+			name:   "single dash terminator stops scan",
+			args:   []string{"-", "-lang", "en"},
+			wantOK: false,
+		},
+		{
+			name:   "triple dash stops scan",
+			args:   []string{"---lang=en"},
+			wantOK: false,
+		},
+		{
+			name:   "leading equals stops scan",
+			args:   []string{"-=en"},
+			wantOK: false,
+		},
+		{
+			name:     "value flag with equals before lang",
+			args:     []string{"-t=foo", "-lang", "zh-CN"},
+			wantLang: "zh-CN",
+			wantOK:   true,
+		},
+		{
+			name:     "bool flag with equals before lang",
+			args:     []string{"-record=false", "-lang", "zh-CN"},
+			wantLang: "zh-CN",
+			wantOK:   true,
+		},
+		{
+			name:   "double dash value flag consuming -lang=en",
+			args:   []string{"--title", "-lang=en"},
+			wantOK: false,
+		},
+		{
+			name:     "empty lang equals form",
+			args:     []string{"-lang="},
+			wantLang: "",
+			wantOK:   true,
+		},
+		{
+			name:     "valid lang followed by trailing dangling lang",
+			args:     []string{"-lang", "zh-CN", "-lang"},
+			wantLang: "zh-CN",
+			wantOK:   true,
+		},
 	}
 
 	for _, tc := range cases {

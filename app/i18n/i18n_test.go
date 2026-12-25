@@ -24,6 +24,11 @@ func TestNormalizeLanguage(t *testing.T) {
 }
 
 func TestLanguageSwitchingAndTranslation(t *testing.T) {
+	origLang := GetConfiguredLanguage()
+	t.Cleanup(func() {
+		SetLanguage(origLang)
+	})
+
 	SetLanguage(LangEn)
 	if IsChinese() {
 		t.Fatalf("expected English mode")
@@ -33,6 +38,12 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 	}
 	if got := SettingLabel("General"); got != "General" {
 		t.Errorf("English SettingLabel(\"General\") = %q", got)
+	}
+	if got := SettingLabelChinese("General"); got != "常规" {
+		t.Errorf("English-mode SettingLabelChinese(\"General\") = %q, want 常规", got)
+	}
+	if got := SettingLabelChinese("NonExistentSettingKey"); got != "" {
+		t.Errorf("SettingLabelChinese missing key = %q, want empty", got)
 	}
 
 	SetLanguage(LangZhCN)
@@ -88,6 +99,15 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 	if got := SettingCombo("VBR"); got != "动态码率 (VBR)" {
 		t.Errorf("SettingCombo(\"VBR\") = %q, want 动态码率 (VBR)", got)
 	}
+	if got := SettingLabelChinese("General"); got != "常规" {
+		t.Errorf("Chinese-mode SettingLabelChinese(\"General\") = %q, want 常规", got)
+	}
+	if got := T("Target"); got == "Target" {
+		t.Errorf("T(\"Target\") not translated")
+	}
+	if got := T("Cinema"); got == "Cinema" {
+		t.Errorf("T(\"Cinema\") not translated")
+	}
 }
 
 func TestDetectAutoEnvFallback(t *testing.T) {
@@ -134,6 +154,24 @@ func TestDetectLocalePrecedence(t *testing.T) {
 			name:       "LC_ALL=POSIX strictly locks to English over LC_MESSAGES=zh_CN.UTF-8",
 			lcAll:      "POSIX",
 			lcMessages: "zh_CN.UTF-8",
+			want:       LangEn,
+		},
+		{
+			name:       "LC_MESSAGES=C strictly locks to English over LANG=zh_CN.UTF-8",
+			lcMessages: "C",
+			lang:       "zh_CN.UTF-8",
+			want:       LangEn,
+		},
+		{
+			name:       "LC_MESSAGES=POSIX strictly locks to English over LANG=zh_CN.UTF-8",
+			lcMessages: "POSIX",
+			lang:       "zh_CN.UTF-8",
+			want:       LangEn,
+		},
+		{
+			name:       "LC_MESSAGES=C.UTF-8 strictly locks to English over LANG=zh_CN.UTF-8",
+			lcMessages: "C.UTF-8",
+			lang:       "zh_CN.UTF-8",
 			want:       LangEn,
 		},
 		{
@@ -221,10 +259,6 @@ func TestDetectEnvLanguageIgnored(t *testing.T) {
 			lang: "c.utf8",
 		},
 		{
-			name:       "LC_MESSAGES=POSIX",
-			lcMessages: "POSIX",
-		},
-		{
 			name:     "LANGUAGE only ignored entries",
 			language: "C:POSIX:C.UTF-8:",
 		},
@@ -236,7 +270,6 @@ func TestDetectEnvLanguageIgnored(t *testing.T) {
 			name:       "all env vars auto or ignored POSIX locales",
 			danserLang: "AUTO",
 			lcAll:      "",
-			lcMessages: "c.utf8",
 			language:   "C:POSIX:C.UTF-8:",
 			lang:       "POSIX",
 		},
@@ -269,6 +302,23 @@ func TestDetectEnvLanguageLCAllStrict(t *testing.T) {
 			got, ok := detectEnvLanguage()
 			if !ok || got != LangEn {
 				t.Errorf("detectEnvLanguage() with LC_ALL=%q = (%q, %v), want (%q, true)", lcAll, got, ok, LangEn)
+			}
+		})
+	}
+}
+
+func TestDetectEnvLanguageLCMessagesStrict(t *testing.T) {
+	for _, lcMsg := range []string{"C", "POSIX", "C.UTF-8", "c.utf8"} {
+		t.Run(lcMsg, func(t *testing.T) {
+			t.Setenv("DANSER_LANG", "")
+			t.Setenv("LC_ALL", "")
+			t.Setenv("LANGUAGE", "")
+			t.Setenv("LC_MESSAGES", lcMsg)
+			t.Setenv("LANG", "zh_CN.UTF-8")
+
+			got, ok := detectEnvLanguage()
+			if !ok || got != LangEn {
+				t.Errorf("detectEnvLanguage() with LC_MESSAGES=%q = (%q, %v), want (%q, true)", lcMsg, got, ok, LangEn)
 			}
 		})
 	}

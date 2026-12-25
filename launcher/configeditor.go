@@ -39,6 +39,7 @@ type settingsEditor struct {
 	scrollTo     string
 	blockSearch  bool
 	searchString string
+	lastLang     string
 
 	current  *settings.Config
 	combined *settings.CombinedConfig
@@ -75,6 +76,7 @@ func newSettingsEditor(config *settings.Config) *settingsEditor {
 
 	editor.current = config
 	editor.combined = config.GetCombined()
+	editor.lastLang = i18n.GetLanguage()
 
 	editor.search()
 
@@ -102,6 +104,11 @@ func (editor *settingsEditor) setSaveListener(saveListener func()) {
 }
 
 func (editor *settingsEditor) drawEditor() {
+	if curLang := i18n.GetLanguage(); editor.lastLang != curLang {
+		editor.lastLang = curLang
+		editor.search()
+	}
+
 	imgui.PushItemFlag(imgui.ItemFlags(imgui.ItemFlagsDisabled), false)
 
 	settings.General.OsuSkinsDir = editor.combined.General.OsuSkinsDir
@@ -262,7 +269,10 @@ func (editor *settingsEditor) buildSearchCache(path string, u reflect.Value, sea
 
 		sPath := path + "." + label
 
-		match := omitSearch || strings.Contains(strings.ToLower(label), search) || strings.Contains(strings.ToLower(i18n.SettingLabel(label)), search)
+		match := omitSearch ||
+			strings.Contains(strings.ToLower(label), search) ||
+			strings.Contains(strings.ToLower(i18n.SettingLabel(label)), search) ||
+			(search != "" && strings.Contains(strings.ToLower(i18n.SettingLabelChinese(label)), search))
 
 		if field.Type().Kind() == reflect.Pointer && (field.CanInterface() || def.Field(i).Anonymous) && !field.IsNil() && !field.Type().AssignableTo(reflect.TypeFor[*settings.HSV]()) {
 			sub := editor.buildSearchCache(sPath, field, search, match)
@@ -1129,7 +1139,9 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 				if len(splt) > 1 {
 					optionLabel = splt[1]
 				}
-				optionLabel = i18n.SettingCombo(optionLabel)
+				if !(okCS && cFunc == "SkinOptions") {
+					optionLabel = i18n.SettingCombo(optionLabel)
+				}
 
 				values = append(values, splt[0])
 				labels = append(labels, optionLabel)
