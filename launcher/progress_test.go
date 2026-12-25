@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"math"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -189,4 +190,41 @@ func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
+	l := &launcher{}
+
+	if l.isDanserRunning() || l.hasDanserCmd() || l.killDanser() {
+		t.Fatalf("zero launcher should not report running/cmd/killed")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			l.recordMu.Lock()
+			l.danserRunning = true
+			l.danserCmd = &exec.Cmd{}
+			l.showProgressBar = true
+			l.recordStatus = "Preparing..."
+			l.recordMu.Unlock()
+			l.clearDanserState(i%2 == 0)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			_ = l.isDanserRunning()
+			_ = l.hasDanserCmd()
+			_ = l.killDanser()
+		}
+	}()
+	wg.Wait()
+
+	l.clearDanserState(false)
+	if l.isDanserRunning() || l.hasDanserCmd() {
+		t.Fatalf("after clearDanserState(false), running=%v hasCmd=%v, want false/false", l.isDanserRunning(), l.hasDanserCmd())
+	}
 }
