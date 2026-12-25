@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zyko0/go-sdl3/sdl"
@@ -141,6 +143,11 @@ type Player struct {
 	mBuffer   []byte
 	memTicker *time.Ticker
 	ftGraph   *shape.SteppingGraph
+
+	updateStop atomic.Bool
+	updateDone chan struct{}
+	disposeMu  sync.Mutex
+	disposed   bool
 }
 
 func NewPlayer(beatMap *beatmap.BeatMap) *Player {
@@ -539,10 +546,15 @@ func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 		return player
 	}
 
+	done := make(chan struct{})
+	player.updateDone = done
+
 	goroutines.RunOS(func() {
+		defer close(done)
+
 		var lastTimeNano = qpc.GetNanoTime()
 
-		for !gcontext.ShouldClose() {
+		for !gcontext.ShouldClose() && !player.updateStop.Load() {
 			currentTimeNano := qpc.GetNanoTime()
 
 			delta := float64(currentTimeNano-lastTimeNano) / 1000000.0
@@ -1236,4 +1248,50 @@ func (player *Player) Show() {}
 
 func (player *Player) Hide() {}
 
-func (player *Player) Dispose() {}
+func (player *Player) Dispose() {
+	player.DisposeWithTimeout(0)
+}
+
+func (player *Player) DisposeWithTimeout(timeout time.Duration) {
+	if player == nil {
+		return
+	}
+
+	player.disposeMu.Lock()
+	if player.disposed {
+		player.disposeMu.Unlock()
+		return
+	}
+	player.disposed = true
+	player.updateStop.Store(true)
+	done := player.updateDone
+	bg := player.background
+	mp := player.musicPlayer
+	player.disposeMu.Unlock()
+
+	stopped := done == nil
+	if done != nil {
+		if timeout <= 0 {
+			<-done
+			stopped = true
+		} else {
+			select {
+			case <-done:
+				stopped = true
+			case <-time.After(timeout):
+				stopped = false
+			}
+		}
+	}
+
+	if bg != nil {
+		bg.Dispose()
+	}
+
+	if stopped {
+		if mp != nil {
+			mp.Stop()
+		}
+		bass.StopLoops()
+	}
+}

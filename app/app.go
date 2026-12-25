@@ -59,7 +59,31 @@ const (
 	shorthand      = " (shorthand)"
 )
 
-var player states.State
+var (
+	playerMu sync.Mutex
+	player   states.State
+)
+
+func setPlayer(p states.State) {
+	playerMu.Lock()
+	player = p
+	playerMu.Unlock()
+}
+
+func getPlayer() states.State {
+	playerMu.Lock()
+	p := player
+	playerMu.Unlock()
+	return p
+}
+
+func takePlayer() states.State {
+	playerMu.Lock()
+	p := player
+	player = nil
+	playerMu.Unlock()
+	return p
+}
 
 var scheduleScreenshot = false
 
@@ -459,7 +483,7 @@ func run() {
 			closeAfterSettingsLoad = true
 		}
 
-		player = nil
+		setPlayer(nil)
 		var beatMap *beatmap.BeatMap = nil
 
 		if !closeAfterSettingsLoad {
@@ -771,7 +795,7 @@ func run() {
 		beatmap.ParseTimingPointsAndPauses(beatMap)
 		beatmap.ParseObjects(beatMap, false, true)
 		beatMap.LoadCustomSamples()
-		player = states.NewPlayer(beatMap)
+		setPlayer(states.NewPlayer(beatMap))
 
 		if !settings.RECORD {
 			gcontext.Restore()
@@ -818,7 +842,7 @@ func mainLoopRecord() {
 	deltaSumF := fpsDelta
 	deltaSumA := 0.0
 
-	p, _ := player.(*states.Player)
+	p, _ := getPlayer().(*states.Player)
 
 	lastCount := int64(0)
 	lastRealTime := qpc.GetMilliTimeF()
@@ -896,7 +920,7 @@ func mainLoopSS() {
 		fbo = buffer.NewFrameMultisampleScreen(w, h, false, 0)
 	})
 
-	p, _ := player.(*states.Player)
+	p, _ := getPlayer().(*states.Player)
 
 	for !p.Update(1) {
 		if p.GetTime() >= screenshotTime*1000 {
@@ -1034,8 +1058,8 @@ func pushFrame() {
 	gl.ClearColor(0, 0, 0, 1)
 	gl.Clear(gl.COLOR_BUFFER_BIT)
 
-	if player != nil {
-		player.Draw(0)
+	if p := getPlayer(); p != nil {
+		p.Draw(0)
 	}
 
 	if lastSamples > 0 {
@@ -1090,6 +1114,18 @@ func Run() {
 }
 
 func closeHandler(err any, stackTrace []string) {
+	if p := takePlayer(); p != nil {
+		if err != nil {
+			if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) }); ok {
+				dt.DisposeWithTimeout(2 * time.Second)
+			} else {
+				p.Dispose()
+			}
+		} else {
+			p.Dispose()
+		}
+	}
+	bass.Close()
 	settings.CloseWatcher()
 	discord.Disconnect()
 	platform.EnableQuickEdit()

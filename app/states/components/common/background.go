@@ -4,6 +4,7 @@ import (
 	"log"
 	"math"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/EdlinOrg/prominentcolor"
 	"github.com/go-gl/mathgl/mgl32"
@@ -24,6 +25,7 @@ import (
 	"github.com/wieku/danser-go/framework/math/mutils"
 	"github.com/wieku/danser-go/framework/math/scaling"
 	"github.com/wieku/danser-go/framework/math/vector"
+	"github.com/wieku/danser-go/framework/platform/gcontext"
 )
 
 type Background struct {
@@ -44,6 +46,8 @@ type Background struct {
 
 	parallaxPosition vector.Vector2d
 	parallaxScale    float64
+
+	bgSeq atomic.Uint64
 }
 
 func NewBackground(loadDefault bool) *Background {
@@ -79,6 +83,8 @@ func NewBackground(loadDefault bool) *Background {
 }
 
 func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStoryboards bool) {
+	seq := bg.bgSeq.Add(1)
+
 	bgLoadFunc := func() {
 		image, err := texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.Bg))
 		if err != nil && loadDefault {
@@ -88,9 +94,18 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 			}
 		}
 
-		bg.triangles.SetColors(bg.getColors(image))
+		colors := bg.getColors(image)
 
 		goroutines.CallNonBlockMain(func() {
+			if bg.bgSeq.Load() != seq {
+				if image != nil {
+					image.Dispose()
+				}
+				return
+			}
+
+			bg.triangles.SetColors(colors)
+
 			if bg.background != nil { // Dispose old background texture
 				bg.background.Dispose()
 				bg.background = nil
@@ -399,4 +414,37 @@ func (bg *Background) HasBackground() bool {
 
 func (bg *Background) SetDefaultColor(col color2.Color) {
 	bg.triangles.SetDefaultColor(col)
+}
+
+func (bg *Background) ClearBackground() {
+	if bg == nil {
+		return
+	}
+
+	bg.bgSeq.Add(1)
+
+	clearFn := func() {
+		if bg.background != nil {
+			bg.background.Dispose()
+			bg.background = nil
+		}
+
+		if bg.triangles != nil {
+			bg.triangles.SetColors(nil)
+		}
+
+		bg.forceRedraw = true
+	}
+
+	if gcontext.IsMainThread() {
+		clearFn()
+	} else {
+		goroutines.CallNonBlockMain(clearFn)
+	}
+}
+
+func (bg *Background) Dispose() {
+	if bg != nil && bg.storyboard != nil {
+		bg.storyboard.Dispose()
+	}
 }
