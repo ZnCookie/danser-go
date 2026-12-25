@@ -96,8 +96,8 @@ func (g *general) GetReplaysDir() string {
 // It is computed on each call so edits in the settings editor take effect
 // immediately without a cache invalidation step.
 func (g *general) GetLazerRealmPath() string {
-	raw := g.OsuLazerRealmPath
-	if strings.TrimSpace(raw) == "" {
+	raw := strings.TrimSpace(g.OsuLazerRealmPath)
+	if raw == "" {
 		return ""
 	}
 

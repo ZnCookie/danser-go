@@ -3,6 +3,7 @@ package beatmap
 import (
 	"cmp"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -212,7 +213,9 @@ func (beatMap *BeatMap) FinalizePoints() {
 }
 
 func (beatMap *BeatMap) LoadCustomSamples() {
-	audio.LoadBeatmapSamples(beatMap.getPathCache().GetMap())
+	if cache := beatMap.getPathCache(); cache != nil {
+		audio.LoadBeatmapSamples(cache.GetMap())
+	}
 }
 
 func (beatMap *BeatMap) UpdatePlayStats() {
@@ -247,7 +250,12 @@ func (beatMap *BeatMap) getPathCache() *files.FileMap {
 }
 
 func (beatMap *BeatMap) GetRelatedFile(path string) (string, error) {
-	return beatMap.getPathCache().GetFile(path)
+	cache := beatMap.getPathCache()
+	if cache == nil {
+		return "", os.ErrNotExist
+	}
+
+	return cache.GetFile(path)
 }
 
 func (beatMap *BeatMap) GetAudioFile() (string, error) {

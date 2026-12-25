@@ -21,8 +21,10 @@ func TestGetLazerRealmPath(t *testing.T) {
 		{"empty", "", ""},
 		{"whitespace", "   \t ", ""},
 		{"relative", "lazer/client.realm", filepath.Join(dataDir, "lazer", "client.realm")},
+		{"relative padded", "  lazer/client.realm\t ", filepath.Join(dataDir, "lazer", "client.realm")},
 		{"bare filename", "client.realm", filepath.Join(dataDir, "client.realm")},
 		{"absolute", absPath, absPath},
+		{"absolute padded", "  " + absPath + " \t", absPath},
 	}
 
 	for _, tc := range cases {

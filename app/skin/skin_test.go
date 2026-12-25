@@ -21,6 +21,7 @@ func setupSkinGlobals(t *testing.T) {
 	origSkinsDir := settings.General.OsuSkinsDir
 	origCfgCurrent := settings.Skin.CurrentSkin
 	origCfgFallback := settings.Skin.FallbackSkin
+	origLazerSkinsDir := lazerSkinsDir
 
 	t.Cleanup(func() {
 		CurrentSkin = origCurrent
@@ -32,9 +33,11 @@ func setupSkinGlobals(t *testing.T) {
 		settings.General.ResetDirCaches()
 		settings.Skin.CurrentSkin = origCfgCurrent
 		settings.Skin.FallbackSkin = origCfgFallback
+		SetLazerSkinsDir(origLazerSkinsDir)
 	})
 
 	settings.General.ResetDirCaches()
+	SetLazerSkinsDir("")
 
 	env.Init("danser")
 }
@@ -54,17 +57,63 @@ func TestValidateLazerSkinIDAndResolveDir(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"", "../evil", "a/b", "a\\b", "a:b", "a b", "a\x00b"} {
+	for _, bad := range []string{"", "../evil", "a/b", "a\\b", "a:b", "a b", "a\x00b", "CON", "prn", "Aux", "nul", "COM1", "com9", "LPT1", "lpt9"} {
 		if err := ValidateLazerSkinID(bad); err == nil {
 			t.Errorf("ValidateLazerSkinID(%q) unexpectedly accepted", bad)
 		}
 		if _, ok := ResolveLazerSkinDir(settings.LazerSkinPrefix + bad); ok {
 			t.Errorf("ResolveLazerSkinDir(%q) unexpectedly accepted", bad)
 		}
+		if _, err := resolveSkinDir(settings.LazerSkinPrefix + bad); err == nil {
+			t.Errorf("resolveSkinDir(%q) unexpectedly succeeded", bad)
+		}
 	}
 
 	if _, ok := ResolveLazerSkinDir("MyStableSkin"); ok {
 		t.Error("stable skin name should not resolve as lazer")
+	}
+}
+
+func TestInvalidLazerSkinDoesNotFallbackToSkinsDir(t *testing.T) {
+	setupSkinGlobals(t)
+
+	root := t.TempDir()
+	skinsDir := filepath.Join(root, "Skins")
+	secretDir := filepath.Join(root, "secret")
+	lazerSkins := filepath.Join(root, "lazer-skins")
+	SetLazerSkinsDir(lazerSkins)
+	settings.General.OsuSkinsDir = skinsDir
+	settings.General.ResetDirCaches()
+
+	writeTestSkinDir(t, filepath.Join(skinsDir, "SafeFallback"), "[General]\nName: Safe Fallback\n")
+	writeTestSkinDir(t, secretDir, "[General]\nName: Secret\n")
+	writeTestSkinDir(t, filepath.Join(skinsDir, "lazer:CON"), "[General]\nName: Reserved\n")
+
+	for _, bad := range []string{
+		settings.LazerSkinPrefix + "a/../../secret",
+		settings.LazerSkinPrefix + "../evil",
+		settings.LazerSkinPrefix,
+		settings.LazerSkinPrefix + "CON",
+	} {
+		t.Run(bad, func(t *testing.T) {
+			if _, err := resolveSkinDir(bad); err == nil {
+				t.Fatalf("resolveSkinDir(%q) unexpectedly succeeded", bad)
+			}
+
+			tryLoadSkin(bad, "SafeFallback")
+			if CurrentSkin != "SafeFallback" || info == nil || info.Name != "Safe Fallback" {
+				t.Errorf("tryLoadSkin(%q) = (%q, %+v), want SafeFallback", bad, CurrentSkin, info)
+			}
+
+			info = nil
+			settings.Skin.CurrentSkin = "SafeFallback"
+			settings.Skin.FallbackSkin = bad
+			fallbackPathCache = nil
+			checkInit()
+			if FallbackSkin != defaultName || fallbackPathCache != nil {
+				t.Errorf("checkInit with invalid fallback %q = (%q, %v), want default/nil", bad, FallbackSkin, fallbackPathCache)
+			}
+		})
 	}
 }
 
@@ -81,9 +130,11 @@ func writeTestSkinDir(t *testing.T, root, ini string) {
 func TestTryLoadSkinLazerPrefix(t *testing.T) {
 	setupSkinGlobals(t)
 
+	skinsCache := t.TempDir()
+	SetLazerSkinsDir(skinsCache)
+
 	id := "1234567890abcdef1234567890abcdef"
-	cacheDir := filepath.Join(env.DataDir(), "lazer-cache", "skins", id)
-	t.Cleanup(func() { _ = os.RemoveAll(cacheDir) })
+	cacheDir := filepath.Join(skinsCache, id)
 	writeTestSkinDir(t, cacheDir, "[General]\nName: Synthetic Lazer Skin\nAuthor: Tester\n")
 
 	tryLoadSkin(settings.LazerSkinPrefix+id, "default")
@@ -105,6 +156,9 @@ func TestTryLoadSkinLazerPrefix(t *testing.T) {
 func TestTryLoadSkinLazerFallback(t *testing.T) {
 	setupSkinGlobals(t)
 
+	skinsCache := t.TempDir()
+	SetLazerSkinsDir(skinsCache)
+
 	stableDir := t.TempDir()
 	settings.General.OsuSkinsDir = stableDir
 	settings.General.ResetDirCaches()
@@ -118,8 +172,7 @@ func TestTryLoadSkinLazerFallback(t *testing.T) {
 
 	// A missing lazer cache can also fall back to another lazer:<ID> skin.
 	validID := "abc123def456"
-	cacheDir := filepath.Join(env.DataDir(), "lazer-cache", "skins", validID)
-	t.Cleanup(func() { _ = os.RemoveAll(cacheDir) })
+	cacheDir := filepath.Join(skinsCache, validID)
 	writeTestSkinDir(t, cacheDir, "[General]\nName: Lazer Fallback\n")
 
 	tryLoadSkin(settings.LazerSkinPrefix+"missing123", settings.LazerSkinPrefix+validID)

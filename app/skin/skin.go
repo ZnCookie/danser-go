@@ -54,6 +54,12 @@ func ValidateLazerSkinID(id string) error {
 			return fmt.Errorf("invalid lazer skin ID %q", id)
 		}
 	}
+	switch strings.ToUpper(id) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return fmt.Errorf("invalid lazer skin ID %q: reserved Windows device name", id)
+	}
 	return nil
 }
 
@@ -96,11 +102,14 @@ func ResolveLazerSkinDir(name string) (string, bool) {
 	return filepath.Join(getLazerSkinsDir(), strings.ToLower(id)), true
 }
 
-func resolveSkinDir(name string) string {
-	if dir, ok := ResolveLazerSkinDir(name); ok {
-		return dir
+func resolveSkinDir(name string) (string, error) {
+	if strings.HasPrefix(name, settings.LazerSkinPrefix) {
+		if dir, ok := ResolveLazerSkinDir(name); ok {
+			return dir, nil
+		}
+		return "", ValidateLazerSkinID(strings.TrimPrefix(name, settings.LazerSkinPrefix))
 	}
-	return filepath.Join(settings.General.GetSkinsDir(), name)
+	return filepath.Join(settings.General.GetSkinsDir(), name), nil
 }
 
 var fontLock = &sync.Mutex{}
@@ -155,7 +164,12 @@ func checkInit() {
 		log.Println("SkinManager: Loading fallback skin:", FallbackSkin)
 
 		var err error
-		fallbackPathCache, err = files.NewFileMap(resolveSkinDir(FallbackSkin))
+		if dir, rErr := resolveSkinDir(FallbackSkin); rErr != nil {
+			fallbackPathCache = nil
+			err = rErr
+		} else {
+			fallbackPathCache, err = files.NewFileMap(dir)
+		}
 
 		if err != nil {
 			log.Println("SkinManager:", FallbackSkin, "does not exist, falling back to default...")
@@ -178,7 +192,12 @@ func tryLoadSkin(name, fallbackName string) {
 	log.Println("SkinManager: Loading skin:", name)
 
 	var err error
-	skinPathCache, err = files.NewFileMap(resolveSkinDir(name))
+	if dir, rErr := resolveSkinDir(name); rErr != nil {
+		skinPathCache = nil
+		err = rErr
+	} else {
+		skinPathCache, err = files.NewFileMap(dir)
+	}
 
 	if err != nil {
 		log.Println(fmt.Sprintf("SkinManager: %s does not exist, falling back to %s...", name, fallbackName))

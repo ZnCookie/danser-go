@@ -1,6 +1,7 @@
 package beatmap
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -302,4 +303,19 @@ func TestParseBeatMapFromPathOutsideSongsDir(t *testing.T) {
 	if got, want := bMap.Length, 4000; got != want {
 		t.Errorf("Length = %d, want %d", got, want)
 	}
+}
+
+func TestBeatMapMissingDirDoesNotPanic(t *testing.T) {
+	bMap := NewBeatMap()
+	bMap.BaseDir = filepath.Join(t.TempDir(), "does-not-exist")
+	bMap.Dir = "missing-set"
+	bMap.Audio = "audio.mp3"
+
+	if _, err := bMap.GetRelatedFile("bg.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("GetRelatedFile() err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := bMap.GetAudioFile(); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("GetAudioFile() err = %v, want os.ErrNotExist", err)
+	}
+	bMap.LoadCustomSamples()
 }
