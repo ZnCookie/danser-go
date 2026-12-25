@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"math"
+	"os"
 	"os/exec"
 	"sync"
 	"testing"
@@ -217,13 +218,13 @@ func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
 func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 	l := &launcher{}
 
-	if l.isDanserRunning() || l.hasDanserCmd() || l.killDanser() {
+	if l.isDanserRunning() || l.hasDanserCmd() || l.killDanser(nil) {
 		t.Fatalf("zero launcher should not report running/cmd/killed")
 	}
 
-	// Stale cmd cleanup must leave the active run untouched.
-	oldCmd := &exec.Cmd{}
-	newCmd := &exec.Cmd{}
+	// Stale cmd cleanup and stale killDanser must leave the active run untouched.
+	oldCmd := &exec.Cmd{Process: &os.Process{}}
+	newCmd := &exec.Cmd{Process: &os.Process{}}
 	l.recordMu.Lock()
 	l.danserRunning = true
 	l.danserCmd = newCmd
@@ -231,10 +232,16 @@ func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 	l.recordStatus = "Preparing..."
 	l.recordMu.Unlock()
 
+	if l.killDanser(oldCmd) {
+		t.Fatalf("stale killDanser(oldCmd) returned true, want false")
+	}
+	if l.danserCanceled {
+		t.Fatalf("stale killDanser(oldCmd) must not set danserCanceled")
+	}
 	if cleared, canceled := l.clearDanserState(oldCmd, false); cleared || canceled {
 		t.Fatalf("stale clearDanserState(oldCmd, false) = (%v, %v), want (false, false)", cleared, canceled)
 	}
-	if !l.isDanserRunning() || !l.hasDanserCmd() || l.snapshotRecordProgress().recordStatus != "Preparing..." {
+	if !l.isDanserRunning() || l.currentDanserCmd() != newCmd || l.snapshotRecordProgress().recordStatus != "Preparing..." {
 		t.Fatalf("stale cleanup corrupted active run state")
 	}
 
@@ -269,8 +276,9 @@ func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 400; i++ {
 			_ = l.isDanserRunning()
+			cur := l.currentDanserCmd()
 			_ = l.hasDanserCmd()
-			_ = l.killDanser()
+			_ = l.killDanser(cur)
 		}
 	}()
 	wg.Wait()

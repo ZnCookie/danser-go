@@ -391,12 +391,12 @@ func (l *launcher) startContext() {
 		})
 
 		gcontext.RegisterListener(func(_ gcontext.CloseEvent) {
-			if l.hasDanserCmd() {
+			if cmd := l.currentDanserCmd(); cmd != nil {
 				gcontext.SetShouldClose(false)
 
 				goroutines.Run(func() {
 					if showMessage(mQuestion, "%s", i18n.T("Recording is in progress, do you want to exit?")) {
-						l.killDanser()
+						l.killDanser(cmd)
 
 						gcontext.SetShouldClose(true)
 					}
@@ -1280,12 +1280,12 @@ func (l *launcher) drawLowerPanel() {
 
 			if imgui.ButtonV(name, vec2(bW, fHwS)) {
 				if dRun {
-					if l.hasDanserCmd() {
+					if cmd := l.currentDanserCmd(); cmd != nil {
 						goroutines.Run(func() {
 							res := showMessage(mQuestion, "%s", i18n.T("Do you really want to cancel?"))
 
 							if res {
-								l.killDanser()
+								l.killDanser(cmd)
 							}
 						})
 					}
@@ -1741,17 +1741,21 @@ func (l *launcher) isDanserRunning() bool {
 	return l.danserRunning
 }
 
-func (l *launcher) hasDanserCmd() bool {
+func (l *launcher) currentDanserCmd() *exec.Cmd {
 	l.recordMu.Lock()
 	defer l.recordMu.Unlock()
 
-	return l.danserCmd != nil
+	return l.danserCmd
 }
 
-func (l *launcher) killDanser() bool {
+func (l *launcher) hasDanserCmd() bool {
+	return l.currentDanserCmd() != nil
+}
+
+func (l *launcher) killDanser(target *exec.Cmd) bool {
 	l.recordMu.Lock()
 	cmd := l.danserCmd
-	if cmd == nil || cmd.Process == nil {
+	if cmd == nil || (target != nil && cmd != target) || cmd.Process == nil {
 		l.recordMu.Unlock()
 		return false
 	}
@@ -2070,7 +2074,7 @@ func (l *launcher) startDanser() {
 
 				showMessage(mError, i18n.T("danser crashed! %s\n\n%s"), err.Error(), pMsg)
 			})
-		} else if launcherConfig.CurrentPMode != Watch && launcherConfig.CurrentMode != Play {
+		} else if err == nil && launcherConfig.CurrentPMode != Watch && launcherConfig.CurrentMode != Play {
 			if launcherConfig.ShowFileAfter && resultFile != "" {
 				platform.ShowFileInManager(resultFile)
 			}
