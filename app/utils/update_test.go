@@ -116,3 +116,113 @@ func TestParseAndCompareVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyUpdate(t *testing.T) {
+	const (
+		latestURL   = "https://github.com/ZnCookie/danser-go/releases/tag/v0.12.0"
+		releasesURL = "https://github.com/ZnCookie/danser-go/releases"
+	)
+
+	cases := []struct {
+		name       string
+		current    string
+		latestTag  string
+		wantStatus UpdateStatus
+		wantURL    string
+		wantErr    bool
+	}{
+		{
+			name:       "short snapshot ahead of release",
+			current:    "0.12.0-s12",
+			latestTag:  "0.11.9",
+			wantStatus: Snapshot,
+			wantURL:    releasesURL,
+		},
+		{
+			name:       "long snapshot ahead of release",
+			current:    "0.12.0-snapshot12",
+			latestTag:  "0.11.9",
+			wantStatus: Snapshot,
+			wantURL:    releasesURL,
+		},
+		{
+			name:       "short snapshot equal to snapshot tag",
+			current:    "0.12.0-s12",
+			latestTag:  "0.12.0-s12",
+			wantStatus: Snapshot,
+			wantURL:    releasesURL,
+		},
+		{
+			name:       "long snapshot equal to short snapshot tag",
+			current:    "0.12.0-snapshot12",
+			latestTag:  "0.12.0-s12",
+			wantStatus: Snapshot,
+			wantURL:    releasesURL,
+		},
+		{
+			name:       "short snapshot older than release",
+			current:    "0.12.0-s12",
+			latestTag:  "0.12.0",
+			wantStatus: UpdateAvailable,
+			wantURL:    latestURL,
+		},
+		{
+			name:       "long snapshot older than release",
+			current:    "0.12.0-snapshot12",
+			latestTag:  "0.12.0",
+			wantStatus: UpdateAvailable,
+			wantURL:    latestURL,
+		},
+		{
+			name:       "release equal to latest",
+			current:    "0.12.0",
+			latestTag:  "0.12.0",
+			wantStatus: UpToDate,
+			wantURL:    "",
+		},
+		{
+			name:       "release ahead of latest",
+			current:    "0.12.1",
+			latestTag:  "0.12.0",
+			wantStatus: UpToDate,
+			wantURL:    "",
+		},
+		{
+			name:       "release behind latest",
+			current:    "0.12.0",
+			latestTag:  "0.12.1",
+			wantStatus: UpdateAvailable,
+			wantURL:    latestURL,
+		},
+		{
+			name:       "invalid latest tag",
+			current:    "0.12.0",
+			latestTag:  "invalid",
+			wantStatus: Failed,
+			wantErr:    true,
+		},
+		{
+			name:       "invalid current version",
+			current:    "invalid",
+			latestTag:  "0.12.0",
+			wantStatus: Failed,
+			wantErr:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, url, err := classifyUpdate(tc.current, tc.latestTag, latestURL)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("classifyUpdate(%q, %q) expected error, got nil", tc.current, tc.latestTag)
+				}
+			} else if err != nil {
+				t.Fatalf("classifyUpdate(%q, %q) unexpected error: %v", tc.current, tc.latestTag, err)
+			}
+			if status != tc.wantStatus || url != tc.wantURL {
+				t.Errorf("classifyUpdate(%q, %q) = (%v, %q), want (%v, %q)", tc.current, tc.latestTag, status, url, tc.wantStatus, tc.wantURL)
+			}
+		})
+	}
+}
