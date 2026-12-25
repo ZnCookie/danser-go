@@ -13,20 +13,15 @@ import (
 	"github.com/wieku/danser-go/app/skin"
 )
 
-// openLazerSkins opens the realm read-only and returns all skins. Overridden
-// in unit tests to verify single-open behavior and case-insensitive matching.
-var openLazerSkins = func(realmPath string) ([]lazer.Skin, error) {
+// openLazerSkinStore opens the realm read-only so target skins can be looked up
+// via findLazerSkin without statting unrelated skins. Overridden in unit tests.
+var openLazerSkinStore = func(realmPath string) (*lazer.Store, error) {
 	store, err := lazer.Open(realmPath, "")
 	if err != nil {
 		return nil, errors.New(i18n.Tf("Failed to open osu!lazer database: %s", err))
 	}
 
-	skins, err := store.Skins(false)
-	if err != nil {
-		return nil, errors.New(i18n.Tf("Failed to read osu!lazer skins: %s", err))
-	}
-
-	return skins, nil
+	return store, nil
 }
 
 // findLazerSkin looks up a single skin from an already-opened store.
@@ -140,22 +135,32 @@ func prepareLazerSkins(realmOverride string, preopened *lazer.Store) {
 		return
 	}
 
-	var skins []lazer.Skin
-	var err error
+	var (
+		store *lazer.Store
+		err   error
+	)
 	if preopened != nil && sameRealmPath(preopened.RealmPath, realmPath) {
-		skins = make([]lazer.Skin, 0, len(targets))
-		for _, target := range targets {
-			sk, findErr := findLazerSkin(preopened, target.id)
-			if findErr != nil {
-				err = errors.New(i18n.Tf("Failed to read osu!lazer skins: %s", findErr))
-				break
-			}
-			if sk != nil {
-				skins = append(skins, *sk)
-			}
-		}
+		store = preopened
 	} else {
-		skins, err = openLazerSkins(realmPath)
+		store, err = openLazerSkinStore(realmPath)
+	}
+	if err != nil {
+		for _, target := range targets {
+			log.Println(i18n.Tf("Failed to prepare osu!lazer skin %q: %s", target.name, err))
+		}
+		return
+	}
+
+	skins := make([]lazer.Skin, 0, len(targets))
+	for _, target := range targets {
+		sk, findErr := findLazerSkin(store, target.id)
+		if findErr != nil {
+			err = errors.New(i18n.Tf("Failed to read osu!lazer skins: %s", findErr))
+			break
+		}
+		if sk != nil {
+			skins = append(skins, *sk)
+		}
 	}
 	if err != nil {
 		for _, target := range targets {

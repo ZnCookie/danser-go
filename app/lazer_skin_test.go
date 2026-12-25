@@ -140,11 +140,11 @@ func TestPrepareLazerSkinsOpensRealmOnceAndMatchesCaseInsensitively(t *testing.T
 	origCurrent := settings.Skin.CurrentSkin
 	origFallback := settings.Skin.FallbackSkin
 	origLazerPath := settings.General.OsuLazerRealmPath
-	origOpen := openLazerSkins
+	origOpen := openLazerSkinStore
 	origFind := findLazerSkin
 	i18n.SetLanguage(i18n.LangEn)
 	t.Cleanup(func() {
-		openLazerSkins = origOpen
+		openLazerSkinStore = origOpen
 		findLazerSkin = origFind
 		i18n.SetLanguage(origLang)
 		settings.Skin.CurrentSkin = origCurrent
@@ -158,26 +158,41 @@ func TestPrepareLazerSkinsOpensRealmOnceAndMatchesCaseInsensitively(t *testing.T
 	skinB := makeTestLazerSkin(t, srcDir, "f6e5d4c3b2a1", "Skin B")
 
 	openCalls := 0
-	openLazerSkins = func(realmPath string) ([]lazer.Skin, error) {
+	findCalls := 0
+	openedStore := &lazer.Store{RealmPath: "/fake/client.realm"}
+	openLazerSkinStore = func(realmPath string) (*lazer.Store, error) {
 		openCalls++
-		return []lazer.Skin{skinA, skinB}, nil
+		return openedStore, nil
+	}
+	findLazerSkin = func(store *lazer.Store, id string) (*lazer.Skin, error) {
+		findCalls++
+		switch {
+		case strings.EqualFold(id, skinA.ID):
+			cp := skinA
+			return &cp, nil
+		case strings.EqualFold(id, skinB.ID):
+			cp := skinB
+			return &cp, nil
+		default:
+			return nil, nil
+		}
 	}
 
 	// Non-lazer skins do not open the realm.
 	settings.Skin.CurrentSkin = "default"
 	settings.Skin.FallbackSkin = "MyStableSkin"
 	prepareLazerSkins("/fake/client.realm", nil)
-	if openCalls != 0 {
-		t.Fatalf("expected 0 realm opens for stable skins, got %d", openCalls)
+	if openCalls != 0 || findCalls != 0 {
+		t.Fatalf("expected (0 opens, 0 finds) for stable skins, got (%d, %d)", openCalls, findCalls)
 	}
 
-	// Two distinct lazer skins (with uppercase IDs) open the realm exactly once
-	// and materialize to lowercase cache directories.
+	// Two distinct lazer skins (with uppercase IDs) open the realm exactly once,
+	// look up only the target IDs via findLazerSkin, and materialize to lowercase cache directories.
 	settings.Skin.CurrentSkin = settings.LazerSkinPrefix + strings.ToUpper(skinA.ID)
 	settings.Skin.FallbackSkin = settings.LazerSkinPrefix + strings.ToUpper(skinB.ID)
 	prepareLazerSkins("/fake/client.realm", nil)
-	if openCalls != 1 {
-		t.Fatalf("expected 1 realm open for two distinct lazer skins, got %d", openCalls)
+	if openCalls != 1 || findCalls != 2 {
+		t.Fatalf("expected (1 open, 2 finds) for two distinct lazer skins, got (%d, %d)", openCalls, findCalls)
 	}
 	for _, id := range []string{skinA.ID, skinB.ID} {
 		iniPath := filepath.Join(lazerCacheRoot(), "skins", id, "skin.ini")
@@ -186,20 +201,21 @@ func TestPrepareLazerSkinsOpensRealmOnceAndMatchesCaseInsensitively(t *testing.T
 		}
 	}
 
-	// Case-only duplicates open the realm once as well.
+	// Case-only duplicates open the realm once and look up the single ID once.
 	openCalls = 0
+	findCalls = 0
 	settings.Skin.CurrentSkin = settings.LazerSkinPrefix + strings.ToUpper(skinA.ID)
 	settings.Skin.FallbackSkin = settings.LazerSkinPrefix + skinA.ID
 	prepareLazerSkins("/fake/client.realm", nil)
-	if openCalls != 1 {
-		t.Fatalf("expected 1 realm open for case-only duplicate lazer skins, got %d", openCalls)
+	if openCalls != 1 || findCalls != 1 {
+		t.Fatalf("expected (1 open, 1 find) for case-only duplicate lazer skins, got (%d, %d)", openCalls, findCalls)
 	}
 
-	// Pre-opened store matching realm path is reused without calling openLazerSkins.
+	// Pre-opened store matching realm path is reused without calling openLazerSkinStore.
 	realmPath := filepath.Join(t.TempDir(), "client.realm")
 	preopened := &lazer.Store{RealmPath: realmPath}
 	openCalls = 0
-	findCalls := 0
+	findCalls = 0
 	findLazerSkin = func(store *lazer.Store, id string) (*lazer.Skin, error) {
 		findCalls++
 		if store != preopened {
@@ -235,11 +251,27 @@ func TestPrepareLazerSkinsOpensRealmOnceAndMatchesCaseInsensitively(t *testing.T
 		t.Fatalf("expected (0 opens, 2 finds) for matching configured realm, got (%d, %d)", openCalls, findCalls)
 	}
 
-	// Mismatched realm path falls back to openLazerSkins.
+	// Mismatched realm path falls back to openLazerSkinStore and queries only target skins.
 	openCalls = 0
 	findCalls = 0
+	findLazerSkin = func(store *lazer.Store, id string) (*lazer.Skin, error) {
+		findCalls++
+		if store != openedStore {
+			t.Fatalf("findLazerSkin called with unexpected store on mismatch")
+		}
+		switch {
+		case strings.EqualFold(id, skinA.ID):
+			cp := skinA
+			return &cp, nil
+		case strings.EqualFold(id, skinB.ID):
+			cp := skinB
+			return &cp, nil
+		default:
+			return nil, nil
+		}
+	}
 	prepareLazerSkins(filepath.Join(t.TempDir(), "other.realm"), preopened)
-	if openCalls != 1 || findCalls != 0 {
-		t.Fatalf("expected (1 open, 0 finds) for mismatched realm, got (%d, %d)", openCalls, findCalls)
+	if openCalls != 1 || findCalls != 2 {
+		t.Fatalf("expected (1 open, 2 finds) for mismatched realm, got (%d, %d)", openCalls, findCalls)
 	}
 }
