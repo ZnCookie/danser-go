@@ -200,7 +200,10 @@ func applyReloadedConfig(cfg *Config) {
 }
 
 // UpdateFullscreenSize publishes a shallow copy of currentConfig.Graphics with updated
-// fullscreen dimensions without mutating a previously published *graphics struct in place.
+// fullscreen dimensions so previously published *graphics structs are not mutated in place
+// (eliminating field-level races and width/height tearing). Note that the package-global
+// Graphics pointer itself remains unsynchronized per upstream's attachToGlobals() design;
+// full pointer-level -race freedom would require atomic.Pointer or a synchronized getter.
 func UpdateFullscreenSize(width, height int64) bool {
 	if width <= 0 || height <= 0 {
 		return false
