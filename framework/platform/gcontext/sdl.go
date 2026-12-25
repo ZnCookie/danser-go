@@ -107,6 +107,8 @@ func SDLCreateWindow(width, height int, title string, props OptionalProps) {
 		panic(err)
 	}
 
+	fullscreen = false
+
 	if props.Fullscreen {
 		display := sdl.GetPrimaryDisplay()
 
@@ -151,7 +153,9 @@ func SDLCreateWindow(width, height int, title string, props OptionalProps) {
 	}
 
 	if props.Fullscreen && !props.Hidden {
-		_ = sdlWindow.Sync()
+		if err = sdlWindow.Sync(); err != nil {
+			log.Println("Failed to sync fullscreen window:", err)
+		}
 	}
 
 	if !offscreenCtx {
@@ -208,7 +212,11 @@ func GetFullscreenModeSize() (int, int, bool) {
 		sdlWindow.FullscreenMode(),
 		sdlWindow.SizeInPixels,
 		func() (*sdl.DisplayMode, error) {
-			return sdl.GetPrimaryDisplay().DesktopDisplayMode()
+			display := sdl.GetDisplayForWindow(sdlWindow)
+			if display == 0 {
+				display = sdl.GetPrimaryDisplay()
+			}
+			return display.DesktopDisplayMode()
 		},
 	)
 }

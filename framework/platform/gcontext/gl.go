@@ -29,9 +29,15 @@ func GLInit(debugLogs bool, additionalExtensions ...string) error {
 		return err
 	}
 
-	hacks.HasBufferStorage = sdl.GL_ExtensionSupported("GL_ARB_buffer_storage")
-	hacks.HasClearTexture = sdl.GL_ExtensionSupported("GL_ARB_clear_texture")
-	hacks.HasGetTextureSubImage = sdl.GL_ExtensionSupported("GL_ARB_get_texture_sub_image")
+	var glMajor, glMinor int32
+	gl.GetIntegerv(gl.MAJOR_VERSION, &glMajor)
+	gl.GetIntegerv(gl.MINOR_VERSION, &glMinor)
+	hasGL44 := glMajor > 4 || (glMajor == 4 && glMinor >= 4)
+	hasGL45 := glMajor > 4 || (glMajor == 4 && glMinor >= 5)
+
+	hacks.HasBufferStorage = hasGL44 || sdl.GL_ExtensionSupported("GL_ARB_buffer_storage")
+	hacks.HasClearTexture = hasGL44 || sdl.GL_ExtensionSupported("GL_ARB_clear_texture")
+	hacks.HasGetTextureSubImage = hasGL45 || sdl.GL_ExtensionSupported("GL_ARB_get_texture_sub_image")
 
 	glVendor := C.GoString((*C.char)(unsafe.Pointer(gl.GetString(gl.VENDOR))))
 	glRenderer := C.GoString((*C.char)(unsafe.Pointer(gl.GetString(gl.RENDERER))))

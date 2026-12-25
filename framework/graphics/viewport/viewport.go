@@ -32,6 +32,13 @@ func Push(width, height int) {
 }
 
 func PushPos(x, y, width, height int) {
+	if width < 0 {
+		width = 0
+	}
+	if height < 0 {
+		height = 0
+	}
+
 	initState()
 
 	viewportStack = append(viewportStack, currentViewport)
@@ -47,6 +54,13 @@ func PushScissor(width, height int) {
 }
 
 func PushScissorPos(x, y, width, height int) {
+	if width < 0 {
+		width = 0
+	}
+	if height < 0 {
+		height = 0
+	}
+
 	initState()
 
 	scissorStack = append(scissorStack, currentScissor)
