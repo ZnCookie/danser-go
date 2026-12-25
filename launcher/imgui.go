@@ -152,7 +152,7 @@ func addFontFromBytes(fontBytes []byte, merge bool) *imgui.Font {
 }
 
 func addFontFromBytesIndex(fontBytes []byte, merge bool, fontNo uint32) *imgui.Font {
-	if len(fontBytes) == 0 || len(fontBytes) > maxCJKFontBytes {
+	if len(fontBytes) == 0 || len(fontBytes) > maxImGuiFontBytes {
 		return nil
 	}
 

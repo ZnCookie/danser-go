@@ -20,7 +20,7 @@ import (
 
 const (
 	// stbtt__new_buf asserts size < 0x40000000 (1 GiB), and ImGui casts len to int32.
-	maxCJKFontBytes    = 0x3FFFFFFF
+	maxImGuiFontBytes  = 0x3FFFFFFF
 	maxNameStringBytes = 512
 	maxNameDecodeBytes = 64 * 1024
 	maxCFFFDArrayCount = 1024
@@ -229,7 +229,7 @@ func inspectCJKFontWithCoverage(data []byte, preferredIndex int) (uint32, bool) 
 
 func inspectCJKFontInternal(data []byte, preferredIndex int, requireCJK bool) (uint32, bool) {
 	// ImGui's AddFontFromMemoryTTF asserts font_data_size > 100 and stbtt__new_buf asserts size < 0x40000000.
-	if len(data) <= 100 || len(data) > maxCJKFontBytes {
+	if len(data) <= 100 || len(data) > maxImGuiFontBytes {
 		return 0, false
 	}
 
@@ -511,7 +511,7 @@ func validateCFFFDSelect(fdSel []byte, csCount, fdCount uint64) bool {
 			prevFirst = first
 		}
 		sentinel := binary.BigEndian.Uint16(fdSel[3+nRanges*3 : 5+nRanges*3])
-		if sentinel <= prevFirst || uint64(sentinel) > csCount {
+		if sentinel <= prevFirst || uint64(sentinel) != csCount {
 			return false
 		}
 		return true

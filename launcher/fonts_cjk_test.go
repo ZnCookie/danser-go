@@ -362,6 +362,11 @@ func TestInspectCJKFontHardeningRegressions(t *testing.T) {
 		if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, makeCID(badFDSel, nil)), -1); ok {
 			t.Fatal("expected CID CFF with out-of-range FDSelect fd to be rejected")
 		}
+		// Sentinel < csCount (2 < 3) leaves GID 2 uncovered
+		shortSentinelFDSel := []byte{3, 0, 1, 0, 0, 0, 0, 2}
+		if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, makeCID(shortSentinelFDSel, nil)), -1); ok {
+			t.Fatal("expected CID CFF with FDSelect sentinel < csCount to be rejected")
+		}
 		// Invalid Private DICT inside FDArray Font DICT (size=10, offset=500 -> OOB)
 		badFDPriv := []byte{28, 0, 10, 28, 1, 244, 18}
 		if _, ok := inspectCJKFont(buildSyntheticSFNT(f4WithCJK, makeCID(validFDSel, badFDPriv)), -1); ok {
