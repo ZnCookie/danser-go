@@ -2,7 +2,9 @@ package launcher
 
 import (
 	"math"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParseRecordProgressLine(t *testing.T) {
@@ -42,6 +44,15 @@ func TestParseRecordProgressLine(t *testing.T) {
 				wantSpeedTxt: "1.00x",
 				wantSpeedVal: 1.0,
 				wantETA:      "0:00",
+			},
+			{
+				name:         "zero speed",
+				line:         "Progress: 10%, Speed: 0.00x, ETA: 1:00",
+				wantStatus:   "10%",
+				wantProgress: 0.10,
+				wantSpeedTxt: "0.00x",
+				wantSpeedVal: 0.0,
+				wantETA:      "1:00",
 			},
 		}
 
@@ -90,6 +101,12 @@ func TestParseRecordProgressLine(t *testing.T) {
 			"Progress: 50%, Speed: 2.00x, Other: 0:10",
 			"[ffmpeg] Progress report without commas",
 			"Downloading Progress: 100%, done, ok",
+			"Progress: -1%, Speed: 1.00x, ETA: 0:10",
+			"Progress: 101%, Speed: 1.00x, ETA: 0:10",
+			"Progress: 50%, Speed: NaNx, ETA: 0:10",
+			"Progress: 50%, Speed: +Infx, ETA: 0:10",
+			"Progress: 50%, Speed: -Infx, ETA: 0:10",
+			"Progress: 50%, Speed: -1.5x, ETA: 0:10",
 		}
 
 		for _, line := range badLines {
@@ -98,4 +115,78 @@ func TestParseRecordProgressLine(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
+	l := &launcher{}
+
+	l.recordMu.Lock()
+	l.showProgressBar = true
+	l.encodeInProgress = true
+	l.encodeStart = time.Now().Add(-3 * time.Second)
+	l.recordStatus = "50%"
+	l.recordProgress = 0.5
+	l.recordMu.Unlock()
+
+	// Failure after encodeStart must never leave recordDone true.
+	l.finishRecordProgress(false, true)
+	snap := l.snapshotRecordProgress()
+	if snap.recordDone || snap.showProgressBar || snap.recordStatus != "" || snap.recordDoneDuration != "" || snap.recordProgress != 0 || snap.encodeInProgress {
+		t.Fatalf("after failed finish: unexpected snapshot %+v", snap)
+	}
+
+	// Success with showProgressBar marks done cleanly.
+	l.recordMu.Lock()
+	l.showProgressBar = true
+	l.encodeInProgress = true
+	l.encodeStart = time.Now().Add(-2 * time.Second)
+	l.recordMu.Unlock()
+
+	l.finishRecordProgress(true, true)
+	snap = l.snapshotRecordProgress()
+	if !snap.recordDone || snap.recordProgress != 1 || snap.recordStatus != "Done in %s" || snap.recordDoneDuration == "" || snap.encodeInProgress {
+		t.Fatalf("after successful finish: unexpected snapshot %+v", snap)
+	}
+
+	// Success without sawEncodeStart yields 0s instead of 292-year duration.
+	l.finishRecordProgress(true, false)
+	snap = l.snapshotRecordProgress()
+	if snap.recordDoneDuration != "0s" {
+		t.Fatalf("without sawEncodeStart: got duration %q, want 0s", snap.recordDoneDuration)
+	}
+
+	// Clearing resets recordDone and status completely.
+	l.clearRecordProgress()
+	snap = l.snapshotRecordProgress()
+	if snap.recordDone || snap.showProgressBar || snap.recordStatus != "" || snap.recordDoneDuration != "" {
+		t.Fatalf("after clear: unexpected snapshot %+v", snap)
+	}
+
+	// Concurrent snapshot reads and updates must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			l.recordMu.Lock()
+			l.showProgressBar = true
+			l.encodeInProgress = true
+			l.encodeStart = time.Now()
+			l.recordStatus = "42%"
+			l.recordStatusSpeed = "1.50x"
+			l.recordStatusETA = "0:05"
+			l.recordProgress = 0.42
+			l.recordMu.Unlock()
+			l.finishRecordProgress(i%2 == 0, true)
+			l.clearRecordProgress()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			s := l.snapshotRecordProgress()
+			_ = s.statusText()
+		}
+	}()
+	wg.Wait()
 }

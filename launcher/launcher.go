@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,6 +143,7 @@ type launcher struct {
 	configEditPos    imgui.Vec2
 
 	danserRunning       bool
+	recordMu            sync.Mutex
 	recordProgress      float32
 	recordStatus        string
 	recordDoneDuration  string
@@ -595,7 +597,7 @@ func (l *launcher) Draw() {
 		if l.winter {
 			bSnow := *graphics.Snow[0]
 
-			if l.showProgressBar {
+			if l.snapshotRecordProgress().showProgressBar {
 				bSnow = *graphics.Snow[5]
 			}
 
@@ -764,11 +766,7 @@ func (l *launcher) drawMain() {
 
 	if imgui.IsMouseClickedBool(0) && !l.danserRunning {
 		gcontext.StopProgress()
-		l.showProgressBar = false
-		l.recordStatus = ""
-		l.recordDone = false
-		l.recordDoneDuration = ""
-		l.recordProgress = 0
+		l.clearRecordProgress()
 	}
 
 	if !l.danserRunning && l.beatmapDirUpdated && qpc.GetMilliTimeF() >= l.showBeatmapAlert {
@@ -1173,7 +1171,8 @@ func (l *launcher) drawLowerPanel() {
 	w, h := contentRegionMax().X, contentRegionMax().Y
 
 	if launcherConfig.CurrentMode != Play {
-		showProgress := launcherConfig.CurrentPMode == Record && l.showProgressBar
+		snap := l.snapshotRecordProgress()
+		showProgress := launcherConfig.CurrentPMode == Record && snap.showProgressBar
 
 		spacing := imgui.FrameHeightWithSpacing()
 		if showProgress {
@@ -1208,7 +1207,7 @@ func (l *launcher) drawLowerPanel() {
 		imgui.SetCursorPos(vec2(contentRegionMin().X, h-imgui.FrameHeightWithSpacing()))
 
 		if showProgress {
-			if l.recordDone {
+			if snap.recordDone {
 				imgui.PushStyleColorVec4(imgui.ColPlotHistogram, imgui.Vec4{
 					X: 0.16,
 					Y: 0.75,
@@ -1219,22 +1218,22 @@ func (l *launcher) drawLowerPanel() {
 				imgui.PushStyleColorVec4(imgui.ColPlotHistogram, *imgui.StyleColorVec4(imgui.ColCheckMark))
 			}
 
-			imgui.ProgressBarV(l.recordProgress, vec2(w/2, imgui.FrameHeight()), l.getRecordStatusText())
+			imgui.ProgressBarV(snap.recordProgress, vec2(w/2, imgui.FrameHeight()), snap.statusText())
 
-			if l.encodeInProgress {
+			if snap.encodeInProgress {
 				imgui.PushFont(Font, 16)
 
 				cPos := imgui.CursorPos()
 
-				if l.recordStatusSpeed != "" {
-					imgui.TextUnformatted(i18n.Tf("Speed: %s", l.recordStatusSpeed))
+				if snap.recordStatusSpeed != "" {
+					imgui.TextUnformatted(i18n.Tf("Speed: %s", snap.recordStatusSpeed))
 				}
 
 				cPos.X += 100
 
 				imgui.SetCursorPos(cPos)
 
-				eta := int(time.Since(l.encodeStart).Seconds())
+				eta := int(time.Since(snap.encodeStart).Seconds())
 
 				imgui.TextUnformatted(i18n.Tf("| Elapsed: %s", util.FormatSeconds(eta)))
 
@@ -1242,8 +1241,8 @@ func (l *launcher) drawLowerPanel() {
 
 				imgui.SetCursorPos(cPos)
 
-				if l.recordStatusETA != "" {
-					imgui.TextUnformatted(i18n.Tf("| ETA: %s", l.recordStatusETA))
+				if snap.recordStatusETA != "" {
+					imgui.TextUnformatted(i18n.Tf("| ETA: %s", snap.recordStatusETA))
 				}
 
 				imgui.PopFont()
@@ -1699,14 +1698,93 @@ func (l *launcher) setConfig(s string) {
 	}
 }
 
+type recordProgressSnapshot struct {
+	recordProgress     float32
+	recordStatus       string
+	recordDoneDuration string
+	recordStatusSpeed  string
+	recordStatusETA    string
+	recordDone         bool
+	showProgressBar    bool
+	encodeInProgress   bool
+	encodeStart        time.Time
+}
+
+func (s recordProgressSnapshot) statusText() string {
+	if s.recordStatus == "Done in %s" {
+		return i18n.Tf("Done in %s", s.recordDoneDuration)
+	}
+	if s.recordStatus == "Preparing..." || s.recordStatus == "Finalizing..." {
+		return i18n.T(s.recordStatus)
+	}
+	return s.recordStatus
+}
+
+func (l *launcher) snapshotRecordProgress() recordProgressSnapshot {
+	l.recordMu.Lock()
+	defer l.recordMu.Unlock()
+
+	return recordProgressSnapshot{
+		recordProgress:     l.recordProgress,
+		recordStatus:       l.recordStatus,
+		recordDoneDuration: l.recordDoneDuration,
+		recordStatusSpeed:  l.recordStatusSpeed,
+		recordStatusETA:    l.recordStatusETA,
+		recordDone:         l.recordDone,
+		showProgressBar:    l.showProgressBar,
+		encodeInProgress:   l.encodeInProgress,
+		encodeStart:        l.encodeStart,
+	}
+}
+
+func (l *launcher) clearRecordProgress() {
+	l.recordMu.Lock()
+	defer l.recordMu.Unlock()
+
+	l.showProgressBar = false
+	l.recordStatus = ""
+	l.recordDone = false
+	l.recordDoneDuration = ""
+	l.recordStatusSpeed = ""
+	l.recordStatusETA = ""
+	l.recordProgress = 0
+	l.encodeInProgress = false
+}
+
+func (l *launcher) finishRecordProgress(success, sawEncodeStart bool) {
+	l.recordMu.Lock()
+	defer l.recordMu.Unlock()
+
+	l.encodeInProgress = false
+	l.recordStatusSpeed = ""
+	l.recordStatusETA = ""
+
+	if !success {
+		l.recordStatus = ""
+		l.recordDone = false
+		l.recordDoneDuration = ""
+		l.recordProgress = 0
+		l.showProgressBar = false
+		return
+	}
+
+	if !l.showProgressBar {
+		return
+	}
+
+	dur := 0
+	if sawEncodeStart && !l.encodeStart.IsZero() {
+		dur = int(time.Since(l.encodeStart).Seconds())
+	}
+
+	l.recordProgress = 1
+	l.recordDone = true
+	l.recordDoneDuration = util.FormatSeconds(dur)
+	l.recordStatus = "Done in %s"
+}
+
 func (l *launcher) getRecordStatusText() string {
-	if l.recordStatus == "Done in %s" {
-		return i18n.Tf("Done in %s", l.recordDoneDuration)
-	}
-	if l.recordStatus == "Preparing..." || l.recordStatus == "Finalizing..." {
-		return i18n.T(l.recordStatus)
-	}
-	return l.recordStatus
+	return l.snapshotRecordProgress().statusText()
 }
 
 func parseRecordProgressLine(line string) (status string, progress float32, speedText string, speedVal float64, etaText string, ok bool) {
@@ -1732,7 +1810,7 @@ func parseRecordProgressLine(line string) (status string, progress float32, spee
 	}
 
 	pct, err := strconv.Atoi(strings.TrimSpace(progNum))
-	if err != nil {
+	if err != nil || pct < 0 || pct > 100 {
 		return "", 0, "", 0, "", false
 	}
 
@@ -1748,7 +1826,7 @@ func parseRecordProgressLine(line string) (status string, progress float32, spee
 	}
 
 	speedVal, err = strconv.ParseFloat(strings.TrimSpace(speedNum), 64)
-	if err != nil {
+	if err != nil || math.IsNaN(speedVal) || math.IsInf(speedVal, 0) || speedVal < 0 {
 		return "", 0, "", 0, "", false
 	}
 
@@ -1766,13 +1844,7 @@ func parseRecordProgressLine(line string) (status string, progress float32, spee
 }
 
 func (l *launcher) startDanser() {
-	l.recordProgress = 0
-	l.recordStatus = ""
-	l.recordDoneDuration = ""
-	l.recordStatusSpeed = ""
-	l.recordStatusETA = ""
-	l.recordDone = false
-	l.encodeInProgress = false
+	l.clearRecordProgress()
 
 	dExec := os.Args[0]
 
@@ -1799,29 +1871,43 @@ func (l *launcher) startDanser() {
 
 	err = l.danserCmd.Start()
 	if err != nil {
+		_ = rFile.Close()
+		_ = oFile.Close()
 		showMessage(mError, i18n.T("danser failed to start! %s"), err.Error())
 		return
 	}
 
 	if launcherConfig.CurrentPMode == Watch {
 		gcontext.Minimize()
-	} else if launcherConfig.CurrentPMode == Record {
-		l.showProgressBar = true
 	}
 
-	l.danserRunning = true
+	l.recordMu.Lock()
+	if launcherConfig.CurrentPMode == Record {
+		l.showProgressBar = true
+	}
 	l.recordStatus = "Preparing..."
+	l.recordMu.Unlock()
+
+	l.danserRunning = true
 
 	panicMessage := ""
 	panicWait := &sync.WaitGroup{}
 	panicWait.Add(1)
+	var panicOnce sync.Once
 
 	resultFile := ""
+	sawEncodeStart := false
+	scanDone := make(chan struct{})
 
 	goroutines.Run(func() {
+		defer close(scanDone)
+		defer panicOnce.Do(panicWait.Done)
+
 		sc := bufio.NewScanner(rFile)
 
+		l.recordMu.Lock()
 		l.encodeInProgress = false
+		l.recordMu.Unlock()
 
 		for sc.Scan() {
 			line := sc.Text()
@@ -1837,29 +1923,33 @@ func (l *launcher) startDanser() {
 
 			if strings.Contains(line, "panic:") {
 				panicMessage = line[strings.Index(line, "panic:"):]
-				panicWait.Done()
+				panicOnce.Do(panicWait.Done)
 			}
 
 			if strings.Contains(line, "Starting encoding!") {
+				sawEncodeStart = true
+				l.recordMu.Lock()
 				l.encodeInProgress = true
 				l.encodeStart = time.Now()
+				l.recordMu.Unlock()
 
-				goroutines.CallMain(func() {
+				goroutines.CallNonBlockMain(func() {
 					gcontext.StartProgress()
 				})
 			}
 
 			if strings.Contains(line, "Finishing rendering") {
+				l.recordMu.Lock()
 				l.encodeInProgress = false
-
 				l.recordProgress = 1
-				goroutines.CallMain(func() {
-					gcontext.SetProgress(1)
-				})
-
 				l.recordStatus = "Finalizing..."
 				l.recordStatusSpeed = ""
 				l.recordStatusETA = ""
+				l.recordMu.Unlock()
+
+				goroutines.CallNonBlockMain(func() {
+					gcontext.SetProgress(1)
+				})
 			}
 
 			if idx := strings.Index(line, "Video is available at: "); idx > -1 {
@@ -1871,33 +1961,37 @@ func (l *launcher) startDanser() {
 				resultFile = filepath.Join(env.DataDir(), "screenshots", resultFile)
 			}
 
-			if l.encodeInProgress {
-				if status, progress, speedText, speedVal, etaText, ok := parseRecordProgressLine(line); ok {
+			if status, progress, speedText, speedVal, etaText, ok := parseRecordProgressLine(line); ok {
+				l.recordMu.Lock()
+				encoding := l.encodeInProgress
+				if encoding {
 					l.recordStatus = status
 					l.recordStatusSpeed = speedText
 					l.recordStatusETA = etaText
+					l.recordProgress = progress
+				}
+				l.recordMu.Unlock()
 
+				if encoding {
 					l.triangleSpeed.AddEvent(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+500, speedVal)
 
-					l.recordProgress = progress
-					goroutines.CallMain(func() {
-						gcontext.SetProgress(l.recordProgress)
+					prog := progress
+					goroutines.CallNonBlockMain(func() {
+						gcontext.SetProgress(prog)
 					})
 				}
 			}
 		}
-
-		l.recordProgress = 1
-		l.recordDone = true
-		l.recordDoneDuration = util.FormatSeconds(int(time.Since(l.encodeStart).Seconds()))
-		l.recordStatus = "Done in %s"
-		l.recordStatusSpeed = ""
-		l.recordStatusETA = ""
 	})
 
 	goroutines.Run(func() {
 		err = l.danserCmd.Wait()
 
+		_ = oFile.Close()
+		<-scanDone
+		_ = rFile.Close()
+
+		l.finishRecordProgress(err == nil, sawEncodeStart)
 		l.danserCleanup(err == nil)
 
 		restore := true
@@ -1927,9 +2021,6 @@ func (l *launcher) startDanser() {
 			platform.Beep(platform.Ok)
 		}
 
-		rFile.Close()
-		oFile.Close()
-
 		if restore {
 			goroutines.CallMain(func() {
 				gcontext.Restore()
@@ -1939,20 +2030,27 @@ func (l *launcher) startDanser() {
 }
 
 func (l *launcher) danserCleanup(success bool) {
+	l.recordMu.Lock()
+	l.encodeInProgress = false
 	l.recordStatusSpeed = ""
 	l.recordStatusETA = ""
+	if !success {
+		l.recordStatus = ""
+		l.recordDone = false
+		l.recordDoneDuration = ""
+		l.recordProgress = 0
+		l.showProgressBar = false
+	}
+	l.recordMu.Unlock()
+
 	l.danserRunning = false
 	l.triangleSpeed.AddEvent(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+500, 1)
 	l.danserCmd = nil
 
 	if !success {
-		goroutines.CallMain(func() {
+		goroutines.CallNonBlockMain(func() {
 			gcontext.StopProgress()
 		})
-		l.recordStatus = ""
-		l.recordDone = false
-		l.recordDoneDuration = ""
-		l.showProgressBar = false
 	}
 }
 
