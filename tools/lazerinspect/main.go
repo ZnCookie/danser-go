@@ -154,7 +154,7 @@ func run(realmPath, filesDir string, samples int, osrPath string, includeDeleted
 		if acc > 0 && acc <= 1 {
 			acc *= 100
 		}
-		fmt.Printf("  [%d] %q score=%d acc=%.2f%% combo=%d beatmapMD5=%q mods=%q onlineID=%d\n",
+		fmt.Printf("  [%d] %q score=%d acc=%.2f%% combo=%d beatmapHash=%q mods=%q onlineID=%d\n",
 			i, sc.Username, sc.TotalScore, acc, sc.MaxCombo, sc.BeatmapHash, sc.ModsJSON, sc.OnlineID)
 		if sc.Replay.Filename == "" {
 			fmt.Println("       replay: online-only (no local .osr attachment)")

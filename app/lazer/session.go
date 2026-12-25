@@ -219,9 +219,27 @@ func ValidateSessionCacheDir(dataDir, sessionDir string) (string, error) {
 	return absSession, nil
 }
 
+func checkRealDirIfExists(p string) error {
+	info, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat %q: %w", p, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%q is not a real directory", p)
+	}
+	return nil
+}
+
 // NewSessionCache creates a lazy session cache at
-// <dataDir>/lazer-cache/session-<pid>-<8hex>.
+// <dataDir>/lazer-cache/session-<pid>-<8hex>. If dataDir is empty, it returns
+// an unregistered empty SessionCache so it never writes into or deletes CWD.
 func NewSessionCache(dataDir string) *SessionCache {
+	if strings.TrimSpace(dataDir) == "" {
+		return &SessionCache{}
+	}
 	parent := normalizeDirPath(CacheRoot(dataDir))
 	var b [4]byte
 	var suffix string
@@ -290,7 +308,15 @@ func (s *SessionCache) Cleanup() error {
 		return nil
 	}
 	var err error
+	if s.parentRoot != "" {
+		if dirErr := checkRealDirIfExists(s.parentRoot); dirErr != nil {
+			return dirErr
+		}
+	}
 	if s.root != "" {
+		if dirErr := checkRealDirIfExists(s.root); dirErr != nil {
+			return dirErr
+		}
 		err = os.RemoveAll(s.root)
 	}
 	if s.parentRoot != "" {

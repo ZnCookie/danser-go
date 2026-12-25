@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -682,6 +683,233 @@ func TestIsCompactStringRefsRejectsInvalidLengths(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompactClusterRowLimitAndZeroWidthPreAllocGuards(t *testing.T) {
+	t.Run("compact cluster exceeding maxClusterLeafRows rejected", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt)}))
+		specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "V")}))
+		specAttrs := appendAt(buf, bitsNode(8, []uint64{0}))
+		specKeys := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeInt, 0)}))
+		specRef := appendAt(buf, bitsNode(16, []uint64{specTypes, specNames, specAttrs, 0, 0, specKeys}))
+		cluster := appendAt(buf, bitsNode(32, []uint64{((maxClusterLeafRows + 1) << 1) | 1}))
+		tableTop := appendAt(buf, bitsNode(16, []uint64{specRef, 0, cluster, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+		groupNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "class_Big")}))
+		groupTables := appendAt(buf, bitsNode(32, []uint64{tableTop}))
+		groupRef := appendAt(buf, bitsNode(32, []uint64{groupNames, groupTables}))
+		// Pad file so len(data)/8 > maxClusterLeafRows, ensuring the per-leaf cap is what fires.
+		pad := make([]byte, (maxClusterLeafRows+100)*8)
+		buf.Write(pad)
+		data := buf.Bytes()
+		binary.LittleEndian.PutUint64(data[0:8], groupRef)
+		binary.LittleEndian.PutUint64(data[8:16], uint64(len(data)))
+		copy(data[16:20], "T-DB")
+		data[20] = supportedVersion
+
+		if _, err := FromBytes(data); err == nil || !strings.Contains(err.Error(), "implausible row count") {
+			t.Fatalf("expected implausible row count error, got %v", err)
+		}
+	})
+
+	t.Run("zero width oversized arrays rejected before allocation", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		hugeZero := appendAt(buf, makeHeader(false, wtypeBits, 0, 0xFFFFFF))
+		emptyBlob := appendAt(buf, ignoreNode(nil))
+		compactRef := appendAt(buf, bitsNode(32, []uint64{hugeZero, emptyBlob}))
+		tsLeaf := appendAt(buf, bitsNode(32, []uint64{hugeZero, hugeZero}))
+		data := buf.Bytes()
+
+		if _, err := readStringLeafModeLimit(data, hugeZero, true, false, 1, false); err == nil {
+			t.Error("readStringLeafModeLimit accepted oversized zero-width ref array")
+		}
+		if _, err := readCompactStringsModeLimit(data, []uint64{hugeZero, emptyBlob}, true, false, 1, false); err == nil {
+			t.Error("readCompactStringsModeLimit accepted oversized zero-width offsets array")
+		}
+		rem := 4
+		if _, err := readStringLeafValuesBudget(data, compactRef, true, false, &rem); err == nil {
+			t.Error("readStringLeafValuesBudget accepted oversized zero-width compact string")
+		}
+		rem = 4
+		if _, err := readTimestampListLeaf(data, tsLeaf, &rem); err == nil {
+			t.Error("readTimestampListLeaf accepted oversized zero-width timestamp seconds")
+		}
+	})
+
+	t.Run("strict list element budget rejects before allocation", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		offsets := appendAt(buf, bitsNode(16, []uint64{2, 4, 6}))
+		blob := appendAt(buf, ignoreNode([]byte("a\x00b\x00c\x00")))
+		compactRef := appendAt(buf, bitsNode(32, []uint64{offsets, blob}))
+		data := buf.Bytes()
+
+		rem := 2
+		if _, err := readStringLeafValuesBudget(data, compactRef, false, false, &rem); err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected budget error, got %v", err)
+		}
+	})
+
+	t.Run("strict mode preserves corruption errors instead of masking as budget", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		bad := appendAt(buf, []byte("ZZZZ\x00\x00\x00\x00"))
+		emptyBlob := appendAt(buf, ignoreNode(nil))
+		data := buf.Bytes()
+
+		_, err := readCompactStringsModeLimit(data, []uint64{bad, emptyBlob}, false, false, 4, true)
+		if err == nil || strings.Contains(err.Error(), "budget") || !strings.Contains(err.Error(), "magic") {
+			t.Fatalf("expected bad magic error, got %v", err)
+		}
+	})
+
+	t.Run("file-wide list budget shared across decodeListColumn calls", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		inner := appendAt(buf, bitsNode(8, []uint64{1, 2, 3}))
+		outer := appendAt(buf, bitsNode(32, []uint64{inner}))
+		data := buf.Bytes()
+
+		var budget atomic.Int64
+		budget.Store(4)
+		col := Column{Name: "Nums", Type: TypeInt, Attr: AttrList}
+		if _, err := decodeColumnBudget(data, outer, col, 1, &budget); err != nil {
+			t.Fatalf("first decodeColumnBudget failed: %v", err)
+		}
+		if _, err := decodeColumnBudget(data, outer, col, 1, &budget); err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("second decodeColumnBudget should fail shared budget, got %v", err)
+		}
+	})
+}
+
+func TestSpecValidationBackLinkRowListCloneAndMultiplyFloats(t *testing.T) {
+	t.Run("truncated spec attrs rejected", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		typRef := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt), uint64(TypeString)}))
+		nameRef := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "A"), shortSlot(32, "B")}))
+		attrRef := appendAt(buf, bitsNode(8, []uint64{0})) // only 1 attr for 2 columns
+		keyRef := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeInt, 0), decodeColKeyVal(1, TypeString, 0)}))
+		specRef := appendAt(buf, bitsNode(16, []uint64{typRef, nameRef, attrRef, 0, 0, keyRef}))
+		tableTop := appendAt(buf, bitsNode(16, []uint64{specRef, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+		groupNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "class_Bad")}))
+		groupTables := appendAt(buf, bitsNode(32, []uint64{tableTop}))
+		groupRef := appendAt(buf, bitsNode(32, []uint64{groupNames, groupTables}))
+		data := buf.Bytes()
+		binary.LittleEndian.PutUint64(data[0:8], groupRef)
+		binary.LittleEndian.PutUint64(data[8:16], uint64(len(data)))
+		copy(data[16:20], "T-DB")
+		data[20] = supportedVersion
+
+		if _, err := FromBytes(data); err == nil || !strings.Contains(err.Error(), "attr count mismatch") {
+			t.Fatalf("expected attr count mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("TypeBackLink skips column name slot", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		typRef := appendAt(buf, bitsNode(8, []uint64{uint64(TypeBackLink), uint64(TypeInt)}))
+		nameRef := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "Count")}))
+		attrRef := appendAt(buf, bitsNode(8, []uint64{0, 0}))
+		keyRef := appendAt(buf, bitsNode(32, []uint64{decodeColKeyVal(0, TypeBackLink, 0), decodeColKeyVal(1, TypeInt, 0)}))
+		specRef := appendAt(buf, bitsNode(16, []uint64{typRef, nameRef, attrRef, 0, 0, keyRef}))
+		tableTop := appendAt(buf, bitsNode(16, []uint64{specRef, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+		groupNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "class_BL")}))
+		groupTables := appendAt(buf, bitsNode(32, []uint64{tableTop}))
+		groupRef := appendAt(buf, bitsNode(32, []uint64{groupNames, groupTables}))
+		data := buf.Bytes()
+		binary.LittleEndian.PutUint64(data[0:8], groupRef)
+		binary.LittleEndian.PutUint64(data[8:16], uint64(len(data)))
+		copy(data[16:20], "T-DB")
+		data[20] = supportedVersion
+
+		f, err := FromBytes(data)
+		if err != nil {
+			t.Fatalf("FromBytes: %v", err)
+		}
+		tbl := f.Table("class_BL")
+		if tbl.ColumnIndex("Count") != 1 {
+			t.Fatalf("ColumnIndex(Count) = %d, want 1", tbl.ColumnIndex("Count"))
+		}
+	})
+
+	t.Run("Row.List clones cached slice", func(t *testing.T) {
+		fix := buildFixture()
+		f, err := FromBytes(fix.data)
+		if err != nil {
+			t.Fatalf("FromBytes: %v", err)
+		}
+		tbl := f.Table("class_Test")
+		r, err := tbl.Row(0)
+		if err != nil {
+			t.Fatalf("Row(0): %v", err)
+		}
+		first, err := r.List("Refs")
+		if err != nil || len(first) == 0 {
+			t.Fatalf("first Row.List: %v err=%v", first, err)
+		}
+		orig := first[0]
+		first[0] = Value{Kind: KindInt, I: 999999}
+		second, err := r.List("Refs")
+		if err != nil || second[0].Kind != orig.Kind || second[0].I != orig.I {
+			t.Fatalf("mutating Row.List corrupted cache: got %+v want %+v", second[0], orig)
+		}
+	})
+
+	t.Run("wtypeMultiply float and double columns", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		f32 := make([]byte, 8)
+		binary.LittleEndian.PutUint32(f32[0:4], math.Float32bits(3.5))
+		binary.LittleEndian.PutUint32(f32[4:8], 0x7fc00000) // quiet NaN
+		f32Ref := appendAt(buf, multiplyNode(4, [][]byte{f32[0:4], f32[4:8]}))
+
+		f64a := make([]byte, 8)
+		f64b := make([]byte, 8)
+		binary.LittleEndian.PutUint64(f64a, math.Float64bits(99.25))
+		binary.LittleEndian.PutUint64(f64b, 0x7ff8000000000000)
+		f64Ref := appendAt(buf, multiplyNode(8, [][]byte{f64a, f64b}))
+		data := buf.Bytes()
+
+		fVals, err := decodeColumn(data, f32Ref, Column{Name: "F", Type: TypeFloat, Attr: AttrNullable}, 2)
+		if err != nil || fVals[0].F != 3.5 || !fVals[1].IsNull() {
+			t.Fatalf("multiply float = %+v err=%v", fVals, err)
+		}
+		dVals, err := decodeColumn(data, f64Ref, Column{Name: "D", Type: TypeDouble, Attr: AttrNullable}, 2)
+		if err != nil || dVals[0].F != 99.25 || !dVals[1].IsNull() {
+			t.Fatalf("multiply double = %+v err=%v", dVals, err)
+		}
+	})
+
+	t.Run("Open retries when snapshot changes concurrently", func(t *testing.T) {
+		fix := buildFixture()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "client.realm")
+		if err := os.WriteFile(p, fix.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := Open(p)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if f.Table("class_Test") == nil {
+			t.Fatal("missing class_Test")
+		}
+
+		// Verify snapshotChanged detects header mutations.
+		var hdr [fileHeaderSize]byte
+		copy(hdr[:], fix.data[:fileHeaderSize])
+		if snapshotChanged(p, len(fix.data), hdr) {
+			t.Error("snapshotChanged reported change for identical file")
+		}
+		hdr[0] ^= 1
+		if !snapshotChanged(p, len(fix.data), hdr) {
+			t.Error("snapshotChanged failed to detect header change")
+		}
+	})
 }
 
 func TestNullableFloatAndDoubleColumns(t *testing.T) {

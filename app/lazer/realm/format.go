@@ -271,14 +271,32 @@ func multiplyElemUint(payload []byte, i uint64, width uint8) (uint64, error) {
 	}
 }
 
+const maxZeroWidthBitsElems = 65536
+
+var errArrayLimitExceeded = errors.New("list element budget exceeded")
+
 // readArray reads a leaf array of unsigned integers. Inner nodes are rejected.
 func readArray(data []byte, off uint64) ([]uint64, error) {
-	return readNodeElems(data, off, false)
+	return readNodeElemsPrefix(data, off, false, 0, false)
+}
+
+// readArrayPrefix reads up to limit elements from a leaf integer array. When
+// strict is true, an array whose declared size exceeds limit is rejected
+// before allocating.
+func readArrayPrefix(data []byte, off uint64, limit uint64, strict bool) ([]uint64, error) {
+	return readNodeElemsPrefix(data, off, false, limit, strict)
 }
 
 // readNodeElems reads an array's integer elements; allowInner is true for
 // B+ tree / cluster inner nodes.
 func readNodeElems(data []byte, off uint64, allowInner bool) ([]uint64, error) {
+	return readNodeElemsPrefix(data, off, allowInner, 0, false)
+}
+
+// readNodeElemsPrefix reads up to limit elements (all elements when limit == 0)
+// from an integer array node. When strict is true and limit > 0, declaring more
+// than limit elements returns an error before any slice allocation.
+func readNodeElemsPrefix(data []byte, off uint64, allowInner bool, limit uint64, strict bool) ([]uint64, error) {
 	if off == 0 {
 		return nil, errors.New("null array reference")
 	}
@@ -297,16 +315,34 @@ func readNodeElems(data []byte, off uint64, allowInner bool) ([]uint64, error) {
 		if h.width == 0 {
 			// Guard against crafted zero-width bit arrays declaring huge sizes
 			// with zero payload bytes.
-			if uint64(h.size) > uint64(len(data)) {
-				return nil, fmt.Errorf("array at %#x: zero-width bit array size %d exceeds file size %d", off, h.size, len(data))
+			if uint64(h.size) > uint64(len(data)) || uint64(h.size) > maxZeroWidthBitsElems {
+				return nil, fmt.Errorf("array at %#x: zero-width bit array size %d exceeds limit", off, h.size)
 			}
-			return make([]uint64, h.size), nil
+			count := uint64(h.size)
+			if limit > 0 {
+				if strict && count > limit {
+					return nil, fmt.Errorf("array at %#x: size %d exceeds limit %d: %w", off, count, limit, errArrayLimitExceeded)
+				}
+				if count > limit {
+					count = limit
+				}
+			}
+			return make([]uint64, count), nil
 		}
 		if uint64(h.size) > uint64(len(payload))*8/uint64(h.width) {
 			return nil, fmt.Errorf("array at %#x: size %d exceeds payload capacity", off, h.size)
 		}
-		out := make([]uint64, 0, h.size)
-		for i := uint64(0); i < uint64(h.size); i++ {
+		count := uint64(h.size)
+		if limit > 0 {
+			if strict && count > limit {
+				return nil, fmt.Errorf("array at %#x: size %d exceeds limit %d: %w", off, count, limit, errArrayLimitExceeded)
+			}
+			if count > limit {
+				count = limit
+			}
+		}
+		out := make([]uint64, 0, count)
+		for i := uint64(0); i < count; i++ {
 			v, err := readBitsElem(payload, i, h.width)
 			if err != nil {
 				return nil, fmt.Errorf("array at %#x: %w", off, err)
@@ -322,8 +358,17 @@ func readNodeElems(data []byte, off uint64, allowInner bool) ([]uint64, error) {
 		if h.width == 0 || uint64(h.size) > uint64(len(payload))/uint64(h.width) {
 			return nil, fmt.Errorf("array at %#x: size %d exceeds payload capacity", off, h.size)
 		}
-		out := make([]uint64, 0, h.size)
-		for i := uint64(0); i < uint64(h.size); i++ {
+		count := uint64(h.size)
+		if limit > 0 {
+			if strict && count > limit {
+				return nil, fmt.Errorf("array at %#x: size %d exceeds limit %d: %w", off, count, limit, errArrayLimitExceeded)
+			}
+			if count > limit {
+				count = limit
+			}
+		}
+		out := make([]uint64, 0, count)
+		for i := uint64(0); i < count; i++ {
 			v, err := multiplyElemUint(payload, i, h.width)
 			if err != nil {
 				return nil, fmt.Errorf("array at %#x: %w", off, err)

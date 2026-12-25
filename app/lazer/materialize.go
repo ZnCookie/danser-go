@@ -1,6 +1,7 @@
 package lazer
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -51,11 +52,12 @@ var (
 // lockTarget serializes in-process materialization per target directory and
 // drops the map entry once the last waiter unlocks so the map stays bounded.
 func lockTarget(target string) func() {
+	key := sessionRegistryKey(target)
 	targetLocksMu.Lock()
-	entry := targetLocks[target]
+	entry := targetLocks[key]
 	if entry == nil {
 		entry = &targetLockEntry{}
-		targetLocks[target] = entry
+		targetLocks[key] = entry
 	}
 	entry.refs++
 	targetLocksMu.Unlock()
@@ -66,7 +68,7 @@ func lockTarget(target string) func() {
 		targetLocksMu.Lock()
 		entry.refs--
 		if entry.refs == 0 {
-			delete(targetLocks, target)
+			delete(targetLocks, key)
 		}
 		targetLocksMu.Unlock()
 	}
@@ -151,6 +153,7 @@ func prepareFiles(files []FileRef) ([]FileRef, error) {
 	seen := make(map[string]string, len(files))
 	filePaths := make(map[string]string, len(files))
 	dirPaths := make(map[string]string)
+	dirCanon := make(map[string]string)
 	out := make([]FileRef, 0, len(files))
 	for i, f := range files {
 		if _, err := SafeFileName(f.Filename); err != nil {
@@ -181,21 +184,35 @@ func prepareFiles(files []FileRef) ([]FileRef, error) {
 		if conflict, ok := dirPaths[normName]; ok {
 			return nil, fmt.Errorf("file[%d] %q conflicts with directory prefix of %q", i, f.Filename, conflict)
 		}
-		if slash := strings.IndexByte(normName, '/'); slash >= 0 {
-			for pos := slash; pos >= 0; {
-				prefix := normName[:pos]
-				if conflict, ok := filePaths[prefix]; ok {
+		canonFilename := f.Filename
+		if slash := strings.LastIndexByte(f.Filename, '/'); slash >= 0 {
+			segs := strings.Split(f.Filename[:slash], "/")
+			baseName := f.Filename[slash+1:]
+			prefixLow := ""
+			prefixCanon := ""
+			for idx, seg := range segs {
+				if idx > 0 {
+					prefixLow += "/"
+				}
+				prefixLow += strings.ToLower(seg)
+				if conflict, ok := filePaths[prefixLow]; ok {
 					return nil, fmt.Errorf("file[%d] %q conflicts with file %q", i, f.Filename, conflict)
 				}
-				if _, exists := dirPaths[prefix]; !exists {
-					dirPaths[prefix] = f.Filename
+				if _, exists := dirPaths[prefixLow]; !exists {
+					dirPaths[prefixLow] = f.Filename
 				}
-				next := strings.IndexByte(normName[pos+1:], '/')
-				if next < 0 {
-					break
+				if existing, ok := dirCanon[prefixLow]; ok {
+					prefixCanon = existing
+				} else {
+					if idx > 0 {
+						prefixCanon += "/" + seg
+					} else {
+						prefixCanon = seg
+					}
+					dirCanon[prefixLow] = prefixCanon
 				}
-				pos += 1 + next
 			}
+			canonFilename = prefixCanon + "/" + baseName
 		}
 		if prev, ok := seen[normName]; ok {
 			if prev != normHash {
@@ -204,8 +221,9 @@ func prepareFiles(files []FileRef) ([]FileRef, error) {
 			continue
 		}
 		seen[normName] = normHash
-		filePaths[normName] = f.Filename
+		filePaths[normName] = canonFilename
 		ref := f
+		ref.Filename = canonFilename
 		ref.Hash = normHash
 		ref.Exists = true
 		out = append(out, ref)
@@ -295,6 +313,17 @@ func materialize(cacheRoot, subDir, kind, key, sourceHash string, files []FileRe
 	defer releaseOp()
 
 	parent := filepath.Join(absRoot, subDir)
+	if rootParent := filepath.Dir(absRoot); rootParent != absRoot {
+		if err := checkRealDirIfExists(rootParent); err != nil {
+			return MaterializedCache{}, fmt.Errorf("unsafe cache ancestor: %w", err)
+		}
+	}
+	if err := checkRealDirIfExists(absRoot); err != nil {
+		return MaterializedCache{}, fmt.Errorf("unsafe cache root: %w", err)
+	}
+	if err := checkRealDirIfExists(parent); err != nil {
+		return MaterializedCache{}, fmt.Errorf("unsafe cache parent: %w", err)
+	}
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return MaterializedCache{}, fmt.Errorf("create cache parent %q: %w", parent, err)
 	}
@@ -339,11 +368,11 @@ func materialize(cacheRoot, subDir, kind, key, sourceHash string, files []FileRe
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return MaterializedCache{}, fmt.Errorf("create %q: %w", rel, err)
 		}
-		if err := linkOrCopy(f.Path, dst); err != nil {
+		wasLinked, err := linkOrCopy(f.Path, dst)
+		if err != nil {
 			return MaterializedCache{}, fmt.Errorf("materialize %q: %w", rel, err)
 		}
-		// count based on inode sharing where available
-		if sameFile(f.Path, dst) {
+		if wasLinked {
 			linked++
 		} else {
 			copied++
@@ -389,17 +418,17 @@ func shouldTryHardlink(goos string, mode os.FileMode) bool {
 	return true
 }
 
-func linkOrCopy(src, dst string) error {
+func linkOrCopy(src, dst string) (linked bool, err error) {
 	info, err := os.Lstat(src)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("source %q is not a regular file", src)
+		return false, fmt.Errorf("source %q is not a regular file", src)
 	}
 	if shouldTryHardlink(runtime.GOOS, info.Mode()) {
 		if err := linkFile(src, dst); err == nil {
-			return nil
+			return true, nil
 		}
 	}
 	// Cross-device, read-only Windows source, or permission failure: fall back
@@ -407,23 +436,23 @@ func linkOrCopy(src, dst string) error {
 	// FAT32/exFAT/NTFS/SMB mounts).
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer in.Close()
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
 		_ = os.Remove(dst)
-		return err
+		return false, err
 	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(dst)
-		return err
+		return false, err
 	}
-	return nil
+	return false, nil
 }
 
 func sameFile(a, b string) bool {
@@ -523,15 +552,11 @@ func validateCacheDir(target string, files []FileRef, want cacheMarker) (bool, e
 func commitDir(tmp, target string) error {
 	backup := ""
 	if _, err := os.Lstat(target); err == nil {
-		b, err := os.MkdirTemp(filepath.Dir(target), ".old-"+filepath.Base(target)+"-")
-		if err != nil {
-			return fmt.Errorf("create backup slot: %w", err)
+		var rnd [8]byte
+		if _, rErr := rand.Read(rnd[:]); rErr != nil {
+			return fmt.Errorf("generate backup name: %w", rErr)
 		}
-		if err := os.Remove(b); err != nil {
-			_ = os.RemoveAll(b)
-			return err
-		}
-		backup = b
+		backup = filepath.Join(filepath.Dir(target), ".old-"+filepath.Base(target)+"-"+hex.EncodeToString(rnd[:]))
 		if err := os.Rename(target, backup); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				// Another process already moved target aside; continue to commit tmp.

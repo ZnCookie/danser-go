@@ -251,3 +251,60 @@ func TestSessionCacheCleanupRaceWithMaterialize(t *testing.T) {
 		}
 	}
 }
+
+func TestNewSessionCacheEmptyDataDirAndSymlinkParent(t *testing.T) {
+	t.Run("empty dataDir never touches CWD", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpWD := t.TempDir()
+		if err := os.Chdir(tmpWD); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		s1 := NewSessionCache("")
+		s2 := NewSessionCacheAt("   ", filepath.Join(tmpWD, "lazer-cache", "session-abc"))
+		if s1.Root() != "" || s2.Root() != "" {
+			t.Fatalf("expected empty roots for blank dataDir, got %q and %q", s1.Root(), s2.Root())
+		}
+		if err := s1.Cleanup(); err != nil {
+			t.Fatalf("empty session Cleanup: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(tmpWD, "lazer-cache")); !os.IsNotExist(err) {
+			t.Fatalf("lazer-cache created in CWD: err=%v", err)
+		}
+	})
+
+	t.Run("symlinked lazer-cache parent rejected by Materialize and Cleanup", func(t *testing.T) {
+		dataDir := t.TempDir()
+		outside := t.TempDir()
+		cacheRoot := CacheRoot(dataDir)
+		s := NewSessionCache(dataDir)
+
+		if err := os.Symlink(outside, cacheRoot); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		outsideSession := filepath.Join(outside, filepath.Base(s.Root()))
+		if err := os.MkdirAll(outsideSession, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(outsideSession, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		srcRoot := t.TempDir()
+		f := makeSourceFile(t, srcRoot, "song.osu", "osu content")
+		if _, err := MaterializeBeatmapSet(s.Root(), testSet([]FileRef{f})); err == nil {
+			t.Fatal("MaterializeBeatmapSet succeeded through symlinked lazer-cache parent")
+		}
+		if err := s.Cleanup(); err == nil {
+			t.Fatal("Cleanup succeeded through symlinked lazer-cache parent")
+		}
+		if _, err := os.Stat(sentinel); err != nil {
+			t.Fatalf("Cleanup deleted outside sentinel file: %v", err)
+		}
+	})
+}

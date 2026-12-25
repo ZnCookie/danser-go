@@ -149,6 +149,9 @@ func (s *Store) scoresWithOptions(osuOnly, includeDeleted, parseReplays bool) ([
 			if bmRef, err := r.Link("BeatmapInfo"); err == nil {
 				if br, err := s.row("class_Beatmap", bmRef); err == nil {
 					sc.BeatmapHash, _ = br.String("Hash")
+					if sc.BeatmapHash == "" {
+						sc.BeatmapHash, _ = br.String("MD5Hash")
+					}
 				}
 			}
 		}

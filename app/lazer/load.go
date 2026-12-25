@@ -144,7 +144,22 @@ func loadBeatmapWithCache(cacheRoot string, bm Beatmap, matCache map[string]Mate
 	}
 
 	applyLazerBeatmapMetadata(bMap, bm)
+	remapMaterializedAssetPath(&bMap.Audio, mat.Files)
+	remapMaterializedAssetPath(&bMap.Bg, mat.Files)
 	return bMap, nil
+}
+
+func remapMaterializedAssetPath(field *string, matFiles []string) {
+	norm := normalizeRelPath(*field)
+	if norm == "" {
+		return
+	}
+	for _, f := range matFiles {
+		if strings.EqualFold(normalizeRelPath(f), norm) {
+			*field = f
+			return
+		}
+	}
 }
 
 // LoadBeatmapSummary parses an osu!standard beatmap's header/timing points
@@ -178,7 +193,7 @@ func LoadBeatmapSummary(cacheRoot string, bm Beatmap) (*beatmap.BeatMap, error) 
 	if bm.OSU.Path == "" {
 		return nil, fmt.Errorf("beatmap %q has empty .osu source path", bm.DifficultyName)
 	}
-	if info, err := os.Stat(bm.OSU.Path); err != nil || !info.Mode().IsRegular() {
+	if info, err := os.Lstat(bm.OSU.Path); err != nil || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("source .osu %q unavailable: %v", osuRel, err)
 	}
 
@@ -244,10 +259,10 @@ func applyLazerBeatmapMetadata(bMap *beatmap.BeatMap, bm Beatmap) {
 	if bm.SetOnlineID > 0 {
 		bMap.SetID = bm.SetOnlineID
 	}
-	if bm.Audio.Filename != "" && (bMap.Audio == "" || strings.EqualFold(normalizeRelPath(bMap.Audio), bm.Audio.Filename)) {
+	if bm.Audio.Filename != "" && (bMap.Audio == "" || strings.EqualFold(normalizeRelPath(bMap.Audio), normalizeRelPath(bm.Audio.Filename))) {
 		bMap.Audio = bm.Audio.Filename
 	}
-	if bm.Background.Filename != "" && (bMap.Bg == "" || strings.EqualFold(normalizeRelPath(bMap.Bg), bm.Background.Filename)) {
+	if bm.Background.Filename != "" && (bMap.Bg == "" || strings.EqualFold(normalizeRelPath(bMap.Bg), normalizeRelPath(bm.Background.Filename))) {
 		bMap.Bg = bm.Background.Filename
 	}
 }

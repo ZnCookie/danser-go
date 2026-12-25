@@ -54,6 +54,18 @@ type Beatmap struct {
 
 // BeatmapSets returns all BeatmapSet rows, optionally including soft-deleted ones.
 func (s *Store) BeatmapSets(includeDeleted bool) ([]BeatmapSet, error) {
+	return s.beatmapSets(false, includeDeleted)
+}
+
+// OsuBeatmapSets returns only sets containing at least one osu!standard beatmap
+// (non-hidden when includeDeleted is false). Non-osu sets skip resolving/statting
+// their Files list. This matches the beatmaps usable by danser-go's osu!standard
+// visualisation.
+func (s *Store) OsuBeatmapSets(includeDeleted bool) ([]BeatmapSet, error) {
+	return s.beatmapSets(true, includeDeleted)
+}
+
+func (s *Store) beatmapSets(osuOnly, includeDeleted bool) ([]BeatmapSet, error) {
 	t, err := s.table("class_BeatmapSet")
 	if err != nil {
 		return nil, err
@@ -71,18 +83,9 @@ func (s *Store) BeatmapSets(includeDeleted bool) ([]BeatmapSet, error) {
 		if deleted && !includeDeleted {
 			continue
 		}
-		id, _ := r.String("ID")
-		hash, _ := r.String("Hash")
-		onlineID, _ := r.Int64("OnlineID")
-		added, _, _ := r.Timestamp("DateAdded")
-
 		bmRefs, err := beatmapSetRefs(r)
 		if err != nil {
 			return nil, fmt.Errorf("BeatmapSet[%d] Beatmaps: %w", i, err)
-		}
-		files, err := s.usageList(r, "Files")
-		if err != nil {
-			return nil, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
 		}
 		osuCount := 0
 		if beatmapsT := s.db.Table("class_Beatmap"); beatmapsT != nil {
@@ -95,6 +98,17 @@ func (s *Store) BeatmapSets(includeDeleted bool) ([]BeatmapSet, error) {
 					osuCount++
 				}
 			}
+		}
+		if osuOnly && osuCount == 0 {
+			continue
+		}
+		id, _ := r.String("ID")
+		hash, _ := r.String("Hash")
+		onlineID, _ := r.Int64("OnlineID")
+		added, _, _ := r.Timestamp("DateAdded")
+		files, err := s.usageList(r, "Files")
+		if err != nil {
+			return nil, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
 		}
 		result = append(result, BeatmapSet{
 			ID:              id,
@@ -109,23 +123,6 @@ func (s *Store) BeatmapSets(includeDeleted bool) ([]BeatmapSet, error) {
 		})
 	}
 	return result, nil
-}
-
-// OsuBeatmapSets returns only sets containing at least one osu!standard beatmap
-// (non-hidden when includeDeleted is false). This matches the beatmaps usable
-// by danser-go's osu!standard visualisation.
-func (s *Store) OsuBeatmapSets(includeDeleted bool) ([]BeatmapSet, error) {
-	all, err := s.BeatmapSets(includeDeleted)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]BeatmapSet, 0, len(all))
-	for _, set := range all {
-		if set.HasOsuBeatmap {
-			out = append(out, set)
-		}
-	}
-	return out, nil
 }
 
 func (s *Store) rulesetShortName(row realm.Row) string {
@@ -529,6 +526,7 @@ func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 // case-insensitive). File references are resolved only for the matched set.
 // It returns (nil, nil) when no matching beatmap is found.
 func (s *Store) FindBeatmap(osuOnly bool, md5 string, onlineID int64) (*Beatmap, error) {
+	md5 = strings.TrimSpace(md5)
 	if onlineID <= 0 && md5 == "" {
 		return nil, nil
 	}

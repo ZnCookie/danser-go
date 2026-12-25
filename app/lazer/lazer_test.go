@@ -720,3 +720,31 @@ func TestParseReplayInfoOversized(t *testing.T) {
 		t.Fatal("expected error for oversized replay file")
 	}
 }
+
+func TestFindByNameNormalizesLeadingSpaces(t *testing.T) {
+	files := []FileRef{{Filename: " audio.mp3", Hash: sha256HexOf("a"), Path: "/x"}}
+	if got, ok := findByName(files, "audio.mp3"); !ok || got.Filename != " audio.mp3" {
+		t.Fatalf("findByName(leading space) = (%+v, %v), want match", got, ok)
+	}
+}
+
+func TestLoadBeatmapSummaryRejectsSymlinkOSU(t *testing.T) {
+	dir := t.TempDir()
+	realOSU := filepath.Join(dir, "real.osu")
+	if err := os.WriteFile(realOSU, []byte("osu file format v14\n[General]\nMode: 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkOSU := filepath.Join(dir, "link.osu")
+	if err := os.Symlink(realOSU, linkOSU); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	bm := Beatmap{
+		SetID:        "set-sym",
+		SetHash:      sha256HexOf("set-sym"),
+		RulesetShort: "osu",
+		OSU:          FileRef{Filename: "link.osu", Path: linkOSU},
+	}
+	if _, err := LoadBeatmapSummary(t.TempDir(), bm); err == nil {
+		t.Fatal("expected LoadBeatmapSummary to reject symlinked .osu")
+	}
+}

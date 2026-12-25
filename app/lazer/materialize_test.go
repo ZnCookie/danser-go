@@ -79,8 +79,15 @@ func TestMaterializeBeatmapSet(t *testing.T) {
 			t.Fatalf("content of %q = %q, want %q", name, got, want)
 		}
 	}
-	if res.Linked != 3 || res.Copied != 0 {
-		t.Fatalf("expected 3 hardlinks, got linked=%d copied=%d", res.Linked, res.Copied)
+	if res.Linked+res.Copied != 3 {
+		t.Fatalf("expected 3 materialized files, got linked=%d copied=%d", res.Linked, res.Copied)
+	}
+	probeDst := filepath.Join(t.TempDir(), "probe-link")
+	if err := os.Link(f1.Path, probeDst); err == nil {
+		_ = os.Remove(probeDst)
+		if res.Linked != 3 || res.Copied != 0 {
+			t.Fatalf("expected 3 hardlinks, got linked=%d copied=%d", res.Linked, res.Copied)
+		}
 	}
 	marker, err := readMarker(filepath.Join(res.Root, cacheMarkerName))
 	if err != nil {
@@ -731,5 +738,37 @@ func TestMaterializeSkinMissingOptionalAndAllMissing(t *testing.T) {
 	}
 	if _, err := MaterializeSkin(cacheRoot, allMissing); err == nil || !strings.Contains(err.Error(), "no available files") {
 		t.Fatalf("expected all-missing skin error, got %v", err)
+	}
+}
+
+func TestMaterializeSubdirCaseCanonicalization(t *testing.T) {
+	srcRoot := t.TempDir()
+	cacheRoot := t.TempDir()
+	osu := makeSourceFile(t, srcRoot, "song.osu", "osu")
+	a := makeSourceFile(t, srcRoot, "SB/a.png", "a")
+	b := makeSourceFile(t, srcRoot, "sb/b.png", "b")
+
+	res, err := MaterializeBeatmapSet(cacheRoot, BeatmapSet{
+		ID:    "case-dirs",
+		Hash:  sha256HexOf("case-dirs"),
+		Files: []FileRef{osu, a, b},
+	})
+	if err != nil {
+		t.Fatalf("MaterializeBeatmapSet: %v", err)
+	}
+	for _, want := range []string{"SB/a.png", "SB/b.png"} {
+		found := false
+		for _, got := range res.Files {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("canonical file %q missing from res.Files=%v", want, res.Files)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(res.Root, "SB", "b.png")); err != nil {
+		t.Fatalf("SB/b.png not materialized under canonical dir: %v", err)
 	}
 }

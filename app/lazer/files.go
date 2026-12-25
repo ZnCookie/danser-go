@@ -149,7 +149,7 @@ func (s *Store) resolveUsage(row realm.Row, statFiles bool) (FileRef, error) {
 }
 
 // usageList reads a list of RealmNamedFileUsage links from a row.
-// Embedded-object lists store 0-based row indices directly.
+// Lists store Realm ObjKeys resolved via RowByKey.
 func (s *Store) usageList(row realm.Row, col string) ([]FileRef, error) {
 	return s.usageListWithStat(row, col, true)
 }
@@ -246,12 +246,12 @@ func findByName(files []FileRef, name string) (FileRef, bool) {
 		return FileRef{}, false
 	}
 	for _, f := range files {
-		if f.Filename == norm {
+		if normalizeRelPath(f.Filename) == norm {
 			return f, true
 		}
 	}
 	for _, f := range files {
-		if strings.EqualFold(f.Filename, norm) {
+		if strings.EqualFold(normalizeRelPath(f.Filename), norm) {
 			return f, true
 		}
 	}
