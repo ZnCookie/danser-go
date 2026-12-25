@@ -152,6 +152,9 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 			t.Errorf("zhCLI missing translation for %q", key)
 		}
 	}
+	if got := T("Accuracy"); got != "准确度" || got != SettingLabel("Accuracy") {
+		t.Errorf("zh Accuracy mismatch: T=%q SettingLabel=%q, want 准确度", got, SettingLabel("Accuracy"))
+	}
 	if got := SettingLabel("osu!lazer database file"); got == "osu!lazer database file" {
 		t.Error("zhSettingsLabels missing osu!lazer database file")
 	}
