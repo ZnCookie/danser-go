@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"log"
 	"runtime"
@@ -411,18 +412,40 @@ func (l *launcher) applyBeatmapSource(loadErr error) {
 	if launcherConfig.ShowLazerMaps && loadErr == nil && l.lazerBeatmaps != nil {
 		l.beatmaps = l.lazerBeatmaps
 		l.bld.lazerRealm = l.lazerMapsRealm
-	} else {
-		if launcherConfig.ShowLazerMaps {
+		return
+	}
+
+	// Lazer is enabled but could not be presented. Every fallback shows the
+	// Stable list for this session and clears the builder realm. Whether the
+	// persisted toggle is also turned off depends on why Lazer is unavailable:
+	// an empty/unconfigured realm path makes enabling Lazer meaningless, so the
+	// choice is turned off and saved; a configured realm that only failed to
+	// load this time (busy/locked realm, transient I/O, parse error, or a nil
+	// result without an error) must keep the user's checked preference and
+	// must not persist ShowLazerMaps=false, so a restart or a manual retry does
+	// not silently disable Lazer maps.
+	if launcherConfig.ShowLazerMaps {
+		notConfigured := errors.Is(loadErr, errLazerRealmNotConfigured) ||
+			strings.TrimSpace(l.currentLazerRealmPath()) == ""
+
+		if notConfigured {
 			launcherConfig.ShowLazerMaps = false
 			saveLauncherConfig()
 			if loadErr != nil {
 				l.lazerMapsErr = loadErr
 			}
+		} else if loadErr != nil {
+			// Configured but this load failed: preserve the toggle and its
+			// persisted state, and surface the error for the launcher UI.
+			l.lazerMapsErr = loadErr
 		}
-
-		l.beatmaps = l.stableBeatmaps
-		l.bld.lazerRealm = ""
+		// When loadErr is nil, l.lazerBeatmaps is unexpectedly nil with no
+		// reported error; keep any existing lazerMapsErr rather than fabricating
+		// or clearing one, and still fall back to Stable below.
 	}
+
+	l.beatmaps = l.stableBeatmaps
+	l.bld.lazerRealm = ""
 }
 
 // reconcileSelectedMap keeps the current selection when its MD5 is present in

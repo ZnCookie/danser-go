@@ -148,6 +148,10 @@ func TestBuildLazerBeatmapsErrors(t *testing.T) {
 func TestApplyBeatmapSourceFallsBackOnError(t *testing.T) {
 	isolateLauncherConfig(t)
 
+	// Establish a known persisted toggle so a stale launcher.json left by
+	// earlier tests in the shared temp config dir cannot affect file assertions.
+	seedPersistedShowLazerMaps(t, true)
+
 	stable := beatmap.NewBeatMap()
 	stable.MD5 = "stable"
 	lazer := beatmap.NewBeatMap()
@@ -164,6 +168,7 @@ func TestApplyBeatmapSourceFallsBackOnError(t *testing.T) {
 		lazerBeatmaps:  []*beatmap.BeatMap{lazer},
 		lazerMapsRealm: realmPath,
 	}
+	l.currentConfig = cfg
 	launcherConfig.CurrentMode = Replay
 	l.bld.setMap(stable)
 
@@ -184,8 +189,15 @@ func TestApplyBeatmapSourceFallsBackOnError(t *testing.T) {
 	launcherConfig.ShowLazerMaps = true
 	l.applyBeatmapSource(errors.New("boom"))
 	l.reconcileSelectedMap()
-	if launcherConfig.ShowLazerMaps {
-		t.Error("ShowLazerMaps should be disabled after failed load")
+
+	// A configured realm with a transient load failure preserves the user's
+	// Lazer toggle in memory and on disk; it only falls back to Stable for the
+	// session and surfaces the error so the user can retry via the toggle.
+	if !launcherConfig.ShowLazerMaps {
+		t.Error("ShowLazerMaps should remain enabled after a transient configured-realm load failure")
+	}
+	if got := persistedShowLazerMaps(t); !got {
+		t.Error("launcher.json ShowLazerMaps was persisted as false; transient failure must not disable the toggle")
 	}
 	if l.beatmaps[0] != stable || l.lazerMapsErr == nil || !strings.Contains(l.lazerMapsErr.Error(), "boom") {
 		t.Errorf("fallback failed: beatmaps=%v err=%v", l.beatmaps, l.lazerMapsErr)

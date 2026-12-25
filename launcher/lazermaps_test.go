@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -285,6 +287,159 @@ func TestSwitchBeatmapSourceCachedAndEmptyRealm(t *testing.T) {
 	}
 }
 
+// persistedShowLazerMaps reads ShowLazerMaps from the launcher.json written by
+// saveLauncherConfig inside the isolated test config directory.
+func persistedShowLazerMaps(t *testing.T) bool {
+	t.Helper()
+
+	data, err := os.ReadFile(filepath.Join(env.ConfigDir(), "launcher.json"))
+	if err != nil {
+		t.Fatalf("read launcher.json: %v", err)
+	}
+
+	var persisted struct {
+		ShowLazerMaps bool `json:"ShowLazerMaps"`
+	}
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatalf("parse launcher.json: %v\n%s", err, data)
+	}
+
+	return persisted.ShowLazerMaps
+}
+
+// seedPersistedShowLazerMaps sets the isolated toggle and writes launcher.json
+// so tests can assert whether a later applyBeatmapSource call rewrote it.
+func seedPersistedShowLazerMaps(t *testing.T, show bool) {
+	t.Helper()
+
+	launcherConfig.ShowLazerMaps = show
+	saveLauncherConfig()
+
+	if got := persistedShowLazerMaps(t); got != show {
+		t.Fatalf("seed launcher.json ShowLazerMaps = %v, want %v", got, show)
+	}
+}
+
+func TestApplyBeatmapSourceTransientErrorPreservesLazerToggle(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	realmPath := filepath.Join(t.TempDir(), "client.realm")
+	cfg := settings.NewConfigFile()
+	cfg.General.OsuLazerRealmPath = realmPath
+	if got := cfg.General.GetLazerRealmPath(); got != realmPath {
+		t.Fatalf("resolved realm path = %q, want absolute %q", got, realmPath)
+	}
+
+	l, stable, _ := newTestLauncherWithSources(realmPath)
+	l.currentConfig = cfg
+	seedPersistedShowLazerMaps(t, true)
+
+	// A previously successful Lazer load publishes the Lazer list and realm.
+	l.applyBeatmapSource(nil)
+	if len(l.beatmaps) != 1 || l.bld.lazerRealm != realmPath {
+		t.Fatalf("successful setup did not activate Lazer: beatmaps=%v realm=%q", l.beatmaps, l.bld.lazerRealm)
+	}
+
+	// A configured realm that fails to load this time (locked by another
+	// process, transient I/O, parse error, etc.) is not the unconfigured case.
+	transientErr := errors.New("realm is temporarily locked by another process")
+	if errors.Is(transientErr, errLazerRealmNotConfigured) {
+		t.Fatal("sanity: transient error must not match errLazerRealmNotConfigured")
+	}
+
+	// Mirror the load-failure callback: callers clear the loaded index before
+	// committing the failed result. applyBeatmapSource records the error.
+	l.clearLazerBeatmaps()
+	l.applyBeatmapSource(transientErr)
+
+	if !launcherConfig.ShowLazerMaps {
+		t.Error("ShowLazerMaps was turned off for a transient configured-realm failure; want it preserved")
+	}
+	if got := persistedShowLazerMaps(t); !got {
+		t.Error("launcher.json ShowLazerMaps was persisted as false; a transient failure must not disable the toggle")
+	}
+	if len(l.beatmaps) != 1 || l.beatmaps[0] != stable {
+		t.Errorf("beatmaps = %v, want stable fallback [%v]", l.beatmaps, stable)
+	}
+	if l.bld.lazerRealm != "" {
+		t.Errorf("bld.lazerRealm = %q, want empty after fallback", l.bld.lazerRealm)
+	}
+	if l.lazerMapsErr == nil || !errors.Is(l.lazerMapsErr, transientErr) {
+		t.Errorf("lazerMapsErr = %v, want transient error %v", l.lazerMapsErr, transientErr)
+	}
+}
+
+func TestApplyBeatmapSourceNilResultConfiguredPreservesToggle(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	realmPath := filepath.Join(t.TempDir(), "client.realm")
+	cfg := settings.NewConfigFile()
+	cfg.General.OsuLazerRealmPath = realmPath
+
+	l, stable, _ := newTestLauncherWithSources(realmPath)
+	l.currentConfig = cfg
+	seedPersistedShowLazerMaps(t, true)
+
+	// An anomalous commit with no error but also no loaded Lazer index must not
+	// persist ShowLazerMaps=false while a realm path is configured.
+	l.clearLazerBeatmaps()
+	l.applyBeatmapSource(nil)
+
+	if !launcherConfig.ShowLazerMaps {
+		t.Error("ShowLazerMaps was turned off for a nil Lazer result with a configured path; want it preserved")
+	}
+	if got := persistedShowLazerMaps(t); !got {
+		t.Error("launcher.json ShowLazerMaps was persisted as false; a nil result must not disable the toggle")
+	}
+	if len(l.beatmaps) != 1 || l.beatmaps[0] != stable {
+		t.Errorf("beatmaps = %v, want stable fallback [%v]", l.beatmaps, stable)
+	}
+	if l.bld.lazerRealm != "" {
+		t.Errorf("bld.lazerRealm = %q, want empty after fallback", l.bld.lazerRealm)
+	}
+}
+
+func TestApplyBeatmapSourceNotConfiguredDisablesAndPersists(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	realmPath := filepath.Join(t.TempDir(), "client.realm")
+	cfg := settings.NewConfigFile()
+	cfg.General.OsuLazerRealmPath = realmPath
+
+	l, stable, _ := newTestLauncherWithSources(realmPath)
+	l.currentConfig = cfg
+	seedPersistedShowLazerMaps(t, true)
+
+	// localizedError is a comparable value type without an Is/Unwrap method, so
+	// errors.Is falls back to the interface == comparison and must match.
+	if !errors.Is(errLazerRealmNotConfigured, errLazerRealmNotConfigured) {
+		t.Fatal("errors.Is must match errLazerRealmNotConfigured for the comparable localizedError value")
+	}
+
+	// No realm path configured: switchBeatmapSource passes the sentinel after
+	// clearing the index. Enabling Lazer with an empty path is meaningless, so
+	// the toggle is turned off and persisted.
+	cfg.General.OsuLazerRealmPath = ""
+	l.clearLazerBeatmaps()
+	l.applyBeatmapSource(errLazerRealmNotConfigured)
+
+	if launcherConfig.ShowLazerMaps {
+		t.Error("ShowLazerMaps should be turned off when the realm path is not configured")
+	}
+	if got := persistedShowLazerMaps(t); got {
+		t.Error("launcher.json ShowLazerMaps should be persisted as false for an unconfigured realm path")
+	}
+	if len(l.beatmaps) != 1 || l.beatmaps[0] != stable {
+		t.Errorf("beatmaps = %v, want stable fallback [%v]", l.beatmaps, stable)
+	}
+	if l.bld.lazerRealm != "" {
+		t.Errorf("bld.lazerRealm = %q, want empty after fallback", l.bld.lazerRealm)
+	}
+	if l.lazerMapsErr == nil || !errors.Is(l.lazerMapsErr, errLazerRealmNotConfigured) {
+		t.Errorf("lazerMapsErr = %v, want errLazerRealmNotConfigured", l.lazerMapsErr)
+	}
+}
+
 func TestWithEnvOverride(t *testing.T) {
 	base := []string{"PATH=/usr/bin", "HOME=/tmp/home"}
 	added := withEnvOverride(base, lazer.EnvSessionCacheDir, "/tmp/sess1")
@@ -498,6 +653,7 @@ func TestZeroMaterializationAndOnDemandSingleSet(t *testing.T) {
 		{name: "DifficultyName", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"Easy", "Hard"})},
 		{name: "MD5Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"md5-alpha", "md5-beta"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{osu1Hash, osu2Hash})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: rb.bits(32, []uint64{1001, 1002})},
 		{name: "Hidden", typ: realm.TypeBool, leafRef: rb.bits(1, []uint64{0, 0})},
 		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: rb.bits(16, []uint64{1, 1})},
 		{name: "Metadata", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: rb.bits(16, []uint64{1, 2})},
@@ -509,6 +665,7 @@ func TestZeroMaterializationAndOnDemandSingleSet(t *testing.T) {
 	rb.addTable("class_BeatmapSet", 2, []testSynthCol{
 		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"set-1", "set-2"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{set1Hash, set2Hash})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: rb.bits(32, []uint64{500, 600})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: rb.bits(1, []uint64{0, 0})},
 		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: rb.bits(32, []uint64{set1Files, set2Files})},
 		{name: "Beatmaps", typ: realm.TypeLink, attr: realm.AttrList, leafRef: rb.bits(32, []uint64{set1Maps, set2Maps})},
@@ -709,6 +866,7 @@ func buildTestTwoSetRealm(t *testing.T) (realmPath string) {
 		{name: "DifficultyName", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"Easy", "Hard"})},
 		{name: "MD5Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"md5-alpha", "md5-beta"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{osu1Hash, osu2Hash})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: rb.bits(32, []uint64{1001, 1002})},
 		{name: "Hidden", typ: realm.TypeBool, leafRef: rb.bits(1, []uint64{0, 0})},
 		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: rb.bits(16, []uint64{1, 1})},
 		{name: "Metadata", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: rb.bits(16, []uint64{1, 2})},
@@ -720,6 +878,7 @@ func buildTestTwoSetRealm(t *testing.T) (realmPath string) {
 	rb.addTable("class_BeatmapSet", 2, []testSynthCol{
 		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"set-1", "set-2"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{set1Hash, set2Hash})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: rb.bits(32, []uint64{500, 600})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: rb.bits(1, []uint64{0, 0})},
 		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: rb.bits(32, []uint64{set1Files, set2Files})},
 		{name: "Beatmaps", typ: realm.TypeLink, attr: realm.AttrList, leafRef: rb.bits(32, []uint64{set1Maps, set2Maps})},
