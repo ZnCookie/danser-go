@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -169,7 +170,20 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 		if beatMap.Bg == "" {
 			err = os.ErrNotExist
 		} else {
-			image, err = texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.Bg))
+			bgPath := ""
+			if resolved, rErr := beatMap.GetRelatedFile(beatMap.Bg); rErr == nil {
+				bgPath = resolved
+			} else {
+				candidate := beatMap.GetPath(beatMap.Bg)
+				if rel, relErr := filepath.Rel(beatMap.GetPath(""), candidate); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					bgPath = candidate
+				}
+			}
+			if bgPath == "" {
+				err = os.ErrNotExist
+			} else {
+				image, err = texture.NewPixmapFileString(bgPath)
+			}
 		}
 
 		if err != nil && loadDefault {

@@ -103,7 +103,7 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 	}()
 
 	files := []string{
-		filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.File),
+		beatMap.GetPath(beatMap.File),
 	}
 
 	if fPath, err := beatMap.GetRelatedFile(files2.FixName(fmt.Sprintf("%s - %s (%s).osb", beatMap.Artist, beatMap.Name, beatMap.Creator))); err == nil {

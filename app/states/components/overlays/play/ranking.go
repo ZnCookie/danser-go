@@ -207,7 +207,20 @@ func NewRankingPanel(cursor *graphics.Cursor, ruleset *osu.OsuRuleSet, hitError 
 		if bMap.Bg == "" {
 			err = os.ErrNotExist
 		} else {
-			image, err = texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), bMap.Dir, bMap.Bg))
+			bgPath := ""
+			if resolved, rErr := bMap.GetRelatedFile(bMap.Bg); rErr == nil {
+				bgPath = resolved
+			} else {
+				candidate := bMap.GetPath(bMap.Bg)
+				if rel, relErr := filepath.Rel(bMap.GetPath(""), candidate); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					bgPath = candidate
+				}
+			}
+			if bgPath == "" {
+				err = os.ErrNotExist
+			} else {
+				image, err = texture.NewPixmapFileString(bgPath)
+			}
 		}
 
 		if err != nil {

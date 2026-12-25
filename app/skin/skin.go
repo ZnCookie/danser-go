@@ -12,6 +12,7 @@ import (
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/assets"
 	"github.com/wieku/danser-go/framework/bass"
+	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/graphics/font"
@@ -41,6 +42,66 @@ const (
 )
 
 const defaultName = "default"
+
+// ValidateLazerSkinID checks that a "lazer:<ID>" skin identifier is a safe
+// single path segment matching the materialization cache key rules.
+func ValidateLazerSkinID(id string) error {
+	if id == "" || len(id) > 128 {
+		return fmt.Errorf("invalid lazer skin ID %q", id)
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return fmt.Errorf("invalid lazer skin ID %q", id)
+		}
+	}
+	return nil
+}
+
+var (
+	lazerSkinsDirMu sync.RWMutex
+	lazerSkinsDir   string
+)
+
+// SetLazerSkinsDir overrides the directory searched for materialized
+// "lazer:<ID>" skins (such as a per-session cache directory). Passing an empty
+// string restores the default <dataDir>/lazer-cache/skins path.
+func SetLazerSkinsDir(dir string) {
+	lazerSkinsDirMu.Lock()
+	lazerSkinsDir = strings.TrimSpace(dir)
+	lazerSkinsDirMu.Unlock()
+}
+
+func getLazerSkinsDir() string {
+	lazerSkinsDirMu.RLock()
+	dir := lazerSkinsDir
+	lazerSkinsDirMu.RUnlock()
+	if dir != "" {
+		return dir
+	}
+	return filepath.Join(env.DataDir(), "lazer-cache", "skins")
+}
+
+// ResolveLazerSkinDir maps a "lazer:<ID>" skin name to its materialized cache
+// directory. It returns ("", false) for stable names or invalid IDs.
+func ResolveLazerSkinDir(name string) (string, bool) {
+	if !strings.HasPrefix(name, settings.LazerSkinPrefix) {
+		return "", false
+	}
+
+	id := strings.TrimPrefix(name, settings.LazerSkinPrefix)
+	if err := ValidateLazerSkinID(id); err != nil {
+		return "", false
+	}
+
+	return filepath.Join(getLazerSkinsDir(), strings.ToLower(id)), true
+}
+
+func resolveSkinDir(name string) string {
+	if dir, ok := ResolveLazerSkinDir(name); ok {
+		return dir
+	}
+	return filepath.Join(settings.General.GetSkinsDir(), name)
+}
 
 var fontLock = &sync.Mutex{}
 var soundLock = &sync.Mutex{}
@@ -94,7 +155,7 @@ func checkInit() {
 		log.Println("SkinManager: Loading fallback skin:", FallbackSkin)
 
 		var err error
-		fallbackPathCache, err = files.NewFileMap(filepath.Join(settings.General.GetSkinsDir(), FallbackSkin))
+		fallbackPathCache, err = files.NewFileMap(resolveSkinDir(FallbackSkin))
 
 		if err != nil {
 			log.Println("SkinManager:", FallbackSkin, "does not exist, falling back to default...")
@@ -117,7 +178,7 @@ func tryLoadSkin(name, fallbackName string) {
 	log.Println("SkinManager: Loading skin:", name)
 
 	var err error
-	skinPathCache, err = files.NewFileMap(filepath.Join(settings.General.GetSkinsDir(), name))
+	skinPathCache, err = files.NewFileMap(resolveSkinDir(name))
 
 	if err != nil {
 		log.Println(fmt.Sprintf("SkinManager: %s does not exist, falling back to %s...", name, fallbackName))

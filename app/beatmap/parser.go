@@ -151,7 +151,11 @@ var bufferPool = &sync.Pool{
 }
 
 func ParseBeatMap(beatMap *BeatMap) error {
-	file, err := os.Open(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.File))
+	return ParseBeatMapFromPath(beatMap, beatMap.GetPath(beatMap.File))
+}
+
+func ParseBeatMapFromPath(beatMap *BeatMap, path string) error {
+	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
@@ -203,7 +207,7 @@ func ParseBeatMap(beatMap *BeatMap) error {
 				counter++
 			}
 		case "HitObjects":
-			if arr := tokenize(line, ","); arr != nil {
+			if arr := tokenize(line, ","); len(arr) > 3 {
 				var time string
 
 				objTypeI, _ := strconv.Atoi(arr[3])
@@ -211,19 +215,23 @@ func ParseBeatMap(beatMap *BeatMap) error {
 				if (objType & objects.CIRCLE) > 0 {
 					beatMap.Circles++
 					time = arr[2]
-				} else if (objType & objects.SPINNER) > 0 {
+				} else if (objType&objects.SPINNER) > 0 && len(arr) > 5 {
 					beatMap.Spinners++
 					time = arr[5]
 				} else if (objType & objects.SLIDER) > 0 {
 					beatMap.Sliders++
 					time = arr[2]
-				} else if (objType & objects.LONGNOTE) > 0 {
+				} else if (objType&objects.LONGNOTE) > 0 && len(arr) > 5 {
 					beatMap.Sliders++
 					time = strings.Split(arr[5], ":")[0]
 				}
-				timeI, _ := strconv.Atoi(time)
+				// Newer .osu formats (e.g. v128) allow fractional object times;
+				// truncating towards zero keeps the previous integer millisecond semantics.
+				timeF, _ := strconv.ParseFloat(time, 64)
+				if timeF > 0 && timeF < float64(math.MaxInt) {
+					beatMap.Length = max(beatMap.Length, int(timeF))
+				}
 
-				beatMap.Length = max(beatMap.Length, timeI)
 			}
 		}
 	}
@@ -261,7 +269,7 @@ func ParseTimingPointsAndPauses(beatMap *BeatMap) {
 		return
 	}
 
-	file, err := os.Open(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.File))
+	file, err := os.Open(beatMap.GetPath(beatMap.File))
 	if err != nil {
 		panic(err)
 	}
@@ -302,7 +310,7 @@ func ParseTimingPointsAndPauses(beatMap *BeatMap) {
 }
 
 func ParseObjects(beatMap *BeatMap, diffCalcOnly, parseColors bool) {
-	file, err := os.Open(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.File))
+	file, err := os.Open(beatMap.GetPath(beatMap.File))
 	if err != nil {
 		panic(err)
 	}
@@ -344,7 +352,7 @@ func ParseObjects(beatMap *BeatMap, diffCalcOnly, parseColors bool) {
 				}
 			}
 		case "HitObjects":
-			if arr := tokenize(line, ","); arr != nil {
+			if arr := tokenize(line, ","); len(arr) > 3 {
 				parseHitObjects(arr, beatMap)
 			}
 		}
