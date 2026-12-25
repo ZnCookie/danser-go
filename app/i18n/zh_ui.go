@@ -32,7 +32,6 @@ var zhUI = map[string]string{
 	"Beatmap":                                                          "谱面",
 	"Player":                                                           "玩家",
 	"Accuracy":                                                         "准确度",
-	"Replay parse failed":                                              "回放解析失败",
 	"No local replay file for this score":                              "该成绩没有本地回放文件",
 	"The beatmap for this Lazer replay is not available":               "找不到该 Lazer 回放对应的谱面",
 	"Select replays":                                                   "多选回放",

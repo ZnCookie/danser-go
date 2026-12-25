@@ -509,6 +509,10 @@ type beatmapLoadResult struct {
 	lazerErr       error
 }
 
+func shouldShowStableDBError(showLazer bool, realmPath string) bool {
+	return !showLazer || strings.TrimSpace(realmPath) == ""
+}
+
 // loadBeatmaps performs pure I/O loading of stable and (when enabled) Lazer
 // beatmap lists. Callers must commit the returned result on the main thread
 // via commitBeatmapLoadResult.
@@ -525,7 +529,11 @@ func (l *launcher) loadBeatmaps(realmPath, cacheRoot string, showLazer, skipMapU
 
 	err := database.Init()
 	if err != nil {
-		showMessage(mError, i18n.T("Failed to initialize database! Error: %s\nMake sure Song's folder does exist or change it to the correct directory in settings."), err)
+		if shouldShowStableDBError(showLazer, realmPath) {
+			showMessage(mError, i18n.T("Failed to initialize database! Error: %s\nMake sure Song's folder does exist or change it to the correct directory in settings."), err)
+		} else {
+			log.Println("Skipping Stable database initialization while using osu!lazer maps:", err)
+		}
 	} else {
 		bSplash := i18n.T("Loading maps...\nThis may take a while...\n\n")
 
@@ -738,6 +746,12 @@ func (l *launcher) Draw() {
 			}
 
 			l.prevMap = l.bld.currentMap
+		} else if l.bld.currentMap == nil && l.prevMap != nil {
+			if l.bg != nil {
+				l.bg.ClearBackground()
+			}
+
+			l.prevMap = nil
 		}
 
 		if l.selectWindow != nil {
@@ -1312,14 +1326,63 @@ func (l *launcher) loadReplay(p string) (*knockoutReplay, error) {
 	return l.loadReplayFile(p)
 }
 
-func (l *launcher) loadReplayFile(p string) (*knockoutReplay, error) {
+const maxLauncherReplaySize = 64 << 20 // 64 MiB
 
-	rData, err := os.ReadFile(p)
+var parseReplayFunc = rplpa.ParseReplay
+
+func readBoundedReplayFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("replay %q is not a regular file", filepath.Base(path))
+	}
+	if st.Size() > maxBytes {
+		return nil, fmt.Errorf("replay %q exceeds %d bytes (%d)", filepath.Base(path), maxBytes, st.Size())
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("replay %q exceeds %d bytes", filepath.Base(path), maxBytes)
+	}
+	return data, nil
+}
+
+func parseReplaySafe(data []byte) (replay *rplpa.Replay, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			replay = nil
+			err = fmt.Errorf("rplpa panic: %v", r)
+		}
+	}()
+
+	replay, err = parseReplayFunc(data)
+	if err != nil {
+		return nil, err
+	}
+	if replay == nil {
+		return nil, errors.New("replay parser returned nil")
+	}
+	return replay, nil
+}
+
+func (l *launcher) loadReplayFile(p string) (*knockoutReplay, error) {
+	rData, err := readBoundedReplayFile(p, maxLauncherReplaySize)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("failed to open file: %s"), err)
 	}
 
-	replay, err := rplpa.ParseReplay(rData)
+	replay, err := parseReplaySafe(rData)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("failed to parse replay: %s"), err)
 	}

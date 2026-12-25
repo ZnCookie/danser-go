@@ -126,7 +126,6 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 		"Beatmap",
 		"Player",
 		"Accuracy",
-		"Replay parse failed",
 		"No local replay file for this score",
 		"The beatmap for this Lazer replay is not available",
 	} {

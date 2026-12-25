@@ -176,20 +176,21 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 				return
 			}
 
+			if p.l.currentLazerRealmPath() != realmPath {
+				p.selectErr = errLazerBeatmapUnavailable
+				return
+			}
+
 			if needMaps {
-				if p.l.currentLazerRealmPath() != realmPath {
-					p.selectErr = errLazerBeatmapUnavailable
-					return
-				}
 				p.l.setLazerBeatmapIndex(realmPath, idx)
 				if materializedDir != "" {
 					p.l.markLazerSetMaterialized(materializedDir)
 				}
-			} else if materializedDir != "" && p.l.currentLazerRealmPath() == realmPath {
+			} else if materializedDir != "" {
 				p.l.markLazerSetMaterializedIfGen(materializedDir, matGen)
 			}
 
-			if err := p.l.applySelectedLazerReplay(entry, replay); err != nil {
+			if err := p.l.applySelectedLazerReplayMain(entry, replay); err != nil {
 				p.selectErr = err
 				return
 			}
@@ -318,12 +319,7 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 				p.selectEntry(*e)
 			}
 
-			mapText := e.mapTitle()
-			if e.Score.ReplayParseError != "" {
-				mapText += " (" + i18n.T("Replay parse failed") + ")"
-			}
-
-			textColumn(mapText)
+			textColumn(e.mapTitle())
 			textColumn(utils.Humanize(e.scoreValue()))
 			textColumn(formatLazerAccuracy(e.Score.Accuracy))
 			textColumn(utils.Humanize(e.comboValue()))

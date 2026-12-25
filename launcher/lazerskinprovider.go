@@ -79,7 +79,11 @@ func buildLazerSkinOptions(skins []lazer.Skin) []string {
 		if name == "" {
 			name = sk.ID
 		}
-		name = sanitizeImGuiLabel(name)
+		// Break "##" sequences before duplicate counting without adding a
+		// trailing space before " (Lazer)".
+		for strings.Contains(name, "##") {
+			name = strings.ReplaceAll(name, "##", "# #")
+		}
 		lowName := strings.ToLower(name)
 		shortID := sk.ID
 		if len(shortID) > 8 {

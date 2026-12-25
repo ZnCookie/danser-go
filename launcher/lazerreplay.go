@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"log"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -393,21 +394,58 @@ func loadLazerReplayEntries(realmPath string) ([]lazerReplayEntry, error) {
 	return buildLazerReplayEntries(scores, beatmaps), nil
 }
 
-// applySelectedLazerReplay finds the matching beatmap in l.lazerBeatmaps,
-// switches to the Lazer source, and configures replay mode.
-func (l *launcher) applySelectedLazerReplay(entry lazerReplayEntry, replay *knockoutReplay) error {
+func (l *launcher) findLazerBeatmapForReplay(entry lazerReplayEntry, replay *knockoutReplay) *beatmap.BeatMap {
 	md5 := entry.MD5
-	if md5 == "" {
+	if md5 == "" && replay != nil && replay.parsedReplay != nil {
 		md5 = replay.parsedReplay.BeatmapMD5
 	}
 
-	var bMap *beatmap.BeatMap
 	for _, b := range l.lazerBeatmaps {
 		if strings.EqualFold(b.MD5, md5) {
-			bMap = b
-			break
+			return b
 		}
 	}
+	return nil
+}
+
+func (l *launcher) configureSelectedLazerReplay(entry lazerReplayEntry, replay *knockoutReplay, bMap *beatmap.BeatMap) {
+	l.activateBeatmapSource(true)
+	launcherConfig.CurrentMode = Replay
+	l.bld.replayPath = entry.Score.Replay.Path
+	l.bld.setMap(bMap)
+	l.bld.setReplay(replay.parsedReplay)
+}
+
+// applySelectedLazerReplayMain finds the matching beatmap in l.lazerBeatmaps,
+// switches to the Lazer source, and configures replay mode without performing
+// blocking Realm or filesystem I/O on the main thread. If a concurrent reload
+// cleared the materialized flag, it schedules background materialization.
+func (l *launcher) applySelectedLazerReplayMain(entry lazerReplayEntry, replay *knockoutReplay) error {
+	bMap := l.findLazerBeatmapForReplay(entry, replay)
+	if bMap == nil {
+		return errLazerBeatmapUnavailable
+	}
+
+	l.configureSelectedLazerReplay(entry, replay, bMap)
+	if !l.isLazerSetMaterialized(bMap) {
+		l.ensureLazerBeatmapMaterializedAsync(bMap, func(err error) {
+			if err != nil {
+				log.Printf("Failed to materialize beatmap for replay: %v", err)
+				return
+			}
+			if l.bld.currentMap == bMap {
+				l.prevMap = nil
+			}
+		})
+	}
+
+	return nil
+}
+
+// applySelectedLazerReplay finds the matching beatmap in l.lazerBeatmaps,
+// switches to the Lazer source, and configures replay mode.
+func (l *launcher) applySelectedLazerReplay(entry lazerReplayEntry, replay *knockoutReplay) error {
+	bMap := l.findLazerBeatmapForReplay(entry, replay)
 	if bMap == nil {
 		return errLazerBeatmapUnavailable
 	}
@@ -416,11 +454,7 @@ func (l *launcher) applySelectedLazerReplay(entry lazerReplayEntry, replay *knoc
 		return err
 	}
 
-	l.activateBeatmapSource(true)
-	launcherConfig.CurrentMode = Replay
-	l.bld.replayPath = entry.Score.Replay.Path
-	l.bld.setMap(bMap)
-	l.bld.setReplay(replay.parsedReplay)
+	l.configureSelectedLazerReplay(entry, replay, bMap)
 
 	return nil
 }

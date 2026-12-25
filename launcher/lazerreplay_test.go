@@ -584,3 +584,75 @@ func TestSelectLazerReplayErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadReplayFileHardening(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	l := &launcher{bld: newBuilder()}
+
+	t.Run("rejects directory", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := l.loadReplayFile(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("expected non-regular file error, got %v", err)
+		}
+	})
+
+	t.Run("rejects oversized replay", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "big.osr")
+		if err := os.WriteFile(p, []byte("0123456789abcdef"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readBoundedReplayFile(p, 8); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Errorf("expected size limit error, got %v", err)
+		}
+	})
+
+	t.Run("recovers parser panic", func(t *testing.T) {
+		orig := parseReplayFunc
+		parseReplayFunc = func([]byte) (*rplpa.Replay, error) {
+			panic("synthetic rplpa crash")
+		}
+		t.Cleanup(func() { parseReplayFunc = orig })
+
+		p := filepath.Join(t.TempDir(), "panic.osr")
+		if err := os.WriteFile(p, []byte("payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.loadReplayFile(p); err == nil || !strings.Contains(err.Error(), "synthetic rplpa crash") {
+			t.Errorf("expected recovered panic error, got %v", err)
+		}
+	})
+}
+
+func TestApplySelectedLazerReplayMainDoesNotBlock(t *testing.T) {
+	l, lazerMap, _ := makeReplayTestLauncher(t)
+	lazerMap.Dir = "unmaterialized-set"
+	l.lazerSetSources = map[string]lazerSetSource{
+		lazerMap.Dir: {
+			realmPath: filepath.Join(t.TempDir(), "missing.realm"),
+			setID:     "missing-set",
+		},
+	}
+
+	// Mark the set as already in-flight so async materialization does not try
+	// to touch disk or spawn a worker during this unit test.
+	l.lazerMatInFlight = map[string][]func(error){
+		lazerMap.Dir: nil,
+	}
+
+	replay := &knockoutReplay{
+		path:         "/tmp/replay.osr",
+		parsedReplay: &rplpa.Replay{PlayMode: 0, OsuVersion: 30000019, BeatmapMD5: lazerMap.MD5},
+	}
+	entry := lazerReplayEntry{
+		Score: lazer.Score{Replay: lazer.FileRef{Filename: "score.osr", Path: replay.path, Exists: true}},
+		MD5:   lazerMap.MD5,
+	}
+
+	if err := l.applySelectedLazerReplayMain(entry, replay); err != nil {
+		t.Fatalf("applySelectedLazerReplayMain() returned error %v, want nil without blocking", err)
+	}
+	if !launcherConfig.ShowLazerMaps || launcherConfig.CurrentMode != Replay || l.bld.currentMap != lazerMap {
+		t.Fatalf("replay selection state not applied: showLazer=%v mode=%v map=%v", launcherConfig.ShowLazerMaps, launcherConfig.CurrentMode, l.bld.currentMap)
+	}
+}

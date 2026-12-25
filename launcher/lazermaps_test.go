@@ -1098,3 +1098,25 @@ func TestKillAndWaitChildCleansUpSession(t *testing.T) {
 		t.Errorf("child session root still exists after killAndWaitChild: %s", sess.Root())
 	}
 }
+
+func TestShouldShowStableDBError(t *testing.T) {
+	cases := []struct {
+		name      string
+		showLazer bool
+		realmPath string
+		want      bool
+	}{
+		{"stable mode", false, "", true},
+		{"stable mode with realm configured", false, "/path/client.realm", true},
+		{"lazer mode with empty realm", true, "", true},
+		{"lazer mode with whitespace realm", true, "   ", true},
+		{"lazer mode with configured realm", true, "/path/client.realm", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldShowStableDBError(tc.showLazer, tc.realmPath); got != tc.want {
+				t.Errorf("shouldShowStableDBError(%v, %q) = %v, want %v", tc.showLazer, tc.realmPath, got, tc.want)
+			}
+		})
+	}
+}

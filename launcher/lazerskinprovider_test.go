@@ -55,6 +55,7 @@ func TestBuildLazerSkinOptionsDuplicatesAndSpecialChars(t *testing.T) {
 		{ID: "samepref-2222", Name: "Prefix", Kind: lazer.SkinLegacy, FileCount: 1, Files: []lazer.FileRef{file}},
 		{ID: "pipe1234", Name: "A|B|C", Kind: lazer.SkinLegacy, FileCount: 1, Files: []lazer.FileRef{file}},
 		{ID: "hash1234", Name: "Foo##Bar###Baz", Kind: lazer.SkinLegacy, FileCount: 1, Files: []lazer.FileRef{file}},
+		{ID: "trail1234", Name: "Skin#", Kind: lazer.SkinLegacy, FileCount: 1, Files: []lazer.FileRef{file}},
 	}
 
 	got := buildLazerSkinOptions(skins)
@@ -66,6 +67,7 @@ func TestBuildLazerSkinOptionsDuplicatesAndSpecialChars(t *testing.T) {
 		"lazer:hash1234|Foo# #Bar# # #Baz (Lazer)",
 		"lazer:samepref-1111|Prefix (Lazer, samepref-1111)",
 		"lazer:samepref-2222|Prefix (Lazer, samepref-2222)",
+		"lazer:trail1234|Skin# (Lazer)",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("buildLazerSkinOptions() =\n%v\nwant\n%v", got, want)

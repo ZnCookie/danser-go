@@ -500,6 +500,9 @@ func (l *launcher) resetSelectedMap() {
 	l.bld.replayPath = ""
 	l.bld.knockoutReplays = nil
 	l.knockoutManager = nil
+	if l.bg != nil {
+		l.bg.ClearBackground()
+	}
 	l.prevMap = nil
 }
 
