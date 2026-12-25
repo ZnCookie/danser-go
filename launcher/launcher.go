@@ -1298,12 +1298,16 @@ func (l *launcher) drawLowerPanel() {
 
 					l.triangleSpeed.AddEventS(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+1000, 50, 1)
 
-					if launcherConfig.CurrentPMode != Watch {
-						l.startDanser()
+					pMode := launcherConfig.CurrentPMode
+					cMode := launcherConfig.CurrentMode
+					showFileAfter := launcherConfig.ShowFileAfter
+
+					if pMode != Watch {
+						l.startDanser(pMode, cMode, showFileAfter)
 					} else {
 						goroutines.Run(func() {
 							time.Sleep(500 * time.Millisecond)
-							l.startDanser()
+							l.startDanser(pMode, cMode, showFileAfter)
 						})
 					}
 				}
@@ -1887,7 +1891,7 @@ func parseRecordProgressLine(line string) (status string, progress float32, spee
 	return status, float32(pct) / 100, speedText, speedVal, etaText, true
 }
 
-func (l *launcher) startDanser() {
+func (l *launcher) startDanser(pMode PMode, cMode Mode, showFileAfter bool) {
 	l.clearRecordProgress()
 
 	dExec := os.Args[0]
@@ -1921,7 +1925,7 @@ func (l *launcher) startDanser() {
 		return
 	}
 
-	if launcherConfig.CurrentPMode == Watch {
+	if pMode == Watch {
 		gcontext.Minimize()
 	}
 
@@ -1929,7 +1933,7 @@ func (l *launcher) startDanser() {
 	l.danserCanceled = false
 	l.danserCmd = cmd
 	l.danserRunning = true
-	if launcherConfig.CurrentPMode == Record {
+	if pMode == Record {
 		l.showProgressBar = true
 	}
 	l.recordStatus = "Preparing..."
@@ -2074,8 +2078,8 @@ func (l *launcher) startDanser() {
 
 				showMessage(mError, i18n.T("danser crashed! %s\n\n%s"), err.Error(), pMsg)
 			})
-		} else if err == nil && launcherConfig.CurrentPMode != Watch && launcherConfig.CurrentMode != Play {
-			if launcherConfig.ShowFileAfter && resultFile != "" {
+		} else if err == nil && pMode != Watch && cMode != Play {
+			if showFileAfter && resultFile != "" {
 				platform.ShowFileInManager(resultFile)
 			}
 
