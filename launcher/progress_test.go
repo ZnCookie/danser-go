@@ -124,7 +124,7 @@ func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
 	cmd := &exec.Cmd{}
 	staleCmd := &exec.Cmd{}
 
-	// Failure via clearDanserState(cmd, false) after encodeStart must never leave recordDone true.
+	// Failure via completeDanserState(cmd, false, true) after encodeStart must never leave recordDone true.
 	l.recordMu.Lock()
 	l.danserCmd = cmd
 	l.danserRunning = true
@@ -135,9 +135,9 @@ func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
 	l.recordProgress = 0.5
 	l.recordMu.Unlock()
 
-	cleared, canceled := l.clearDanserState(cmd, false)
+	cleared, canceled := l.completeDanserState(cmd, false, true)
 	if !cleared || canceled {
-		t.Fatalf("clearDanserState(cmd, false) = (%v, %v), want (true, false)", cleared, canceled)
+		t.Fatalf("completeDanserState(cmd, false, true) = (%v, %v), want (true, false)", cleared, canceled)
 	}
 	snap := l.snapshotRecordProgress()
 	if snap.recordDone || snap.showProgressBar || snap.recordStatus != "" || snap.recordDoneDuration != "" || snap.recordProgress != 0 || snap.encodeInProgress {
@@ -155,19 +155,33 @@ func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
 	l.recordProgress = 0.9
 	l.recordMu.Unlock()
 
-	l.finishRecordProgress(staleCmd, true)
+	if cleared, canceled := l.completeDanserState(staleCmd, true, true); cleared || canceled {
+		t.Fatalf("stale completeDanserState returned (%v, %v), want (false, false)", cleared, canceled)
+	}
 	if snap := l.snapshotRecordProgress(); snap.recordDone || snap.recordStatus != "90%" {
-		t.Fatalf("stale finishRecordProgress modified active run: %+v", snap)
+		t.Fatalf("stale completeDanserState modified active run: %+v", snap)
 	}
 
-	l.finishRecordProgress(cmd, true)
+	cleared, canceled = l.completeDanserState(cmd, true, true)
+	if !cleared || canceled {
+		t.Fatalf("completeDanserState(cmd, true, true) = (%v, %v), want (true, false)", cleared, canceled)
+	}
 	snap = l.snapshotRecordProgress()
 	if !snap.recordDone || snap.recordProgress != 1 || snap.recordStatus != "Done in %s" || snap.recordDoneDuration == "" || snap.encodeInProgress {
 		t.Fatalf("after successful finish: unexpected snapshot %+v", snap)
 	}
 
 	// Success without sawEncodeStart yields 0s instead of 292-year duration.
-	l.finishRecordProgress(cmd, false)
+	l.recordMu.Lock()
+	l.danserCmd = cmd
+	l.danserRunning = true
+	l.showProgressBar = true
+	l.encodeStart = time.Time{}
+	l.recordMu.Unlock()
+
+	if cleared, canceled := l.completeDanserState(cmd, true, false); !cleared || canceled {
+		t.Fatalf("completeDanserState(cmd, true, false) = (%v, %v), want (true, false)", cleared, canceled)
+	}
 	snap = l.snapshotRecordProgress()
 	if snap.recordDoneDuration != "0s" {
 		t.Fatalf("without sawEncodeStart: got duration %q, want 0s", snap.recordDoneDuration)
@@ -178,6 +192,27 @@ func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
 	snap = l.snapshotRecordProgress()
 	if snap.recordDone || snap.showProgressBar || snap.recordStatus != "" || snap.recordDoneDuration != "" {
 		t.Fatalf("after clear: unexpected snapshot %+v", snap)
+	}
+
+	// Cancel racing with exitOK=true must clear progress rather than reporting Done.
+	l.recordMu.Lock()
+	l.danserCmd = cmd
+	l.danserRunning = true
+	l.danserCanceled = true
+	l.showProgressBar = true
+	l.encodeInProgress = true
+	l.encodeStart = time.Now().Add(-time.Second)
+	l.recordStatus = "99%"
+	l.recordProgress = 0.99
+	l.recordMu.Unlock()
+
+	cleared, canceled = l.completeDanserState(cmd, true, true)
+	if !cleared || !canceled {
+		t.Fatalf("canceled completeDanserState(cmd, true, true) = (%v, %v), want (true, true)", cleared, canceled)
+	}
+	snap = l.snapshotRecordProgress()
+	if snap.recordDone || snap.showProgressBar || snap.recordStatus != "" || snap.recordDoneDuration != "" || snap.recordProgress != 0 || snap.encodeInProgress {
+		t.Fatalf("after canceled exitOK=true: unexpected snapshot %+v", snap)
 	}
 
 	// Concurrent snapshot reads and updates must be race-free.
@@ -197,11 +232,7 @@ func TestRecordProgressStateTransitionsAndRaceSafety(t *testing.T) {
 			l.recordStatusETA = "0:05"
 			l.recordProgress = 0.42
 			l.recordMu.Unlock()
-			if i%2 == 0 {
-				l.finishRecordProgress(cur, true)
-			} else {
-				l.clearDanserState(cur, false)
-			}
+			l.completeDanserState(cur, i%2 == 0, true)
 			l.clearRecordProgress()
 		}
 	}()
@@ -222,6 +253,21 @@ func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 		t.Fatalf("zero launcher should not report running/cmd/killed")
 	}
 
+	// tryBeginDanserStart prevents duplicate launches until state is completed.
+	if !l.tryBeginDanserStart() {
+		t.Fatalf("first tryBeginDanserStart() = false, want true")
+	}
+	if l.tryBeginDanserStart() {
+		t.Fatalf("second tryBeginDanserStart() while running = true, want false")
+	}
+	if !l.isDanserRunning() {
+		t.Fatalf("expected isDanserRunning() = true after tryBeginDanserStart")
+	}
+	l.completeDanserState(nil, false, false)
+	if l.isDanserRunning() {
+		t.Fatalf("expected isDanserRunning() = false after completeDanserState(nil, false, false)")
+	}
+
 	// Stale cmd cleanup and stale killDanser must leave the active run untouched.
 	oldCmd := &exec.Cmd{Process: &os.Process{}}
 	newCmd := &exec.Cmd{Process: &os.Process{}}
@@ -238,8 +284,8 @@ func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 	if l.danserCanceled {
 		t.Fatalf("stale killDanser(oldCmd) must not set danserCanceled")
 	}
-	if cleared, canceled := l.clearDanserState(oldCmd, false); cleared || canceled {
-		t.Fatalf("stale clearDanserState(oldCmd, false) = (%v, %v), want (false, false)", cleared, canceled)
+	if cleared, canceled := l.completeDanserState(oldCmd, false, false); cleared || canceled {
+		t.Fatalf("stale completeDanserState(oldCmd, false, false) = (%v, %v), want (false, false)", cleared, canceled)
 	}
 	if !l.isDanserRunning() || l.currentDanserCmd() != newCmd || l.snapshotRecordProgress().recordStatus != "Preparing..." {
 		t.Fatalf("stale cleanup corrupted active run state")
@@ -249,12 +295,12 @@ func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 	l.recordMu.Lock()
 	l.danserCanceled = true
 	l.recordMu.Unlock()
-	cleared, canceled := l.clearDanserState(newCmd, false)
+	cleared, canceled := l.completeDanserState(newCmd, false, false)
 	if !cleared || !canceled {
-		t.Fatalf("clearDanserState(newCmd, false) with canceled=true returned (%v, %v), want (true, true)", cleared, canceled)
+		t.Fatalf("completeDanserState(newCmd, false, false) with canceled=true returned (%v, %v), want (true, true)", cleared, canceled)
 	}
 	if l.danserCanceled {
-		t.Fatalf("expected danserCanceled to be reset after clearDanserState")
+		t.Fatalf("expected danserCanceled to be reset after completeDanserState")
 	}
 
 	var wg sync.WaitGroup
@@ -269,7 +315,7 @@ func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 			l.showProgressBar = true
 			l.recordStatus = "Preparing..."
 			l.recordMu.Unlock()
-			l.clearDanserState(cur, i%2 == 0)
+			l.completeDanserState(cur, i%2 == 0, i%2 == 0)
 		}
 	}()
 	go func() {
@@ -279,12 +325,15 @@ func TestDanserRunStateHelpersRaceSafety(t *testing.T) {
 			cur := l.currentDanserCmd()
 			_ = l.hasDanserCmd()
 			_ = l.killDanser(cur)
+			if l.tryBeginDanserStart() {
+				l.completeDanserState(nil, false, false)
+			}
 		}
 	}()
 	wg.Wait()
 
-	l.clearDanserState(nil, false)
+	l.completeDanserState(nil, false, false)
 	if l.isDanserRunning() || l.hasDanserCmd() {
-		t.Fatalf("after clearDanserState(nil, false), running=%v hasCmd=%v, want false/false", l.isDanserRunning(), l.hasDanserCmd())
+		t.Fatalf("after completeDanserState(nil, false, false), running=%v hasCmd=%v, want false/false", l.isDanserRunning(), l.hasDanserCmd())
 	}
 }

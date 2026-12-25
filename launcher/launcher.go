@@ -1289,12 +1289,13 @@ func (l *launcher) drawLowerPanel() {
 							}
 						})
 					}
-				} else {
+				} else if l.tryBeginDanserStart() {
 					if l.selectWindow != nil {
 						l.selectWindow.stopPreview()
 					}
 
-					log.Println(l.bld.getArguments())
+					args := l.bld.getArguments()
+					log.Println(args)
 
 					l.triangleSpeed.AddEventS(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+1000, 50, 1)
 
@@ -1303,11 +1304,11 @@ func (l *launcher) drawLowerPanel() {
 					showFileAfter := launcherConfig.ShowFileAfter
 
 					if pMode != Watch {
-						l.startDanser(pMode, cMode, showFileAfter)
+						l.startDanser(args, pMode, cMode, showFileAfter)
 					} else {
 						goroutines.Run(func() {
 							time.Sleep(500 * time.Millisecond)
-							l.startDanser(pMode, cMode, showFileAfter)
+							l.startDanser(args, pMode, cMode, showFileAfter)
 						})
 					}
 				}
@@ -1745,6 +1746,19 @@ func (l *launcher) isDanserRunning() bool {
 	return l.danserRunning
 }
 
+func (l *launcher) tryBeginDanserStart() bool {
+	l.recordMu.Lock()
+	defer l.recordMu.Unlock()
+
+	if l.danserRunning {
+		return false
+	}
+
+	l.danserCanceled = false
+	l.danserRunning = true
+	return true
+}
+
 func (l *launcher) currentDanserCmd() *exec.Cmd {
 	l.recordMu.Lock()
 	defer l.recordMu.Unlock()
@@ -1788,7 +1802,7 @@ func (l *launcher) clearRecordProgress() {
 	l.resetRecordProgressLocked()
 }
 
-func (l *launcher) clearDanserState(cmd *exec.Cmd, success bool) (cleared bool, canceled bool) {
+func (l *launcher) completeDanserState(cmd *exec.Cmd, exitOK, sawEncodeStart bool) (cleared bool, canceled bool) {
 	l.recordMu.Lock()
 	defer l.recordMu.Unlock()
 
@@ -1797,38 +1811,31 @@ func (l *launcher) clearDanserState(cmd *exec.Cmd, success bool) (cleared bool, 
 	}
 
 	canceled = l.danserCanceled
+	success := exitOK && !canceled
+
 	l.danserCanceled = false
 	l.danserRunning = false
 	l.danserCmd = nil
 	l.encodeInProgress = false
 	l.recordStatusSpeed = ""
 	l.recordStatusETA = ""
-	if !success {
+	if success {
+		if l.showProgressBar {
+			dur := 0
+			if sawEncodeStart && !l.encodeStart.IsZero() {
+				dur = int(time.Since(l.encodeStart).Seconds())
+			}
+
+			l.recordProgress = 1
+			l.recordDone = true
+			l.recordDoneDuration = util.FormatSeconds(dur)
+			l.recordStatus = "Done in %s"
+		}
+	} else {
 		l.resetRecordProgressLocked()
 	}
+
 	return true, canceled
-}
-
-func (l *launcher) finishRecordProgress(cmd *exec.Cmd, sawEncodeStart bool) {
-	l.recordMu.Lock()
-	defer l.recordMu.Unlock()
-
-	if (cmd != nil && l.danserCmd != cmd) || !l.showProgressBar {
-		return
-	}
-
-	dur := 0
-	if sawEncodeStart && !l.encodeStart.IsZero() {
-		dur = int(time.Since(l.encodeStart).Seconds())
-	}
-
-	l.encodeInProgress = false
-	l.recordStatusSpeed = ""
-	l.recordStatusETA = ""
-	l.recordProgress = 1
-	l.recordDone = true
-	l.recordDoneDuration = util.FormatSeconds(dur)
-	l.recordStatus = "Done in %s"
 }
 
 func (l *launcher) getRecordStatusText() string {
@@ -1891,7 +1898,7 @@ func parseRecordProgressLine(line string) (status string, progress float32, spee
 	return status, float32(pct) / 100, speedText, speedVal, etaText, true
 }
 
-func (l *launcher) startDanser(pMode PMode, cMode Mode, showFileAfter bool) {
+func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileAfter bool) {
 	l.clearRecordProgress()
 
 	dExec := os.Args[0]
@@ -1906,7 +1913,7 @@ func (l *launcher) startDanser(pMode PMode, cMode Mode, showFileAfter bool) {
 		}
 	}
 
-	cmd := exec.Command(dExec, l.bld.getArguments()...)
+	cmd := exec.Command(dExec, args...)
 
 	rFile, oFile, err := os.Pipe()
 	if err != nil {
@@ -1921,12 +1928,15 @@ func (l *launcher) startDanser(pMode PMode, cMode Mode, showFileAfter bool) {
 	if err != nil {
 		_ = rFile.Close()
 		_ = oFile.Close()
+		l.completeDanserState(nil, false, false)
 		showMessage(mError, i18n.T("danser failed to start! %s"), err.Error())
 		return
 	}
 
 	if pMode == Watch {
-		gcontext.Minimize()
+		goroutines.CallNonBlockMain(func() {
+			gcontext.Minimize()
+		})
 	}
 
 	l.recordMu.Lock()
@@ -2054,10 +2064,7 @@ func (l *launcher) startDanser(pMode PMode, cMode Mode, showFileAfter bool) {
 		<-scanDone
 		_ = rFile.Close()
 
-		if err == nil {
-			l.finishRecordProgress(cmd, sawEncodeStart)
-		}
-		_, canceled := l.danserCleanup(cmd, err == nil)
+		_, canceled := l.danserCleanup(cmd, err == nil, sawEncodeStart)
 
 		restore := true
 
@@ -2078,7 +2085,7 @@ func (l *launcher) startDanser(pMode PMode, cMode Mode, showFileAfter bool) {
 
 				showMessage(mError, i18n.T("danser crashed! %s\n\n%s"), err.Error(), pMsg)
 			})
-		} else if err == nil && pMode != Watch && cMode != Play {
+		} else if err == nil && !canceled && pMode != Watch && cMode != Play {
 			if showFileAfter && resultFile != "" {
 				platform.ShowFileInManager(resultFile)
 			}
@@ -2094,12 +2101,13 @@ func (l *launcher) startDanser(pMode PMode, cMode Mode, showFileAfter bool) {
 	})
 }
 
-func (l *launcher) danserCleanup(cmd *exec.Cmd, success bool) (cleared bool, canceled bool) {
-	cleared, canceled = l.clearDanserState(cmd, success)
+func (l *launcher) danserCleanup(cmd *exec.Cmd, exitOK, sawEncodeStart bool) (cleared bool, canceled bool) {
+	cleared, canceled = l.completeDanserState(cmd, exitOK, sawEncodeStart)
 	if !cleared {
 		return false, false
 	}
 
+	success := exitOK && !canceled
 	goroutines.CallNonBlockMain(func() {
 		if l.triangleSpeed != nil {
 			l.triangleSpeed.AddEvent(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+500, 1)
