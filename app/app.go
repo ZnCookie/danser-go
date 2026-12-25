@@ -446,7 +446,7 @@ func run() {
 			panic(i18n.Tf("flag -settings: name \"%s\" is forbidden", *settingsVersion))
 		}
 
-		newSettings := settings.LoadSettings(*settingsVersion)
+		newSettings := settings.LoadSettingsNoWatch(*settingsVersion)
 
 		if !newSettings {
 			settings.JsonPatch = *sPatch
@@ -635,18 +635,20 @@ func run() {
 
 			settings.AddReloadListener(func() {
 				goroutines.CallNonBlockMain(func() {
-					if settings.Graphics.Fullscreen && !settings.RECORD {
-						if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
-							fsW, fsH := int64(w), int64(h)
-							fsCache.Set(fsW, fsH)
-							if settings.Graphics.Width != fsW || settings.Graphics.Height != fsH {
-								settings.Graphics.Width = fsW
-								settings.Graphics.Height = fsH
-							}
-						}
+					if settings.RECORD {
+						return
+					}
+					if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
+						fsW, fsH := int64(w), int64(h)
+						fsCache.Set(fsW, fsH)
+						settings.UpdateFullscreenSize(fsW, fsH)
 					}
 				})
 			})
+		}
+
+		if !settings.RECORD {
+			settings.StartWatcher()
 		}
 
 		log.Println("Window created!")

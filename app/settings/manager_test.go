@@ -67,3 +67,60 @@ func TestApplyReloadedConfigRunsPreListenersBeforeAttachAndPost(t *testing.T) {
 		t.Fatalf("final Graphics=%dx%d, want 1707x960", Graphics.Width, Graphics.Height)
 	}
 }
+
+func TestUpdateFullscreenSizeDoesNotMutatePublishedStruct(t *testing.T) {
+	origConfig := currentConfig
+	origGraphics := Graphics
+
+	t.Cleanup(func() {
+		currentConfig = origConfig
+		Graphics = origGraphics
+	})
+
+	cfg := NewConfigFile()
+	cfg.Graphics.Fullscreen = true
+	cfg.Graphics.Width = 2560
+	cfg.Graphics.Height = 1440
+
+	currentConfig = cfg
+	oldPtr := cfg.Graphics
+	Graphics = oldPtr
+
+	if !UpdateFullscreenSize(1707, 960) {
+		t.Fatal("UpdateFullscreenSize(1707, 960) = false, want true")
+	}
+
+	if oldPtr.Width != 2560 || oldPtr.Height != 1440 {
+		t.Errorf("previously published Graphics mutated in place: got %dx%d, want 2560x1440", oldPtr.Width, oldPtr.Height)
+	}
+	if Graphics == oldPtr {
+		t.Error("expected Graphics pointer to be replaced with a shallow copy")
+	}
+	if Graphics.Width != 1707 || Graphics.Height != 960 {
+		t.Errorf("Graphics = %dx%d, want 1707x960", Graphics.Width, Graphics.Height)
+	}
+	if currentConfig.Graphics != Graphics {
+		t.Error("expected currentConfig.Graphics to match published Graphics pointer")
+	}
+
+	// No-op when dimensions already match
+	if UpdateFullscreenSize(1707, 960) {
+		t.Error("UpdateFullscreenSize with unchanged dimensions = true, want false")
+	}
+
+	// No-op for invalid dimensions
+	if UpdateFullscreenSize(0, 960) || UpdateFullscreenSize(1707, -1) {
+		t.Error("UpdateFullscreenSize with invalid dimensions = true, want false")
+	}
+
+	// No-op when not fullscreen
+	winCfg := NewConfigFile()
+	winCfg.Graphics.Fullscreen = false
+	winCfg.Graphics.Width = 1280
+	winCfg.Graphics.Height = 720
+	currentConfig = winCfg
+	Graphics = winCfg.Graphics
+	if UpdateFullscreenSize(1920, 1080) {
+		t.Error("UpdateFullscreenSize for windowed config = true, want false")
+	}
+}

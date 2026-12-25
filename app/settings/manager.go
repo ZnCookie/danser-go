@@ -22,6 +22,7 @@ var filePath string
 var watcher *fsnotify.Watcher
 
 var (
+	configMu           sync.Mutex
 	listenersMu        sync.RWMutex
 	preReloadListeners []func(*Config)
 	reloadListeners    []func()
@@ -36,6 +37,14 @@ func initSettings() {
 }
 
 func LoadSettings(version string) bool {
+	return loadSettings(version, true)
+}
+
+func LoadSettingsNoWatch(version string) bool {
+	return loadSettings(version, false)
+}
+
+func loadSettings(version string, startWatch bool) bool {
 	initSettings()
 
 	fileName := "default"
@@ -73,11 +82,20 @@ func LoadSettings(version string) bool {
 
 	currentConfig.attachToGlobals()
 
-	if !RECORD {
+	if startWatch && !RECORD {
 		setupWatcher(filePath)
 	}
 
 	return newFile
+}
+
+func StartWatcher() {
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	if !RECORD && watcher == nil && filePath != "" {
+		setupWatcher(filePath)
+	}
 }
 
 func LoadPatch() {
@@ -143,6 +161,9 @@ func setupWatcher(file string) {
 }
 
 func CloseWatcher() {
+	configMu.Lock()
+	defer configMu.Unlock()
+
 	if watcher != nil {
 		err := watcher.Close()
 		if err != nil {
@@ -154,23 +175,50 @@ func CloseWatcher() {
 }
 
 func applyReloadedConfig(cfg *Config) {
-	currentConfig = cfg
-	LoadPatch()
-
 	listenersMu.RLock()
 	pre := slices.Clone(preReloadListeners)
 	post := slices.Clone(reloadListeners)
 	listenersMu.RUnlock()
+
+	configMu.Lock()
+	currentConfig = cfg
+	LoadPatch()
 
 	for _, f := range pre {
 		f(currentConfig)
 	}
 
 	currentConfig.attachToGlobals()
+	configMu.Unlock()
 
 	for _, f := range post {
 		f()
 	}
+}
+
+// UpdateFullscreenSize publishes a shallow copy of currentConfig.Graphics with updated
+// fullscreen dimensions without mutating a previously published *graphics struct in place.
+func UpdateFullscreenSize(width, height int64) bool {
+	if width <= 0 || height <= 0 {
+		return false
+	}
+
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	if currentConfig == nil || currentConfig.Graphics == nil || !currentConfig.Graphics.Fullscreen {
+		return false
+	}
+	if currentConfig.Graphics.Width == width && currentConfig.Graphics.Height == height {
+		return false
+	}
+
+	updated := *currentConfig.Graphics
+	updated.Width = width
+	updated.Height = height
+	currentConfig.Graphics = &updated
+	Graphics = &updated
+	return true
 }
 
 func AddPreReloadListener(f func(*Config)) {
