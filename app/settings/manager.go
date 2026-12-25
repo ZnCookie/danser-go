@@ -47,6 +47,11 @@ func LoadSettingsNoWatch(version string) bool {
 func loadSettings(version string, startWatch bool) bool {
 	initSettings()
 
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	closeWatcherLocked()
+
 	fileName := "default"
 	if version != "" {
 		fileName = version
@@ -83,22 +88,10 @@ func loadSettings(version string, startWatch bool) bool {
 	currentConfig.attachToGlobals()
 
 	if startWatch && !RECORD {
-		configMu.Lock()
-		replaceWatcherLocked(filePath)
-		configMu.Unlock()
+		setupWatcher(filePath)
 	}
 
 	return newFile
-}
-
-func replaceWatcherLocked(file string) {
-	if watcher != nil {
-		if err := watcher.Close(); err != nil {
-			log.Println(err)
-		}
-		watcher = nil
-	}
-	setupWatcher(file)
 }
 
 func StartWatcher() {
@@ -160,7 +153,7 @@ func setupWatcher(file string) {
 
 					loaded.Save("", false)
 
-					applyReloadedConfig(loaded)
+					applyReloadedConfigForWatcher(w, loaded)
 				}
 			case err, ok := <-w.Errors:
 				if !ok {
@@ -173,13 +166,9 @@ func setupWatcher(file string) {
 	})
 }
 
-func CloseWatcher() {
-	configMu.Lock()
-	defer configMu.Unlock()
-
+func closeWatcherLocked() {
 	if watcher != nil {
-		err := watcher.Close()
-		if err != nil {
+		if err := watcher.Close(); err != nil {
 			log.Println(err)
 		}
 
@@ -187,13 +176,29 @@ func CloseWatcher() {
 	}
 }
 
+func CloseWatcher() {
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	closeWatcherLocked()
+}
+
 func applyReloadedConfig(cfg *Config) {
+	applyReloadedConfigForWatcher(nil, cfg)
+}
+
+func applyReloadedConfigForWatcher(source *fsnotify.Watcher, cfg *Config) {
 	listenersMu.RLock()
 	pre := slices.Clone(preReloadListeners)
 	post := slices.Clone(reloadListeners)
 	listenersMu.RUnlock()
 
 	configMu.Lock()
+	if source != nil && watcher != source {
+		configMu.Unlock()
+		return
+	}
+
 	currentConfig = cfg
 	LoadPatch()
 

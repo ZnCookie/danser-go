@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 func TestApplyReloadedConfigRunsPreListenersBeforeAttachAndPost(t *testing.T) {
@@ -134,12 +136,15 @@ func TestStartAndCloseWatcherRaceFree(t *testing.T) {
 	origRecord := RECORD
 	origConfig := currentConfig
 
+	origGraphics := Graphics
+
 	t.Cleanup(func() {
 		CloseWatcher()
 		filePath = origFilePath
 		watcher = origWatcher
 		RECORD = origRecord
 		currentConfig = origConfig
+		Graphics = origGraphics
 	})
 
 	tmpFile := filepath.Join(t.TempDir(), "default.json")
@@ -168,16 +173,34 @@ func TestStartAndCloseWatcherRaceFree(t *testing.T) {
 		wg.Wait()
 	}
 
-	// Repeated replacement via replaceWatcherLocked closes the previous watcher cleanly.
+	// Repeated replacement via closeWatcherLocked + setupWatcher closes the previous watcher cleanly.
 	configMu.Lock()
-	replaceWatcherLocked(tmpFile)
+	closeWatcherLocked()
+	setupWatcher(tmpFile)
 	first := watcher
-	replaceWatcherLocked(tmpFile)
+	closeWatcherLocked()
+	setupWatcher(tmpFile)
 	second := watcher
 	configMu.Unlock()
 
 	if first == nil || second == nil || first == second {
 		t.Fatalf("expected distinct active watchers on replace, got first=%v second=%v", first, second)
 	}
+
+	// Reload originating from a stale watcher must be ignored.
+	origCfg := NewConfigFile()
+	origCfg.Graphics.Width = 1280
+	origCfg.Graphics.Height = 720
+	currentConfig = origCfg
+	Graphics = origCfg.Graphics
+
+	staleCfg := NewConfigFile()
+	staleCfg.Graphics.Width = 3840
+	staleCfg.Graphics.Height = 2160
+	applyReloadedConfigForWatcher(&fsnotify.Watcher{}, staleCfg)
+	if currentConfig != origCfg || Graphics.Width != 1280 || Graphics.Height != 720 {
+		t.Fatalf("stale watcher reload overwrote active config: got %dx%d", Graphics.Width, Graphics.Height)
+	}
+
 	CloseWatcher()
 }
