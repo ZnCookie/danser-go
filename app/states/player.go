@@ -30,6 +30,7 @@ import (
 	"github.com/wieku/danser-go/app/states/components/common"
 	"github.com/wieku/danser-go/app/states/components/containers"
 	"github.com/wieku/danser-go/app/states/components/overlays"
+	"github.com/wieku/danser-go/app/states/components/overlays/play"
 	"github.com/wieku/danser-go/app/utils"
 	"github.com/wieku/danser-go/framework/bass"
 	"github.com/wieku/danser-go/framework/frame"
@@ -152,6 +153,12 @@ type Player struct {
 
 func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 	player := new(Player)
+	success := false
+	defer func() {
+		if !success {
+			player.DisposeWithTimeout(2 * time.Second)
+		}
+	}()
 	player.mProfiler = frame.NewCounter()
 	player.mStats1 = new(runtime.MemStats)
 	player.mStats2 = new(runtime.MemStats)
@@ -543,6 +550,7 @@ func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 	}
 
 	if settings.RECORD {
+		success = true
 		return player
 	}
 
@@ -609,6 +617,7 @@ func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 		bass.StopLoops()
 	})
 
+	success = true
 	return player
 }
 
@@ -1252,6 +1261,17 @@ func (player *Player) Dispose() {
 	player.DisposeWithTimeout(0)
 }
 
+func remainingTime(deadline time.Time, total time.Duration) time.Duration {
+	if total <= 0 {
+		return 0
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return time.Millisecond
+	}
+	return rem
+}
+
 func (player *Player) DisposeWithTimeout(timeout time.Duration) {
 	if player == nil {
 		return
@@ -1269,6 +1289,11 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) {
 	mp := player.musicPlayer
 	player.disposeMu.Unlock()
 
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+
 	stopped := done == nil
 	if done != nil {
 		if timeout <= 0 {
@@ -1278,15 +1303,17 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) {
 			select {
 			case <-done:
 				stopped = true
-			case <-time.After(timeout):
+			case <-time.After(remainingTime(deadline, timeout)):
 				stopped = false
 			}
 		}
 	}
 
 	if bg != nil {
-		bg.Dispose()
+		bg.DisposeWithTimeout(remainingTime(deadline, timeout))
 	}
+
+	play.WaitPendingLoads(remainingTime(deadline, timeout))
 
 	if stopped {
 		if mp != nil {

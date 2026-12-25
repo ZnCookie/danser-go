@@ -94,18 +94,19 @@ func (sample *Sample) PlayLoop() *SampleChannel {
 func (sample *Sample) PlayV(volume float64) *SampleChannel {
 	channel := &SampleChannel{source: sample.bassSample}
 
-	mixer := getMasterMixer()
-	if channel.source == 0 || mixer == 0 {
+	if channel.source == 0 {
 		return channel
 	}
 
-	channel.channel = C.BASS_SampleGetChannel(channel.source, C.BASS_SAMCHAN_STREAM|C.BASS_STREAM_DECODE)
+	withMixerRLock(func(mixer C.HSTREAM) {
+		channel.channel = C.BASS_SampleGetChannel(channel.source, C.BASS_SAMCHAN_STREAM|C.BASS_STREAM_DECODE)
 
-	if channel.channel != 0 {
-		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(volume))
+		if channel.channel != 0 {
+			C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(volume))
 
-		C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
-	}
+			C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
+		}
+	})
 
 	return channel
 }
@@ -133,19 +134,20 @@ func (sample *Sample) PlayRVLoop(volume float64) *SampleChannel {
 func (sample *Sample) PlayRVPos(volume float64, balance float64) *SampleChannel {
 	channel := &SampleChannel{source: sample.bassSample}
 
-	mixer := getMasterMixer()
-	if channel.source == 0 || mixer == 0 {
+	if channel.source == 0 {
 		return channel
 	}
 
-	channel.channel = C.BASS_SampleGetChannel(channel.source, C.BASS_SAMCHAN_STREAM|C.BASS_STREAM_DECODE)
+	withMixerRLock(func(mixer C.HSTREAM) {
+		channel.channel = C.BASS_SampleGetChannel(channel.source, C.BASS_SAMCHAN_STREAM|C.BASS_STREAM_DECODE)
 
-	if channel.channel != 0 {
-		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(settings.Audio.GeneralVolume*settings.Audio.SampleVolume*volume))
-		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_PAN, C.float(balance))
+		if channel.channel != 0 {
+			C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(settings.Audio.GeneralVolume*settings.Audio.SampleVolume*volume))
+			C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_PAN, C.float(balance))
 
-		C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
-	}
+			C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
+		}
+	})
 
 	return channel
 }
@@ -159,13 +161,18 @@ func (sample *Sample) PlayRVPosLoop(volume float64, balance float64) *SampleChan
 }
 
 func setLoop(channel *SampleChannel) {
-	loopMu.Lock()
-	loopingStreams[channel] = 1
-	loopMu.Unlock()
-
-	if channel.channel != 0 {
-		C.BASS_ChannelFlags(channel.channel, C.BASS_SAMPLE_LOOP, C.BASS_SAMPLE_LOOP)
+	if channel == nil || channel.channel == 0 {
+		return
 	}
+
+	withInitRLock(func() {
+		C.BASS_ChannelFlags(channel.channel, C.BASS_SAMPLE_LOOP, C.BASS_SAMPLE_LOOP)
+
+		// Lock ordering: always bassMu -> loopMu.
+		loopMu.Lock()
+		loopingStreams[channel] = 1
+		loopMu.Unlock()
+	})
 }
 
 func SetRate(channel *SampleChannel, rate float64) {
@@ -183,11 +190,15 @@ func StopSample(channel *SampleChannel) {
 }
 
 func stopSampleChannel(channel *SampleChannel) {
-	if channel.channel != 0 {
+	if channel == nil || channel.channel == 0 {
+		return
+	}
+
+	withInitRLock(func() {
 		C.BASS_Mixer_ChannelRemove(channel.channel)
 
 		C.BASS_ChannelFree(channel.channel)
-	}
+	})
 }
 
 func PauseSample(channel *SampleChannel) {

@@ -3,8 +3,11 @@ package common
 import (
 	"log"
 	"math"
+	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/EdlinOrg/prominentcolor"
 	"github.com/go-gl/mathgl/mgl32"
@@ -47,7 +50,8 @@ type Background struct {
 	parallaxPosition vector.Vector2d
 	parallaxScale    float64
 
-	bgSeq atomic.Uint64
+	bgSeq  atomic.Uint64
+	loadWG sync.WaitGroup
 }
 
 func NewBackground(loadDefault bool) *Background {
@@ -86,15 +90,32 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 	seq := bg.bgSeq.Add(1)
 
 	bgLoadFunc := func() {
-		image, err := texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.Bg))
-		if err != nil && loadDefault {
-			image, err = assets.GetPixmap("assets/textures/background-1.png")
-			if err != nil {
-				panic(err)
-			}
-		}
+		var (
+			image  *texture.Pixmap
+			err    error
+			colors []color2.Color
+		)
 
-		colors := bg.getColors(image)
+		func() {
+			if !settings.RECORD {
+				defer bg.loadWG.Done()
+			}
+
+			if beatMap.Bg == "" {
+				err = os.ErrNotExist
+			} else {
+				image, err = texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.Bg))
+			}
+
+			if err != nil && loadDefault {
+				image, err = assets.GetPixmap("assets/textures/background-1.png")
+				if err != nil {
+					panic(err)
+				}
+			}
+
+			colors = bg.getColors(image)
+		}()
 
 		goroutines.CallNonBlockMain(func() {
 			if bg.bgSeq.Load() != seq {
@@ -123,6 +144,7 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 	if settings.RECORD {
 		bgLoadFunc()
 	} else {
+		bg.loadWG.Add(1)
 		goroutines.Run(bgLoadFunc)
 	}
 
@@ -421,9 +443,13 @@ func (bg *Background) ClearBackground() {
 		return
 	}
 
-	bg.bgSeq.Add(1)
+	seq := bg.bgSeq.Add(1)
 
 	clearFn := func() {
+		if bg.bgSeq.Load() != seq {
+			return
+		}
+
 		if bg.background != nil {
 			bg.background.Dispose()
 			bg.background = nil
@@ -444,7 +470,53 @@ func (bg *Background) ClearBackground() {
 }
 
 func (bg *Background) Dispose() {
-	if bg != nil && bg.storyboard != nil {
-		bg.storyboard.Dispose()
+	bg.DisposeWithTimeout(0)
+}
+
+func (bg *Background) DisposeWithTimeout(timeout time.Duration) {
+	if bg == nil {
+		return
+	}
+
+	bg.bgSeq.Add(1)
+
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+
+	if bg.storyboard != nil {
+		bg.storyboard.DisposeWithTimeout(remainingBudget(deadline, timeout))
+	}
+
+	waitGroupTimeout(&bg.loadWG, remainingBudget(deadline, timeout))
+}
+
+func remainingBudget(deadline time.Time, total time.Duration) time.Duration {
+	if total <= 0 {
+		return 0
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return time.Millisecond
+	}
+	return rem
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) {
+	if timeout <= 0 {
+		wg.Wait()
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(timeout):
 	}
 }

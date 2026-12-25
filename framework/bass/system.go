@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	bassMu      sync.Mutex
+	bassMu      sync.RWMutex
 	initialized bool
 	masterMixer atomic.Uint32
 )
@@ -29,9 +29,42 @@ func getMasterMixer() C.HSTREAM {
 	return C.HSTREAM(masterMixer.Load())
 }
 
+// withMixerRLock invokes fn with the active master mixer while holding bassMu
+// read-locked so Close() cannot invoke BASS_Free concurrently. Callers must
+// not nest withMixerRLock or withInitRLock inside fn.
+func withMixerRLock(fn func(mixer C.HSTREAM)) bool {
+	bassMu.RLock()
+	defer bassMu.RUnlock()
+	if !initialized {
+		return false
+	}
+	mixer := C.HSTREAM(masterMixer.Load())
+	if mixer == 0 {
+		return false
+	}
+	fn(mixer)
+	return true
+}
+
+// withInitRLock invokes fn while BASS is initialized and read-locked so
+// Close() cannot invoke BASS_Free concurrently. Callers must not nest
+// withMixerRLock or withInitRLock inside fn.
+func withInitRLock(fn func()) bool {
+	bassMu.RLock()
+	defer bassMu.RUnlock()
+	if !initialized {
+		return false
+	}
+	fn()
+	return true
+}
+
 var sampleRate = 44100
 
 func Init(offscreen bool) {
+	bassMu.Lock()
+	defer bassMu.Unlock()
+
 	log.Println("Initializing BASS...")
 
 	playbackBufferLength := 100
@@ -75,6 +108,8 @@ func Init(offscreen bool) {
 		sampleRate = 48000
 		deviceId = 0 //If we're rendering, we don't want BASS to be tied to specific device, especially in headless system
 		mixerFlags |= C.BASS_SAMPLE_FLOAT | C.BASS_STREAM_DECODE
+	} else {
+		sampleRate = 44100
 	}
 
 	if C.BASS_Init(C.int(deviceId), C.DWORD(sampleRate), C.DWORD(0), nil, nil) != 0 {
@@ -97,10 +132,8 @@ func Init(offscreen bool) {
 			C.BASS_ChannelPlay(mixer, 0)
 		}
 
-		bassMu.Lock()
 		masterMixer.Store(uint32(mixer))
 		initialized = true
-		bassMu.Unlock()
 	} else {
 		err := GetError()
 		panic(fmt.Sprintf("Failed to run BASS, error id: %d, message: %s", err, err.Message()))
@@ -117,6 +150,11 @@ func Close() {
 	}
 	initialized = false
 	masterMixer.Store(0)
+
+	// Lock ordering: always bassMu -> loopMu.
+	loopMu.Lock()
+	clear(loopingStreams)
+	loopMu.Unlock()
 
 	C.BASS_Free()
 }

@@ -77,6 +77,9 @@ func (video *Video) Update(time float64) {
 		video.lastTime += delta
 
 		frame := video.decoder.GetFrame()
+		if frame == nil {
+			return
+		}
 
 		video.mutex.Lock()
 		copy(video.data, frame)
@@ -103,6 +106,6 @@ func (video *Video) Draw(time float64, batch *batch.QuadBatch) {
 
 func (video *Video) Dispose() {
 	if video != nil && video.decoder != nil {
-		video.decoder.Stop()
+		video.decoder.Dispose()
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zyko0/go-sdl3/sdl"
@@ -60,8 +61,12 @@ const (
 )
 
 var (
-	playerMu sync.Mutex
-	player   states.State
+	playerMu       sync.Mutex
+	player         states.State
+	appClosing     atomic.Bool
+	closeHandlerMu sync.Mutex
+	activeLoopMu   sync.Mutex
+	activeLoopDone chan struct{}
 )
 
 func setPlayer(p states.State) {
@@ -405,6 +410,9 @@ func run() {
 				modsNew = make([]rplpa.ModInfo, 0, len(rp.ScoreInfo.Mods))
 
 				for _, mod := range rp.ScoreInfo.Mods {
+					if mod == nil {
+						continue
+					}
 					modsNew = append(modsNew, *mod)
 				}
 			}
@@ -815,6 +823,19 @@ func run() {
 }
 
 func mainLoopRecord() {
+	loopDone := make(chan struct{})
+	activeLoopMu.Lock()
+	activeLoopDone = loopDone
+	activeLoopMu.Unlock()
+	defer func() {
+		activeLoopMu.Lock()
+		if activeLoopDone == loopDone {
+			activeLoopDone = nil
+		}
+		activeLoopMu.Unlock()
+		close(loopDone)
+	}()
+
 	count := int64(0)
 
 	fps := float64(settings.Recording.FPS)
@@ -853,7 +874,7 @@ func mainLoopRecord() {
 		lastProgress = -1
 	}
 
-	for !p.Update(updateDelta) {
+	for !appClosing.Load() && !p.Update(updateDelta) {
 		deltaSumA += updateDelta
 		for deltaSumA >= audioDelta {
 			ffmpeg.PushAudio()
@@ -909,9 +930,35 @@ func mainLoopRecord() {
 	goroutines.CallMain(func() {
 		ffmpeg.StopFFmpeg()
 	})
+
+	disposeState(takePlayer())
+}
+
+func disposeState(p states.State) {
+	if p == nil {
+		return
+	}
+	if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) }); ok {
+		dt.DisposeWithTimeout(2 * time.Second)
+	} else {
+		p.Dispose()
+	}
 }
 
 func mainLoopSS() {
+	loopDone := make(chan struct{})
+	activeLoopMu.Lock()
+	activeLoopDone = loopDone
+	activeLoopMu.Unlock()
+	defer func() {
+		activeLoopMu.Lock()
+		if activeLoopDone == loopDone {
+			activeLoopDone = nil
+		}
+		activeLoopMu.Unlock()
+		close(loopDone)
+	}()
+
 	w, h := int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight())
 
 	var fbo *buffer.Framebuffer
@@ -922,7 +969,7 @@ func mainLoopSS() {
 
 	p, _ := getPlayer().(*states.Player)
 
-	for !p.Update(1) {
+	for !appClosing.Load() && !p.Update(1) {
 		if p.GetTime() >= screenshotTime*1000 {
 			log.Println("Scheduling screenshot")
 			goroutines.CallMain(func() {
@@ -941,6 +988,8 @@ func mainLoopSS() {
 			break
 		}
 	}
+
+	disposeState(takePlayer())
 }
 
 func mainLoopNormal() {
@@ -975,9 +1024,26 @@ func mainLoopNormal() {
 		})
 	})
 
+	var disposeStarted atomic.Bool
+	var playerDisposed atomic.Bool
+
 	goroutines.RunMainLoop(func() bool {
-		return !gcontext.ShouldClose()
+		return !playerDisposed.Load()
 	}, func() {
+		if gcontext.ShouldClose() {
+			if disposeStarted.CompareAndSwap(false, true) {
+				p := takePlayer()
+				goroutines.Run(func() {
+					defer playerDisposed.Store(true)
+					disposeState(p)
+				})
+			}
+			// Keep RunMain draining callQueue while Player's OS thread exits
+			// (avoids AB-BA deadlock when PlayerController.setRawStatus calls CallMain).
+			time.Sleep(time.Millisecond)
+			return
+		}
+
 		if lastVSync != settings.Graphics.VSync {
 			if settings.Graphics.VSync {
 				gcontext.SetSwapInterval(1)
@@ -1114,13 +1180,25 @@ func Run() {
 }
 
 func closeHandler(err any, stackTrace []string) {
-	if p := takePlayer(); p != nil {
-		if err != nil {
-			if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) }); ok {
-				dt.DisposeWithTimeout(2 * time.Second)
-			} else {
-				p.Dispose()
+	appClosing.Store(true)
+	closeHandlerMu.Lock()
+	defer closeHandlerMu.Unlock()
+
+	if !gcontext.IsMainThread() {
+		activeLoopMu.Lock()
+		loopDone := activeLoopDone
+		activeLoopMu.Unlock()
+		if loopDone != nil {
+			select {
+			case <-loopDone:
+			case <-time.After(2 * time.Second):
 			}
+		}
+	}
+
+	if p := takePlayer(); p != nil {
+		if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) }); ok {
+			dt.DisposeWithTimeout(2 * time.Second)
 		} else {
 			p.Dispose()
 		}

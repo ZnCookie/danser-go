@@ -47,12 +47,11 @@ func (track *TrackVirtual) PlayV(_ float64) {
 }
 
 func getMixerPosSeconds() float64 {
-	mixer := getMasterMixer()
-	if mixer == 0 {
-		return 0
-	}
-
-	return float64(C.BASS_ChannelBytes2Seconds(mixer, C.BASS_ChannelGetPosition(mixer, C.BASS_POS_BYTE)))
+	var pos float64
+	withMixerRLock(func(mixer C.HSTREAM) {
+		pos = float64(C.BASS_ChannelBytes2Seconds(mixer, C.BASS_ChannelGetPosition(mixer, C.BASS_POS_BYTE)))
+	})
+	return pos
 }
 
 func (track *TrackVirtual) playInternal() {
