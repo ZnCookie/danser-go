@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type testZipEntry struct {
@@ -127,6 +128,55 @@ func TestDownloadStatusCheck(t *testing.T) {
 	}
 	if string(got) != "zip-bytes" {
 		t.Errorf("downloaded %q, want %q", string(got), "zip-bytes")
+	}
+}
+
+func TestDownloadTimeout(t *testing.T) {
+	orig := downloadTimeout
+	downloadTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { downloadTimeout = orig })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	f, err := download(srv.URL + "/slow")
+	if err == nil {
+		f.Close()
+		os.Remove(f.Name())
+		t.Fatal("expected timeout error from download, got nil")
+	}
+}
+
+func TestUnpackArchiveLinuxDottedSoname(t *testing.T) {
+	zr := buildTestZip(t, map[string]string{
+		"ffmpeg-n8.1-latest-linux64-gpl-shared-8.1/bin/ffmpeg":              "ffmpeg-bin",
+		"ffmpeg-n8.1-latest-linux64-gpl-shared-8.1/lib/libfoo.bar.so":       "skip-unversioned",
+		"ffmpeg-n8.1-latest-linux64-gpl-shared-8.1/lib/libfoo.bar.so.1":     "keep-dotted-soname",
+		"ffmpeg-n8.1-latest-linux64-gpl-shared-8.1/lib/libfoo.bar.so.1.2.3": "skip-fullver",
+	})
+
+	tmp := t.TempDir()
+	if err := unpackArchive(zr, tmp, "linux"); err != nil {
+		t.Fatalf("unpackArchive(linux): %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(tmp, "ffmpeg", "lib", "libfoo.bar.so.1"))
+	if err != nil {
+		t.Fatalf("expected libfoo.bar.so.1 to be unpacked: %v", err)
+	}
+	if string(got) != "keep-dotted-soname" {
+		t.Errorf("libfoo.bar.so.1 = %q, want %q", string(got), "keep-dotted-soname")
+	}
+
+	for _, skipped := range []string{
+		"ffmpeg/lib/libfoo.bar.so",
+		"ffmpeg/lib/libfoo.bar.so.1.2.3",
+	} {
+		if _, err := os.Stat(filepath.Join(tmp, filepath.FromSlash(skipped))); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be skipped, stat err = %v", skipped, err)
+		}
 	}
 }
 

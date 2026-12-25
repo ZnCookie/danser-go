@@ -9,8 +9,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
@@ -18,6 +20,15 @@ const (
 	maxSymlinkHops      = 16
 	maxSymlinkTargetLen = 4096
 )
+
+var (
+	downloadTimeout = 10 * time.Minute
+	linuxSonameRe   = regexp.MustCompile(`^lib[^/]+\.so\.\d+$`)
+)
+
+func isLinuxSonameLib(base string) bool {
+	return linuxSonameRe.MatchString(base)
+}
 
 func archiveNameForOS(goos string) string {
 	if goos == "windows" {
@@ -209,8 +220,7 @@ func unpackArchive(zipFile *zip.Reader, targetDir, goos string) error {
 				continue
 			}
 
-			matches := len(strings.Split(strName, ".")) == 3 // matching lib***.so.version
-			if matches {
+			if isLinuxSonameLib(base) {
 				target, err := resolveZipEntry(f, entries)
 				if err != nil {
 					return err
@@ -301,7 +311,8 @@ func unpack(f *zip.File, s string) error {
 func download(url string) (*os.File, error) {
 	log.Println("Downloading ffmpeg:", url)
 
-	resp, err := http.Get(url)
+	client := &http.Client{Timeout: downloadTimeout}
+	resp, err := client.Get(url)
 	if err != nil {
 		return nil, err
 	}
