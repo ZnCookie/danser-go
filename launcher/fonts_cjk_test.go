@@ -385,6 +385,20 @@ func TestInspectCJKFontHardeningRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("CFF mapped GID >= maxp.numGlyphs rejected even when < csCount", func(t *testing.T) {
+		f4GID2 := buildSyntheticCmap(3, 1, buildCmapFormat4([][3]uint16{
+			{0x4E2D, 0x4E2D, 1},
+			{0x6587, 0x6587, 2}, // < csCount=3, but >= maxp.numGlyphs=2
+		}))
+		font := buildSyntheticSFNTWithTables(f4GID2, validCFF, 2, nil)
+		if _, ok := inspectCJKFont(font, -1); !ok {
+			t.Fatal("expected CFF with maxp.numGlyphs=2 <= csCount=3 to pass SFNT validation")
+		}
+		if subfontHasCJKGlyphs(font, 0) {
+			t.Fatal("expected mapped GID >= maxp.numGlyphs to fail coverage check")
+		}
+	})
+
 	t.Run("cmap format 14 and bad format 4 binary search header rejected", func(t *testing.T) {
 		f14 := buildSyntheticCmap(0, 5, []byte{0, 14, 0, 0, 0, 10, 0, 0, 0, 0})
 		if _, ok := inspectCJKFont(buildSyntheticSFNT(f14, nil), -1); ok {

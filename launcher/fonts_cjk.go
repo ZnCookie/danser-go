@@ -935,9 +935,9 @@ func isValidCmapSubtable(sub []byte) bool {
 }
 
 func subfontGlyphCount(data []byte, fontStart uint32) (uint64, bool) {
-	if cff, ok := findSFNTTable(data, fontStart, "CFF "); ok {
-		return validateCFFTable(cff)
-	}
+	// isValidSFNTSubfont already requires maxp with numGlyphs >= 1 and enforces
+	// numGlyphs <= csCount for CFF fonts, matching stb_truetype's info->numGlyphs
+	// without re-parsing the entire CFF table.
 	maxp, ok := findSFNTTable(data, fontStart, "maxp")
 	if !ok || len(maxp) < 6 {
 		return 0, false
