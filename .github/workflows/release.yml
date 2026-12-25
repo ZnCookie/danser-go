@@ -57,6 +57,7 @@ jobs:
       - name: Build danser
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SIGN: ${{ inputs.sign }}
         run: |
           set -euo pipefail
           set -f
@@ -73,7 +74,7 @@ jobs:
 
           export DANSER_BUILD_MODE=0
 
-          if [[ ${{ inputs.sign }} == 'true' || ${{ inputs.sign }} == true ]]
+          if [[ "$INPUT_SIGN" == "true" ]]
           then
             export DANSER_BUILD_MODE=1
 
