@@ -107,47 +107,49 @@ END
 2 ICON assets/textures/favicon.ico
 '
 
-mkdir -p $BUILD_DIR
+mkdir -p "$BUILD_DIR"
 
-resgen='windres -l 0 '$WINDRESFLAGS' -o '$BUILD_DIR'/danser.syso'
+run_windres() {
+  windres -l 0 $WINDRESFLAGS -o "$BUILD_DIR/danser.syso"
+}
 
 resCore=$preRC'-core.dll'$postRC
 resDanser=$preRC''$postRC
 resLauncher=$preRC' launcher'$postRC
 
-$resgen <<< $resCore
+run_windres <<< "$resCore"
 
-go run tools/assets/assets.go ./ $BUILD_DIR/
+go run tools/assets/assets.go ./ "$BUILD_DIR/"
 
-cp $BUILD_DIR/danser.syso danser.syso
+cp "$BUILD_DIR/danser.syso" danser.syso
 
-go build -trimpath -ldflags "-s -w -X 'github.com/wieku/danser-go/build.VERSION=$build' -X 'github.com/wieku/danser-go/build.Stream=Release'" -buildmode=c-shared -o $BUILD_DIR/danser-core.dll -v -x -tags "exclude_cimgui_glfw exclude_cimgui_sdli"
+go build -trimpath -ldflags "-s -w -X 'github.com/wieku/danser-go/build.VERSION=$build' -X 'github.com/wieku/danser-go/build.Stream=Release'" -buildmode=c-shared -o "$BUILD_DIR/danser-core.dll" -v -x -tags "exclude_cimgui_glfw exclude_cimgui_sdli"
 
 rm -f danser.syso
 
-$resgen <<< $resDanser
+run_windres <<< "$resDanser"
 
-cp {bass.dll,bass_fx.dll,bassmix.dll,libyuv.dll,SDL3.dll} $BUILD_DIR/
+cp {bass.dll,bass_fx.dll,bassmix.dll,libyuv.dll,SDL3.dll} "$BUILD_DIR/"
 
-$CC <<< --verbose -O3 -o $BUILD_DIR/danser-cli.exe -I. cmain/main_danser.c -I$BUILD_DIR/ -L$BUILD_DIR/ -ldanser-core $BUILD_DIR/danser.syso -municode
+$CC <<< --verbose -O3 -o "$BUILD_DIR/danser-cli.exe" -I. cmain/main_danser.c -I"$BUILD_DIR/" -L"$BUILD_DIR/" -ldanser-core "$BUILD_DIR/danser.syso" -municode
 
-$resgen <<< $resLauncher
+run_windres <<< "$resLauncher"
 
-$CC <<< --verbose -O3 -D LAUNCHER -o $BUILD_DIR/danser.exe -I. cmain/main_danser.c -I$BUILD_DIR/ -L$BUILD_DIR/ -ldanser-core $BUILD_DIR/danser.syso -municode
+$CC <<< --verbose -O3 -D LAUNCHER -o "$BUILD_DIR/danser.exe" -I. cmain/main_danser.c -I"$BUILD_DIR/" -L"$BUILD_DIR/" -ldanser-core "$BUILD_DIR/danser.syso" -municode
 
-rm -f $BUILD_DIR/{danser.syso,danser-core.h}
+rm -f "$BUILD_DIR/danser.syso" "$BUILD_DIR/danser-core.h"
 
-go run tools/ffmpeg/ffmpeg.go $BUILD_DIR/
+go run tools/ffmpeg/ffmpeg.go "$BUILD_DIR/"
 
 fi
 
 if [[ $buildMode == "0" || $buildMode == "2" ]]
 then
 
-mkdir -p $TARGET_DIR
+mkdir -p "$TARGET_DIR"
 
-go run tools/pack2/pack.go $TARGET_DIR/danser-$exec-win.zip $BUILD_DIR/
+go run tools/pack2/pack.go "$TARGET_DIR/danser-$exec-win.zip" "$BUILD_DIR/"
 
-rm -rf $BUILD_DIR
+rm -rf "$BUILD_DIR"
 
 fi
