@@ -112,3 +112,155 @@ func TestPackDirMissingSourceRemovesPartialZip(t *testing.T) {
 		t.Errorf("expected partial zip %q to be removed, stat err = %v", dstZip, statErr)
 	}
 }
+
+func TestPackDirDereferencesSymlinkToFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks may require elevated privileges on Windows")
+	}
+
+	tmp := t.TempDir()
+	targetData := []byte("real-library-bytes")
+	targetPath := filepath.Join(tmp, "libreal.so.1.0")
+	if err := os.WriteFile(targetPath, targetData, 0755); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	linkPath := filepath.Join(srcDir, "libreal.so.1")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+
+	dstZip := filepath.Join(tmp, "out.zip")
+	if err := packDir(dstZip, srcDir); err != nil {
+		t.Fatalf("packDir failed: %v", err)
+	}
+
+	zr, err := zip.OpenReader(dstZip)
+	if err != nil {
+		t.Fatalf("zip.OpenReader failed: %v", err)
+	}
+	defer zr.Close()
+
+	if len(zr.File) != 1 {
+		t.Fatalf("zip entry count = %d, want 1", len(zr.File))
+	}
+	f := zr.File[0]
+	if f.Name != "libreal.so.1" {
+		t.Errorf("entry name = %q, want %q", f.Name, "libreal.so.1")
+	}
+	if f.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("entry %q should be dereferenced regular file, got mode %v", f.Name, f.Mode())
+	}
+	if !f.Mode().IsRegular() {
+		t.Errorf("entry %q mode = %v, want regular file", f.Name, f.Mode())
+	}
+
+	rc, err := f.Open()
+	if err != nil {
+		t.Fatalf("open entry failed: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatalf("read entry failed: %v", err)
+	}
+	if !bytes.Equal(got, targetData) {
+		t.Errorf("entry content = %q, want %q", got, targetData)
+	}
+}
+
+func TestPackDirRejectsBadSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks may require elevated privileges on Windows")
+	}
+
+	t.Run("broken symlink", func(t *testing.T) {
+		tmp := t.TempDir()
+		srcDir := filepath.Join(tmp, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(tmp, "missing-target"), filepath.Join(srcDir, "broken")); err != nil {
+			t.Fatalf("Symlink failed: %v", err)
+		}
+
+		dstZip := filepath.Join(tmp, "out.zip")
+		if err := packDir(dstZip, srcDir); err == nil {
+			t.Fatal("packDir expected error for broken symlink, got nil")
+		}
+		if _, statErr := os.Stat(dstZip); !os.IsNotExist(statErr) {
+			t.Errorf("expected partial zip %q to be removed, stat err = %v", dstZip, statErr)
+		}
+	})
+
+	t.Run("symlink to directory", func(t *testing.T) {
+		tmp := t.TempDir()
+		extDir := filepath.Join(tmp, "extdir")
+		srcDir := filepath.Join(tmp, "src")
+		if err := os.MkdirAll(extDir, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.Symlink(extDir, filepath.Join(srcDir, "dirlink")); err != nil {
+			t.Fatalf("Symlink failed: %v", err)
+		}
+
+		dstZip := filepath.Join(tmp, "out.zip")
+		if err := packDir(dstZip, srcDir); err == nil {
+			t.Fatal("packDir expected error for symlink to directory, got nil")
+		}
+		if _, statErr := os.Stat(dstZip); !os.IsNotExist(statErr) {
+			t.Errorf("expected partial zip %q to be removed, stat err = %v", dstZip, statErr)
+		}
+	})
+}
+
+func TestPackDirRejectsOutputInsideSource(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	nestedDir := filepath.Join(srcDir, "sub")
+	if err := os.MkdirAll(nestedDir, 0755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("hello"), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		dst  string
+	}{
+		{name: "equal to source dir", dst: srcDir},
+		{name: "direct child", dst: filepath.Join(srcDir, "out.zip")},
+		{name: "nested child", dst: filepath.Join(nestedDir, "out.zip")},
+	}
+
+	if runtime.GOOS != "windows" {
+		linkToSrc := filepath.Join(tmp, "src-link")
+		if err := os.Symlink(srcDir, linkToSrc); err == nil {
+			cases = append(cases, struct {
+				name string
+				dst  string
+			}{name: "via symlink parent", dst: filepath.Join(linkToSrc, "via-link.zip")})
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := packDir(tc.dst, srcDir); err == nil {
+				t.Fatalf("packDir(%q, %q) expected error, got nil", tc.dst, srcDir)
+			}
+			if tc.dst != srcDir {
+				if _, statErr := os.Stat(tc.dst); !os.IsNotExist(statErr) {
+					t.Errorf("expected output %q not to be created, stat err = %v", tc.dst, statErr)
+				}
+			}
+		})
+	}
+}
