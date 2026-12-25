@@ -1,7 +1,10 @@
 package settings
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -122,5 +125,46 @@ func TestUpdateFullscreenSizeDoesNotMutatePublishedStruct(t *testing.T) {
 	Graphics = winCfg.Graphics
 	if UpdateFullscreenSize(1920, 1080) {
 		t.Error("UpdateFullscreenSize for windowed config = true, want false")
+	}
+}
+
+func TestStartAndCloseWatcherRaceFree(t *testing.T) {
+	origFilePath := filePath
+	origWatcher := watcher
+	origRecord := RECORD
+	origConfig := currentConfig
+
+	t.Cleanup(func() {
+		CloseWatcher()
+		filePath = origFilePath
+		watcher = origWatcher
+		RECORD = origRecord
+		currentConfig = origConfig
+	})
+
+	tmpFile := filepath.Join(t.TempDir(), "default.json")
+	if err := os.WriteFile(tmpFile, []byte("{}"), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	RECORD = false
+	filePath = tmpFile
+	watcher = nil
+	currentConfig = NewConfigFile()
+
+	for i := 0; i < 20; i++ {
+		StartWatcher()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			CloseWatcher()
+		}()
+		go func() {
+			defer wg.Done()
+			CloseWatcher()
+		}()
+		wg.Wait()
 	}
 }

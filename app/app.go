@@ -623,10 +623,7 @@ func run() {
 			if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
 				fsW, fsH := int64(w), int64(h)
 				fsCache.Set(fsW, fsH)
-				if settings.Graphics.Width != fsW || settings.Graphics.Height != fsH {
-					settings.Graphics.Width = fsW
-					settings.Graphics.Height = fsH
-				}
+				settings.UpdateFullscreenSize(fsW, fsH)
 			}
 
 			settings.AddPreReloadListener(func(cfg *settings.Config) {

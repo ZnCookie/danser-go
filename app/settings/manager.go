@@ -83,7 +83,9 @@ func loadSettings(version string, startWatch bool) bool {
 	currentConfig.attachToGlobals()
 
 	if startWatch && !RECORD {
+		configMu.Lock()
 		setupWatcher(filePath)
+		configMu.Unlock()
 	}
 
 	return newFile
@@ -109,17 +111,25 @@ func LoadPatch() {
 }
 
 func setupWatcher(file string) {
-	var err error
-
-	watcher, err = fsnotify.NewWatcher()
+	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		log.Fatal(err)
 	}
 
+	abs, _ := filepath.Abs(file)
+
+	err = w.Add(abs)
+	if err != nil {
+		_ = w.Close()
+		log.Fatal(err)
+	}
+
+	watcher = w
+
 	goroutines.Run(func() {
 		for {
 			select {
-			case event, ok := <-watcher.Events:
+			case event, ok := <-w.Events:
 				if !ok {
 					return
 				}
@@ -142,7 +152,7 @@ func setupWatcher(file string) {
 
 					applyReloadedConfig(loaded)
 				}
-			case err, ok := <-watcher.Errors:
+			case err, ok := <-w.Errors:
 				if !ok {
 					return
 				}
@@ -151,13 +161,6 @@ func setupWatcher(file string) {
 			}
 		}
 	})
-
-	abs, _ := filepath.Abs(file)
-
-	err = watcher.Add(abs)
-	if err != nil {
-		log.Fatal(err)
-	}
 }
 
 func CloseWatcher() {
