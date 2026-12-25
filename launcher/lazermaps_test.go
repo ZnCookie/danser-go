@@ -624,6 +624,50 @@ func TestCleanupLauncherSessionsLeavesChildSessionIntact(t *testing.T) {
 	}
 }
 
+func TestCleanupLauncherSessionsClosesAudioBeforeCleanup(t *testing.T) {
+	launcherSessionMu.Lock()
+	prevSession := activeLauncherSession
+	launcherSessionMu.Unlock()
+	prevClose := closeLauncherAudio
+
+	t.Cleanup(func() {
+		launcherSessionMu.Lock()
+		activeLauncherSession = prevSession
+		launcherSessionMu.Unlock()
+		closeLauncherAudio = prevClose
+	})
+
+	sess := lazer.NewSessionCache(t.TempDir())
+	if err := os.MkdirAll(sess.Root(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(sess.Root(), "preview.mp3")
+	if err := os.WriteFile(marker, []byte("audio"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	closeCalls := 0
+	closeLauncherAudio = func() {
+		closeCalls++
+		if _, err := os.Stat(sess.Root()); err != nil {
+			t.Errorf("session root unavailable when closeLauncherAudio ran: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("marker file unavailable when closeLauncherAudio ran: %v", err)
+		}
+	}
+
+	setLauncherSession(sess)
+	cleanupLauncherSessions()
+
+	if closeCalls != 1 {
+		t.Fatalf("closeLauncherAudio called %d times, want 1", closeCalls)
+	}
+	if _, err := os.Stat(sess.Root()); !os.IsNotExist(err) {
+		t.Errorf("launcher session root still exists after cleanupLauncherSessions: %s", sess.Root())
+	}
+}
+
 func buildTestTwoSetRealm(t *testing.T) (realmPath string) {
 	t.Helper()
 

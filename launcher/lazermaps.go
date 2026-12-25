@@ -14,6 +14,7 @@ import (
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/settings"
+	"github.com/wieku/danser-go/framework/bass"
 	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/goroutines"
 )
@@ -45,10 +46,17 @@ func setLauncherSession(s *lazer.SessionCache) {
 	launcherSessionMu.Unlock()
 }
 
-// cleanupLauncherSessions removes only the launcher's own session cache.
-// Running child danser processes clean up their own session caches on exit
-// (and the launcher's Wait goroutine cleans up as a fallback after Wait returns).
+var closeLauncherAudio = bass.Close
+
+// cleanupLauncherSessions releases BASS audio handles and removes only the
+// launcher's own session cache. Running child danser processes clean up their
+// own session caches on exit (and the launcher's Wait goroutine cleans up as
+// a fallback after Wait returns).
 func cleanupLauncherSessions() {
+	if closeLauncherAudio != nil {
+		closeLauncherAudio()
+	}
+
 	launcherSessionMu.Lock()
 	ls := activeLauncherSession
 	activeLauncherSession = nil
