@@ -1133,20 +1133,16 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 			lb := base
 
 			for s := range options {
-				splt := strings.Split(s, "|")
+				val, optionLabel := parseComboOption(s)
 
-				optionLabel := splt[0]
-				if len(splt) > 1 {
-					optionLabel = splt[1]
-				}
 				if !(okCS && cFunc == "SkinOptions") {
 					optionLabel = i18n.SettingCombo(optionLabel)
 				}
 
-				values = append(values, splt[0])
+				values = append(values, val)
 				labels = append(labels, optionLabel)
 
-				if base == splt[0] {
+				if base == val {
 					lb = optionLabel
 				}
 			}
@@ -1158,7 +1154,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					editor.blockSearch = true
 
 					for _, s := range labels {
-						mWidth = max(mWidth, imgui.CalcTextSizeV(s, false, 0).X+20)
+						mWidth = max(mWidth, imgui.CalcTextSizeV(sanitizeImGuiLabel(s), false, 0).X+20)
 					}
 
 					imgui.SetNextItemWidth(mWidth)
@@ -1198,7 +1194,8 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 							focusScroll = focusScroll || imgui.IsWindowAppearing()
 
 							for i, l := range searchResults {
-								if selectableFocus(l+jsonPath, l == lb, focusScroll) {
+								itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + searchValues[i] + jsonPath
+								if selectableFocus(itemLabel, searchValues[i] == base, focusScroll) {
 									f.SetString(searchValues[i])
 									editor.search()
 								}
@@ -1224,7 +1221,8 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					editor.blockSearch = true
 
 					for i, l := range labels {
-						if selectableFocus(l+jsonPath, l == lb, justOpened) {
+						itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + values[i] + jsonPath
+						if selectableFocus(itemLabel, values[i] == base, justOpened) {
 							f.SetString(values[i])
 							editor.search()
 						}
@@ -1599,4 +1597,19 @@ func parseFloat64Or(value string, alt float64) float64 {
 	}
 
 	return alt
+}
+
+func parseComboOption(s string) (value, label string) {
+	val, lbl, hasSep := strings.Cut(s, "|")
+	if hasSep {
+		return val, i18n.SettingCombo(lbl)
+	}
+	return val, i18n.SettingCombo(val)
+}
+
+func sanitizeImGuiLabel(s string) string {
+	for strings.Contains(s, "##") {
+		s = strings.ReplaceAll(s, "##", "# #")
+	}
+	return s
 }

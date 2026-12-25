@@ -37,6 +37,8 @@ type timePopup struct {
 
 	lastStart int32
 	lastEnd   int32
+
+	ensureMaterialized func(*beatmap.BeatMap) error
 }
 
 func newTimePopup(bld *builder) *timePopup {
@@ -133,6 +135,13 @@ func (m *timePopup) drawStrainGraph() {
 					m.graphStatus = "Failed to load"
 				}
 			}()
+
+			if m.ensureMaterialized != nil {
+				if err := m.ensureMaterialized(m.timeCMap); err != nil {
+					m.graphStatus = "Failed to load"
+					return
+				}
+			}
 
 			beatmap.ParseTimingPointsAndPauses(m.timeCMap)
 			beatmap.ParseObjects(m.timeCMap, true, false)

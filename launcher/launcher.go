@@ -34,6 +34,7 @@ import (
 	"github.com/wieku/danser-go/app/graphics"
 	"github.com/wieku/danser-go/app/graphics/gui/drawables"
 	"github.com/wieku/danser-go/app/i18n"
+	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/osuapi"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/app/states/components/common"
@@ -123,7 +124,20 @@ type launcher struct {
 
 	bld *builder
 
-	beatmaps []*beatmap.BeatMap
+	beatmaps              []*beatmap.BeatMap
+	stableBeatmaps        []*beatmap.BeatMap
+	lazerBeatmaps         []*beatmap.BeatMap
+	lazerMapsRealm        string
+	lazerMapsErr          error
+	lazerRealmPath        string
+	lazerLoadSeq          uint64
+	lazerSession          *lazer.SessionCache
+	lazerMatMu            sync.Mutex
+	lazerSetSources       map[string]lazerSetSource
+	lazerBgPaths          map[string]string
+	lazerMaterializedSets map[string]bool
+	lazerMatInFlight      map[string][]func(error)
+	lazerMatGen           uint64
 
 	configList    []string
 	currentConfig *settings.Config
@@ -170,7 +184,9 @@ type launcher struct {
 	lastReplayDir   string
 	lastKnockoutDir string
 
-	knockoutManager *knockoutManagerPopup
+	knockoutManager  *knockoutManagerPopup
+	lazerReplayPopup *lazerReplayPopup
+	lazerSkins       *lazerSkinOptionsProvider
 
 	currentEditor     *settingsEditor
 	beatmapDirUpdated bool
@@ -205,12 +221,18 @@ func StartLauncher() {
 	cTime := time.Now()
 
 	launcher := &launcher{
-		bld:        newBuilder(),
-		popupStack: make([]iPopup, 0),
-		winter:     (cTime.Month() == 12 && cTime.Day() >= 6) || (cTime.Month() < 2),
-		christmas:  cTime.Month() == 12 && cTime.Day() >= 6,
-		cHold:      make(map[string]*bool),
+		bld:          newBuilder(),
+		popupStack:   make([]iPopup, 0),
+		winter:       (cTime.Month() == 12 && cTime.Day() >= 6) || (cTime.Month() < 2),
+		christmas:    cTime.Month() == 12 && cTime.Day() >= 6,
+		cHold:        make(map[string]*bool),
+		lazerSession: lazer.NewSessionCache(env.DataDir()),
 	}
+	setLauncherSession(launcher.lazerSession)
+	launcher.lazerSkins = &lazerSkinOptionsProvider{
+		getConfig: func() *settings.Config { return launcher.currentConfig },
+	}
+	settings.SkinOptionsOverride = launcher.lazerSkins.options
 
 	platform.StartLogging("launcher")
 
@@ -254,12 +276,17 @@ func StartLauncher() {
 		}
 	})
 
+	if launcher.selectWindow != nil {
+		launcher.selectWindow.stopPreview()
+	}
+
 	// Save configs on exit
 	closeWatcher()
 	saveLauncherConfig()
 	if launcher.currentConfig != nil {
 		launcher.currentConfig.Save("", false)
 	}
+	cleanupLauncherSessions()
 }
 
 func closeHandler(err any, stackTrace []string) {
@@ -270,6 +297,7 @@ func closeHandler(err any, stackTrace []string) {
 			log.Println(s)
 		}
 
+		cleanupLauncherSessions()
 		showMessage(mError, i18n.T("Launcher crashed with message:\n %s"), err)
 
 		os.Exit(1)
@@ -435,12 +463,12 @@ func (l *launcher) loadBeatmaps() {
 
 	l.splashText = i18n.T("Loading maps...\nThis may take a while...")
 
-	l.beatmaps = make([]*beatmap.BeatMap, 0)
+	l.stableBeatmaps = make([]*beatmap.BeatMap, 0)
 
 	err := database.Init()
 	if err != nil {
 		showMessage(mError, i18n.T("Failed to initialize database! Error: %s\nMake sure Song's folder does exist or change it to the correct directory in settings."), err)
-		l.beatmaps = make([]*beatmap.BeatMap, 0)
+		l.stableBeatmaps = make([]*beatmap.BeatMap, 0)
 	} else {
 		bSplash := i18n.T("Loading maps...\nThis may take a while...\n\n")
 
@@ -478,11 +506,20 @@ func (l *launcher) loadBeatmaps() {
 		})
 
 		for _, bMap := range beatmaps {
-			l.beatmaps = append(l.beatmaps, bMap)
+			l.stableBeatmaps = append(l.stableBeatmaps, bMap)
 		}
 
 		//database.Close()
 	}
+
+	l.lazerRealmPath = l.currentLazerRealmPath()
+
+	var lazerErr error
+	if launcherConfig.ShowLazerMaps {
+		lazerErr = l.ensureLazerBeatmaps()
+	}
+
+	l.applyBeatmapSource(lazerErr)
 
 	l.setupWatcher()
 
@@ -618,7 +655,9 @@ func (l *launcher) Draw() {
 		}
 
 		if l.bld.currentMap != nil && l.prevMap != l.bld.currentMap {
-			l.bg.SetBeatmap(l.bld.currentMap, false, false)
+			if l.isLazerSetMaterialized(l.bld.currentMap) {
+				l.bg.SetBeatmap(l.bld.currentMap, false, false)
+			}
 
 			l.prevMap = l.bld.currentMap
 		}
@@ -677,6 +716,23 @@ func (l *launcher) drawImgui() {
 	imgui.BeginV("main", nil, imgui.WindowFlagsNoDecoration /*|imgui.WindowFlagsNoMove*/ |imgui.WindowFlagsNoBackground|imgui.WindowFlagsNoScrollWithMouse|imgui.WindowFlagsNoBringToFrontOnFocus)
 
 	imgui.PushStyleVarVec2(imgui.StyleVarWindowPadding, vec2(5, 5))
+
+	if l.mapsLoaded && !l.danserRunning && !l.isSettingsEditorOpen() {
+		if realmPath := l.currentLazerRealmPath(); realmPath != l.lazerRealmPath {
+			l.lazerRealmPath = realmPath
+			l.clearLazerBeatmaps()
+			l.lazerMapsErr = nil
+			l.lazerLoadSeq++
+
+			if launcherConfig.ShowLazerMaps {
+				if strings.TrimSpace(realmPath) == "" {
+					l.switchBeatmapSource(false)
+				} else {
+					l.switchBeatmapSource(true)
+				}
+			}
+		}
+	}
 
 	if l.mapsLoaded {
 		l.drawMain()
@@ -860,11 +916,14 @@ func (l *launcher) drawControls() {
 		if imgui.ButtonV(i18n.T("Time/Offset")+"##timeoffset", vec2(-1, imgui.TextLineHeight()*2)) {
 			if l.timeMenu == nil {
 				l.timeMenu = newTimePopup(l.bld)
+				l.timeMenu.ensureMaterialized = l.ensureLazerBeatmapMaterialized
 
 				l.timeMenu.setCloseListener(func() {
 					if l.bld.currentMap != nil && l.bld.currentMap.LocalOffset != int(l.bld.offset.value) {
 						l.bld.currentMap.LocalOffset = int(l.bld.offset.value)
-						database.UpdateLocalOffset(l.bld.currentMap)
+						if l.bld.currentMap.BaseDir == "" {
+							database.UpdateLocalOffset(l.bld.currentMap)
+						}
 					}
 				})
 			}
@@ -895,11 +954,49 @@ func (l *launcher) drawControls() {
 }
 
 func (l *launcher) selectReplay() {
-	bSize := vec2((imgui.WindowWidth()-40)/4, imgui.TextLineHeight()*2)
+	leftW := contentRegionMax().X / 2
+	spacing := imgui.CurrentStyle().ItemSpacing().X
+	padX := imgui.CurrentStyle().FramePadding().X*2 + 8
+	availW := leftW - spacing
 
-	imgui.PushFont(Font, 32)
+	stableLabel := i18n.T("Select replay")
+	lazerLabel := i18n.T("Select Lazer replay")
 
-	if imgui.ButtonV(i18n.T("Select replay")+"##selreplay", bSize) {
+	fontSize := float32(32)
+	imgui.PushFont(Font, fontSize)
+	bHeight := imgui.TextLineHeight() * 2
+	stableTextW := imgui.CalcTextSizeV(stableLabel, false, 0).X
+	lazerTextW := imgui.CalcTextSizeV(lazerLabel, false, 0).X
+	imgui.PopFont()
+
+	minStableW := stableTextW + padX
+	minLazerW := lazerTextW + padX
+	if minStableW+minLazerW > availW && stableTextW+lazerTextW > 0 {
+		scale := (availW - padX*2) / (stableTextW + lazerTextW)
+		fontSize = max(12, float32(int(fontSize*scale)))
+
+		imgui.PushFont(Font, fontSize)
+		stableTextW = imgui.CalcTextSizeV(stableLabel, false, 0).X
+		lazerTextW = imgui.CalcTextSizeV(lazerLabel, false, 0).X
+		imgui.PopFont()
+
+		minStableW = stableTextW + padX
+		minLazerW = lazerTextW + padX
+	}
+
+	extra := availW - (minStableW + minLazerW)
+	w1 := minStableW + extra/2
+	w2 := minLazerW + extra/2
+	if extra < 0 {
+		w1 = availW * minStableW / (minStableW + minLazerW)
+		w2 = availW - w1
+	}
+
+	hasLazerPath := strings.TrimSpace(l.currentLazerRealmPath()) != ""
+
+	imgui.PushFont(Font, fontSize)
+
+	if imgui.ButtonV(stableLabel+"##selreplay", vec2(w1, bHeight)) {
 		dir := l.currentConfig.General.GetReplaysDir()
 		if _, err := os.Lstat(dir); err != nil {
 			dir = env.DataDir()
@@ -908,6 +1005,23 @@ func (l *launcher) selectReplay() {
 		p, err := dialog.File().Filter(i18n.T("osu! replay file (*.osr)"), "osr").Title(i18n.T("Select replay file")).SetStartDir(dir).Load()
 		if err == nil {
 			l.trySelectReplayFromPath(p)
+		}
+	}
+
+	imgui.SameLine()
+
+	if !hasLazerPath {
+		imgui.BeginDisabled()
+	}
+
+	if imgui.ButtonV(lazerLabel+"##sellazerreplay", vec2(w2, bHeight)) {
+		l.openLazerReplayPopup()
+	}
+
+	if !hasLazerPath {
+		imgui.EndDisabled()
+		if imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled) {
+			setTooltip(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
 		}
 	}
 
@@ -930,6 +1044,25 @@ func (l *launcher) selectReplay() {
 
 	imgui.UnindentV(5)
 	imgui.PopFont()
+}
+
+func (l *launcher) openLazerReplayPopup() {
+	if l.lazerReplayPopup == nil {
+		l.lazerReplayPopup = newLazerReplayPopup(l)
+	}
+
+	inStack := false
+	for _, p := range l.popupStack {
+		if p == l.lazerReplayPopup {
+			inStack = true
+			break
+		}
+	}
+	if !inStack {
+		l.openPopup(l.lazerReplayPopup)
+	}
+
+	l.lazerReplayPopup.load(l.currentLazerRealmPath())
 }
 
 func (l *launcher) trySelectReplayFromPath(p string) {
@@ -970,17 +1103,14 @@ func (l *launcher) trySelectReplaysFromPaths(p []string) {
 		found := false
 
 		for _, replay := range replays {
-			for _, bMap := range l.beatmaps {
-				if strings.ToLower(bMap.MD5) == strings.ToLower(replay.parsedReplay.BeatmapMD5) {
-					launcherConfig.CurrentMode = Knockout
-					l.bld.setMap(bMap)
-
-					found = true
-					break
+			if bMap, ok := l.findMapByMD5(replay.parsedReplay.BeatmapMD5); ok {
+				if err := l.ensureLazerBeatmapMaterialized(bMap); err != nil {
+					log.Printf("Failed to materialize beatmap for replay: %v", err)
 				}
-			}
+				launcherConfig.CurrentMode = Knockout
+				l.bld.setMap(bMap)
 
-			if found {
+				found = true
 				break
 			}
 		}
@@ -1007,15 +1137,16 @@ func (l *launcher) trySelectReplaysFromPaths(p []string) {
 }
 
 func (l *launcher) trySelectReplay(replay *knockoutReplay) {
-	for _, bMap := range l.beatmaps {
-		if strings.ToLower(bMap.MD5) == strings.ToLower(replay.parsedReplay.BeatmapMD5) {
-			launcherConfig.CurrentMode = Replay
-			l.bld.replayPath = replay.path
-			l.bld.setMap(bMap)
-			l.bld.setReplay(replay.parsedReplay)
-
-			return
+	if bMap, ok := l.findMapByMD5(replay.parsedReplay.BeatmapMD5); ok {
+		if err := l.ensureLazerBeatmapMaterialized(bMap); err != nil {
+			log.Printf("Failed to materialize beatmap for replay: %v", err)
 		}
+		launcherConfig.CurrentMode = Replay
+		l.bld.replayPath = replay.path
+		l.bld.setMap(bMap)
+		l.bld.setReplay(replay.parsedReplay)
+
+		return
 	}
 
 	showMessage(mError, "%s", i18n.T("Replay uses an unknown map. Please download the map beforehand."))
@@ -1080,6 +1211,11 @@ func (l *launcher) loadReplay(p string) (*knockoutReplay, error) {
 		return nil, errors.New(i18n.T("it's not a replay file"))
 	}
 
+	return l.loadReplayFile(p)
+}
+
+func (l *launcher) loadReplayFile(p string) (*knockoutReplay, error) {
+
 	rData, err := os.ReadFile(p)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("failed to open file: %s"), err)
@@ -1126,6 +1262,18 @@ func (l *launcher) loadReplay(p string) (*knockoutReplay, error) {
 	}, nil
 }
 
+func (l *launcher) newSongSelect() *songSelectPopup {
+	s := newSongSelectPopup(l.bld, l.beatmaps)
+	s.resolveThumbPath = l.resolveLazerThumbnailPath
+	s.ensureMaterializedAsync = l.ensureLazerBeatmapMaterializedAsync
+	s.onMapMaterialized = func(bMap *beatmap.BeatMap) {
+		if l.bld.currentMap == bMap {
+			l.prevMap = nil
+		}
+	}
+	return s
+}
+
 func (l *launcher) showSelect() {
 	bSize := vec2((imgui.WindowWidth()-40)/4, imgui.TextLineHeight()*2)
 
@@ -1133,12 +1281,17 @@ func (l *launcher) showSelect() {
 
 	if imgui.ButtonV(i18n.T("Select map")+"##selmap", bSize) {
 		if l.selectWindow == nil {
-			l.selectWindow = newSongSelectPopup(l.bld, l.beatmaps)
+			l.selectWindow = l.newSongSelect()
 		}
 
 		l.selectWindow.open()
 		l.openPopup(l.selectWindow)
 	}
+
+	imgui.SameLine()
+	imgui.PushFont(Font, 20)
+	l.drawLazerSourceToggle()
+	imgui.PopFont()
 
 	imgui.PopFont()
 
@@ -1161,6 +1314,32 @@ func (l *launcher) showSelect() {
 	imgui.UnindentV(5)
 
 	imgui.PopFont()
+}
+
+func (l *launcher) drawLazerSourceToggle() {
+	hasPath := strings.TrimSpace(l.currentLazerRealmPath()) != ""
+	if !hasPath {
+		imgui.BeginDisabled()
+	}
+
+	changed := imgui.Checkbox(i18n.T("Show Lazer maps")+"##showlazermaps", &launcherConfig.ShowLazerMaps)
+
+	if !hasPath {
+		imgui.EndDisabled()
+		if imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled) {
+			setTooltip(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
+		}
+	}
+
+	if changed && l.mapsLoaded {
+		l.switchBeatmapSource(launcherConfig.ShowLazerMaps)
+	}
+
+	if l.lazerMapsErr != nil {
+		imgui.PushStyleColorVec4(imgui.ColText, vec4(1, 0.4, 0.4, 1))
+		imgui.TextUnformatted(i18n.Tf("Failed to load Lazer maps: %s", l.lazerMapsErr))
+		imgui.PopStyleColor()
+	}
 }
 
 func (l *launcher) drawLowerPanel() {
@@ -1564,6 +1743,20 @@ func (l *launcher) drawConfigPanel() {
 	}
 }
 
+func (l *launcher) isSettingsEditorOpen() bool {
+	if l.currentEditor == nil {
+		return false
+	}
+
+	for _, p := range l.popupStack {
+		if p == l.currentEditor {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (l *launcher) openCurrentSettingsEditor() {
 	saveFunc := func() {
 		settings.SaveCredentials(false)
@@ -1911,10 +2104,13 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 		}
 	}
 
+	childSession := lazer.NewSessionCache(env.DataDir())
 	cmd := exec.Command(dExec, args...)
+	cmd.Env = withEnvOverride(os.Environ(), lazer.EnvSessionCacheDir, childSession.Root())
 
 	rFile, oFile, err := os.Pipe()
 	if err != nil {
+		_ = childSession.Cleanup()
 		panic(err)
 	}
 
@@ -1926,6 +2122,7 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 	if err != nil {
 		_ = rFile.Close()
 		_ = oFile.Close()
+		_ = childSession.Cleanup()
 		l.completeDanserState(nil, false, false)
 		showMessage(mError, i18n.T("danser failed to start! %s"), err.Error())
 		return
@@ -2144,7 +2341,7 @@ func (l *launcher) loadOSZs(names []string) {
 	if reload {
 		l.reloadMaps(func() {
 			if l.selectWindow == nil {
-				l.selectWindow = newSongSelectPopup(l.bld, l.beatmaps)
+				l.selectWindow = l.newSongSelect()
 			}
 
 			if l.bld.knockoutReplays == nil && l.bld.currentReplay == nil {
@@ -2163,17 +2360,10 @@ func (l *launcher) reloadMaps(after func()) {
 
 		// Add to main thread scheduler to avoid race conditions
 		goroutines.CallNonBlockMain(func() {
-			if l.bld.currentMap != nil {
-				for _, b := range l.beatmaps {
-					if b.MD5 == l.bld.currentMap.MD5 {
-						l.bld.currentMap = b
-						break
-					}
-				}
-			}
+			l.reconcileSelectedMap()
 
 			if l.selectWindow != nil {
-				l.selectWindow.setBeatmaps(l.beatmaps)
+				l.syncSelectWindow()
 			}
 
 			if after != nil {

@@ -5,6 +5,7 @@ import (
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/beatmap/difficulty"
 	"github.com/wieku/danser-go/app/i18n"
+	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/math/math32"
 	"github.com/wieku/rplpa"
 	"golang.org/x/exp/constraints"
@@ -36,6 +37,7 @@ type builder struct {
 	pitch floatParam
 
 	currentMap *beatmap.BeatMap
+	lazerRealm string
 
 	replayPath    string
 	currentReplay *rplpa.Replay
@@ -168,6 +170,17 @@ func (b *builder) getArguments() (args []string) {
 	currentPMode := launcherConfig.CurrentPMode
 
 	args = append(args, "-nodbcheck", "-noupdatecheck", "-lang", i18n.GetLanguage())
+
+	if b.currentMap != nil && b.currentMap.BaseDir != "" {
+		realm := b.lazerRealm
+		if strings.TrimSpace(realm) == "" {
+			realm = settings.General.GetLazerRealmPath()
+		}
+
+		if strings.TrimSpace(realm) != "" {
+			args = append(args, "-lazerRealm", realm)
+		}
+	}
 
 	if b.config != "default" {
 		args = append(args, "-settings", b.config)

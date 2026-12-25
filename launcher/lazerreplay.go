@@ -1,0 +1,447 @@
+package launcher
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/i18n"
+	"github.com/wieku/danser-go/app/lazer"
+)
+
+// ReplaySortBy selects the ordering used by the Lazer replay select popup.
+type ReplaySortBy int
+
+const (
+	ReplaySortTitle = ReplaySortBy(iota)
+	ReplaySortArtist
+	ReplaySortScore
+	ReplaySortAccuracy
+	ReplaySortCombo
+	ReplaySortPlayer
+)
+
+var replaySortMethods = []ReplaySortBy{
+	ReplaySortTitle,
+	ReplaySortArtist,
+	ReplaySortScore,
+	ReplaySortAccuracy,
+	ReplaySortCombo,
+	ReplaySortPlayer,
+}
+
+func (s ReplaySortBy) String() string {
+	switch s {
+	case ReplaySortTitle:
+		return i18n.T("Title")
+	case ReplaySortArtist:
+		return i18n.T("Artist")
+	case ReplaySortScore:
+		return i18n.T("Score")
+	case ReplaySortAccuracy:
+		return i18n.T("Accuracy")
+	case ReplaySortCombo:
+		return i18n.T("Combo")
+	case ReplaySortPlayer:
+		return i18n.T("Player")
+	}
+
+	return ""
+}
+
+// lazerReplayEntry pairs a local Lazer score with its matched beatmap metadata.
+type lazerReplayEntry struct {
+	Score   lazer.Score
+	Beatmap *lazer.Beatmap
+	MD5     string
+}
+
+func (e lazerReplayEntry) player() string {
+	if e.Score.Username != "" {
+		return e.Score.Username
+	}
+	if e.Score.ReplayInfo != nil && e.Score.ReplayInfo.Username != "" {
+		return e.Score.ReplayInfo.Username
+	}
+	return ""
+}
+
+func (e lazerReplayEntry) mapTitle() string {
+	if e.Beatmap == nil {
+		return i18n.T("Unknown beatmap")
+	}
+	return fmt.Sprintf("%s - %s [%s]", e.Beatmap.Artist, e.Beatmap.Title, e.Beatmap.DifficultyName)
+}
+
+func (e lazerReplayEntry) scoreValue() int64 {
+	if e.Score.TotalScore != 0 {
+		return e.Score.TotalScore
+	}
+	if e.Score.ReplayInfo != nil {
+		return int64(e.Score.ReplayInfo.Score)
+	}
+	return 0
+}
+
+func (e lazerReplayEntry) comboValue() int64 {
+	if e.Score.MaxCombo != 0 {
+		return e.Score.MaxCombo
+	}
+	if e.Score.ReplayInfo != nil {
+		return int64(e.Score.ReplayInfo.MaxCombo)
+	}
+	return 0
+}
+
+// matchesSearch reports whether the entry's beatmap metadata matches queryLower
+// (expected to be already lowercased and trimmed).
+func (e lazerReplayEntry) matchesSearch(queryLower string) bool {
+	if queryLower == "" {
+		return true
+	}
+
+	if e.Beatmap == nil {
+		return strings.Contains(strings.ToLower(e.mapTitle()), queryLower) ||
+			strings.Contains(strings.ToLower(e.MD5), queryLower)
+	}
+
+	bm := e.Beatmap
+	formatted := fmt.Sprintf("%s - %s [%s]", bm.Artist, bm.Title, bm.DifficultyName)
+	formattedUnicode := fmt.Sprintf("%s - %s [%s]", bm.ArtistUnicode, bm.TitleUnicode, bm.DifficultyName)
+	for _, field := range []string{
+		bm.Title,
+		bm.TitleUnicode,
+		bm.Artist,
+		bm.ArtistUnicode,
+		bm.DifficultyName,
+		bm.Author,
+		formatted,
+		formattedUnicode,
+	} {
+		if field != "" && strings.Contains(strings.ToLower(field), queryLower) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func normalizedLazerAccuracy(acc float64) float64 {
+	if acc > 0 && acc <= 1 {
+		return acc * 100
+	}
+	return acc
+}
+
+// formatLazerAccuracy normalizes Lazer's 0..1 accuracy and displays it as a percentage.
+func formatLazerAccuracy(acc float64) string {
+	return fmt.Sprintf("%.2f%%", normalizedLazerAccuracy(acc))
+}
+
+func compareBeatmapGroup(a, b lazerReplayEntry, primaryArtist bool) int {
+	aKnown := a.Beatmap != nil
+	bKnown := b.Beatmap != nil
+	if aKnown != bKnown {
+		if aKnown {
+			return -1
+		}
+		return 1
+	}
+
+	if aKnown {
+		if primaryArtist {
+			if c := compareStrings(a.Beatmap.Artist, b.Beatmap.Artist); c != 0 {
+				return c
+			}
+			if c := compareStrings(a.Beatmap.Title, b.Beatmap.Title); c != 0 {
+				return c
+			}
+		} else {
+			if c := compareStrings(a.Beatmap.Title, b.Beatmap.Title); c != 0 {
+				return c
+			}
+			if c := compareStrings(a.Beatmap.Artist, b.Beatmap.Artist); c != 0 {
+				return c
+			}
+		}
+		if c := compareStrings(a.Beatmap.DifficultyName, b.Beatmap.DifficultyName); c != 0 {
+			return c
+		}
+		return strings.Compare(strings.ToLower(a.MD5), strings.ToLower(b.MD5))
+	}
+
+	return compareStrings(a.MD5, b.MD5)
+}
+
+// filterAndSortLazerReplayEntries filters entries by beatmap search text and
+// returns a newly allocated sorted slice without mutating entries.
+func filterAndSortLazerReplayEntries(entries []lazerReplayEntry, query string, sortBy ReplaySortBy, ascending bool) []lazerReplayEntry {
+	queryLower := strings.ToLower(strings.TrimSpace(query))
+	out := make([]lazerReplayEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.matchesSearch(queryLower) {
+			out = append(out, e)
+		}
+	}
+
+	slices.SortStableFunc(out, func(a, b lazerReplayEntry) int {
+		switch sortBy {
+		case ReplaySortArtist:
+			c := compareBeatmapGroup(a, b, true)
+			if !ascending {
+				c = -c
+			}
+			if c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.scoreValue(), a.scoreValue()); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Score.ID, b.Score.ID)
+
+		case ReplaySortScore:
+			c := cmp.Compare(a.scoreValue(), b.scoreValue())
+			if !ascending {
+				c = -c
+			}
+			if c != 0 {
+				return c
+			}
+			if c := compareBeatmapGroup(a, b, false); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Score.ID, b.Score.ID)
+
+		case ReplaySortAccuracy:
+			c := cmp.Compare(normalizedLazerAccuracy(a.Score.Accuracy), normalizedLazerAccuracy(b.Score.Accuracy))
+			if !ascending {
+				c = -c
+			}
+			if c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.scoreValue(), a.scoreValue()); c != 0 {
+				return c
+			}
+			if c := compareBeatmapGroup(a, b, false); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Score.ID, b.Score.ID)
+
+		case ReplaySortCombo:
+			c := cmp.Compare(a.comboValue(), b.comboValue())
+			if !ascending {
+				c = -c
+			}
+			if c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.scoreValue(), a.scoreValue()); c != 0 {
+				return c
+			}
+			if c := compareBeatmapGroup(a, b, false); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Score.ID, b.Score.ID)
+
+		case ReplaySortPlayer:
+			c := compareStrings(a.player(), b.player())
+			if !ascending {
+				c = -c
+			}
+			if c != 0 {
+				return c
+			}
+			if c := compareBeatmapGroup(a, b, false); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.scoreValue(), a.scoreValue()); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Score.ID, b.Score.ID)
+
+		default: // ReplaySortTitle
+			c := compareBeatmapGroup(a, b, false)
+			if !ascending {
+				c = -c
+			}
+			if c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.scoreValue(), a.scoreValue()); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Score.ID, b.Score.ID)
+		}
+	})
+
+	return out
+}
+
+// formatLazerMods extracts mod acronyms from Lazer's JSON mod array. Raw strings
+// are passed through so unusual/upcoming formats remain readable.
+func formatLazerMods(modsJSON string) string {
+	trimmed := strings.TrimSpace(modsJSON)
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+
+	var mods []struct {
+		Acronym string `json:"acronym"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &mods); err == nil {
+		acronyms := make([]string, 0, len(mods))
+		for _, m := range mods {
+			if m.Acronym != "" {
+				acronyms = append(acronyms, m.Acronym)
+			}
+		}
+		return strings.Join(acronyms, ", ")
+	}
+
+	return trimmed
+}
+
+// buildLazerReplayEntries filters Lazer scores down to osu!standard scores with
+// an existing local .osr file, matches them to beatmap metadata, and sorts by
+// score descending (with ID as a stable tie-breaker).
+func buildLazerReplayEntries(scores []lazer.Score, beatmaps []lazer.Beatmap) []lazerReplayEntry {
+	byHash := make(map[string]*lazer.Beatmap, len(beatmaps))
+	byMD5 := make(map[string]*lazer.Beatmap, len(beatmaps))
+	for i := range beatmaps {
+		if beatmaps[i].Hash != "" {
+			byHash[strings.ToLower(beatmaps[i].Hash)] = &beatmaps[i]
+		}
+		if beatmaps[i].MD5Hash != "" {
+			byMD5[strings.ToLower(beatmaps[i].MD5Hash)] = &beatmaps[i]
+		}
+	}
+
+	entries := make([]lazerReplayEntry, 0, len(scores))
+	for _, sc := range scores {
+		if !strings.EqualFold(sc.RulesetShort, "osu") {
+			continue
+		}
+		if !sc.Replay.Exists || sc.Replay.Filename == "" || !strings.EqualFold(filepath.Ext(sc.Replay.Filename), ".osr") {
+			continue
+		}
+
+		var bm *lazer.Beatmap
+		if sc.BeatmapHash != "" {
+			key := strings.ToLower(sc.BeatmapHash)
+			bm = byHash[key]
+			if bm == nil {
+				bm = byMD5[key]
+			}
+		}
+		if bm == nil && sc.ReplayInfo != nil && sc.ReplayInfo.BeatmapMD5 != "" {
+			bm = byMD5[strings.ToLower(sc.ReplayInfo.BeatmapMD5)]
+		}
+
+		md5 := ""
+		if bm != nil {
+			md5 = bm.MD5Hash
+		} else if sc.ReplayInfo != nil && sc.ReplayInfo.BeatmapMD5 != "" {
+			md5 = sc.ReplayInfo.BeatmapMD5
+		} else if len(sc.BeatmapHash) == 32 {
+			md5 = sc.BeatmapHash
+		}
+
+		entries = append(entries, lazerReplayEntry{
+			Score:   sc,
+			Beatmap: bm,
+			MD5:     md5,
+		})
+	}
+
+	slices.SortFunc(entries, func(a, b lazerReplayEntry) int {
+		if c := cmp.Compare(b.scoreValue(), a.scoreValue()); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Score.ID, b.Score.ID)
+	})
+
+	return entries
+}
+
+// loadLazerReplayEntries reads the local score list and beatmap metadata from
+// the configured client.realm. It does not modify the lazer installation.
+func loadLazerReplayEntries(realmPath string) ([]lazerReplayEntry, error) {
+	if strings.TrimSpace(realmPath) == "" {
+		return nil, errors.New(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
+	}
+
+	store, err := lazer.Open(realmPath, "")
+	if err != nil {
+		return nil, err
+	}
+
+	scores, err := store.ScoresWithOptions(false, false)
+	if err != nil {
+		return nil, err
+	}
+
+	beatmaps, err := store.BeatmapsWithOptions(true, false, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return buildLazerReplayEntries(scores, beatmaps), nil
+}
+
+// applySelectedLazerReplay finds the matching beatmap in l.lazerBeatmaps,
+// switches to the Lazer source, and configures replay mode.
+func (l *launcher) applySelectedLazerReplay(entry lazerReplayEntry, replay *knockoutReplay) error {
+	md5 := entry.MD5
+	if md5 == "" {
+		md5 = replay.parsedReplay.BeatmapMD5
+	}
+
+	var bMap *beatmap.BeatMap
+	for _, b := range l.lazerBeatmaps {
+		if strings.EqualFold(b.MD5, md5) {
+			bMap = b
+			break
+		}
+	}
+	if bMap == nil {
+		return errors.New(i18n.T("The beatmap for this Lazer replay is not available"))
+	}
+
+	if err := l.ensureLazerBeatmapMaterialized(bMap); err != nil {
+		return err
+	}
+
+	l.activateBeatmapSource(true)
+	launcherConfig.CurrentMode = Replay
+	l.bld.replayPath = entry.Score.Replay.Path
+	l.bld.setMap(bMap)
+	l.bld.setReplay(replay.parsedReplay)
+
+	return nil
+}
+
+// selectLazerReplay parses the local .osr, materializes the matching Lazer
+// beatmap (using the cached list when possible), switches to the Lazer source
+// and configures replay mode.
+func (l *launcher) selectLazerReplay(entry lazerReplayEntry) error {
+	if !entry.Score.Replay.Exists || entry.Score.Replay.Path == "" {
+		return errors.New(i18n.T("No local replay file for this score"))
+	}
+
+	replay, err := l.loadReplayFile(entry.Score.Replay.Path)
+	if err != nil {
+		return err
+	}
+
+	if err := l.ensureLazerBeatmaps(); err != nil {
+		return err
+	}
+
+	return l.applySelectedLazerReplay(entry, replay)
+}

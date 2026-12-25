@@ -15,38 +15,44 @@ import (
 )
 
 var launcherConfig = &launcherConf{
-	Profile:          nil,
-	Language:         i18n.LangAuto,
-	CheckForUpdates:  false,
-	ShowFileAfter:    true,
-	PreviewSelected:  true,
-	PreviewVolume:    0.25,
-	SortMapsBy:       Title,
-	SortAscending:    true,
-	LoadLatestReplay: false,
-	SkipMapUpdate:    false,
-	AutoRefreshDB:    false,
-	ShowJSONPaths:    false,
-	CurrentMode:      CursorDance,
-	CurrentPMode:     Watch,
+	Profile:                   nil,
+	Language:                  i18n.LangAuto,
+	CheckForUpdates:           false,
+	ShowFileAfter:             true,
+	PreviewSelected:           true,
+	PreviewVolume:             0.25,
+	SortMapsBy:                Title,
+	SortAscending:             true,
+	SortLazerReplaysBy:        ReplaySortTitle,
+	SortLazerReplaysAscending: true,
+	LoadLatestReplay:          false,
+	ShowLazerMaps:             false,
+	SkipMapUpdate:             false,
+	AutoRefreshDB:             false,
+	ShowJSONPaths:             false,
+	CurrentMode:               CursorDance,
+	CurrentPMode:              Watch,
 }
 
 type launcherConf struct {
-	Profile          *string
-	Language         string
-	CheckForUpdates  bool
-	ShowFileAfter    bool
-	PreviewSelected  bool
-	PreviewVolume    float64
-	SortMapsBy       SortBy
-	SortAscending    bool
-	LoadLatestReplay bool
-	SkipMapUpdate    bool
-	AutoRefreshDB    bool
-	ShowJSONPaths    bool
-	LastKnockoutPath string
-	CurrentMode      Mode
-	CurrentPMode     PMode
+	Profile                   *string
+	Language                  string
+	CheckForUpdates           bool
+	ShowFileAfter             bool
+	PreviewSelected           bool
+	PreviewVolume             float64
+	SortMapsBy                SortBy
+	SortAscending             bool
+	SortLazerReplaysBy        ReplaySortBy
+	SortLazerReplaysAscending bool
+	LoadLatestReplay          bool
+	ShowLazerMaps             bool
+	SkipMapUpdate             bool
+	AutoRefreshDB             bool
+	ShowJSONPaths             bool
+	LastKnockoutPath          string
+	CurrentMode               Mode
+	CurrentPMode              PMode
 }
 
 func loadLauncherConfig() {
@@ -93,6 +99,7 @@ func loadLauncherConfig() {
 
 	launcherConfig.CurrentMode = mutils.Clamp(launcherConfig.CurrentMode, CursorDance, Play)
 	launcherConfig.CurrentPMode = mutils.Clamp(launcherConfig.CurrentPMode, Watch, Screenshot)
+	launcherConfig.SortLazerReplaysBy = mutils.Clamp(launcherConfig.SortLazerReplaysBy, ReplaySortTitle, ReplaySortPlayer)
 
 	saveLauncherConfig()
 }

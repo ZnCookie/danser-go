@@ -3,9 +3,9 @@ package launcher
 import (
 	"cmp"
 	"fmt"
+	"log"
 	"math"
 	"math/rand"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,7 +16,6 @@ import (
 
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/i18n"
-	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/bass"
 	"github.com/wieku/danser-go/framework/graphics/texture"
 	"github.com/wieku/danser-go/framework/math/animation"
@@ -109,6 +108,12 @@ type songSelectPopup struct {
 
 	comboOpened bool
 	scrolling   bool
+
+	resolveThumbPath        func(*beatmap.BeatMap) string
+	ensureMaterializedAsync func(*beatmap.BeatMap, func(error))
+	onMapMaterialized       func(*beatmap.BeatMap)
+	previewSeq              uint64
+	pendingPreviewMap       *beatmap.BeatMap
 }
 
 func newSongSelectPopup(bld *builder, beatmaps []*beatmap.BeatMap) *songSelectPopup {
@@ -411,6 +416,12 @@ func (m *songSelectPopup) drawSongSelect() {
 					if !isPreviewed && launcherConfig.PreviewSelected {
 						m.stopPreview()
 						m.startPreview(bMap)
+					} else {
+						m.materializeAndRun(bMap, func(err error) {
+							if err != nil {
+								log.Printf("Failed to materialize selected beatmap: %v", err)
+							}
+						})
 					}
 
 					m.opened = false
@@ -460,7 +471,10 @@ func (m *songSelectPopup) showMapTooltip(bMap *beatmap.BeatMap) {
 
 	cPos := imgui.CursorPos()
 
-	thumbPath := filepath.Join(settings.General.GetSongsDir(), bMap.Dir, bMap.Bg)
+	thumbPath := bMap.GetPath(bMap.Bg)
+	if m.resolveThumbPath != nil {
+		thumbPath = m.resolveThumbPath(bMap)
+	}
 
 	if m.lastThumbPath != thumbPath {
 		if m.thumbTex != nil {
@@ -550,6 +564,24 @@ func (m *songSelectPopup) showMapTooltip(bMap *beatmap.BeatMap) {
 	imgui.EndTooltip()
 }
 
+func (m *songSelectPopup) materializeAndRun(bMap *beatmap.BeatMap, onReady func(error)) {
+	if m.ensureMaterializedAsync == nil {
+		if onReady != nil {
+			onReady(nil)
+		}
+		return
+	}
+
+	m.ensureMaterializedAsync(bMap, func(err error) {
+		if err == nil && m.onMapMaterialized != nil {
+			m.onMapMaterialized(bMap)
+		}
+		if onReady != nil {
+			onReady(err)
+		}
+	})
+}
+
 func (m *songSelectPopup) selectRandom() {
 	if len(m.searchResults) == 0 {
 		return
@@ -565,6 +597,12 @@ func (m *songSelectPopup) selectRandom() {
 	if launcherConfig.PreviewSelected {
 		m.stopPreview()
 		m.startPreview(bMap)
+	} else {
+		m.materializeAndRun(bMap, func(err error) {
+			if err != nil {
+				log.Printf("Failed to materialize selected beatmap: %v", err)
+			}
+		})
 	}
 }
 
@@ -591,10 +629,18 @@ func (m *songSelectPopup) selectNewest() {
 	if launcherConfig.PreviewSelected {
 		m.stopPreview()
 		m.startPreview(selectMap)
+	} else {
+		m.materializeAndRun(selectMap, func(err error) {
+			if err != nil {
+				log.Printf("Failed to materialize selected beatmap: %v", err)
+			}
+		})
 	}
 }
 
 func (m *songSelectPopup) stopPreview() {
+	m.previewSeq++
+	m.pendingPreviewMap = nil
 	if m.PreviewedSong != nil {
 		m.PreviewedSong.Stop()
 		m.PreviewedSong = nil
@@ -603,6 +649,24 @@ func (m *songSelectPopup) stopPreview() {
 }
 
 func (m *songSelectPopup) startPreview(bMap *beatmap.BeatMap) {
+	m.previewSeq++
+	seq := m.previewSeq
+	m.pendingPreviewMap = bMap
+
+	m.materializeAndRun(bMap, func(err error) {
+		if seq != m.previewSeq || m.pendingPreviewMap != bMap {
+			return
+		}
+		m.pendingPreviewMap = nil
+		if err != nil {
+			log.Printf("Failed to materialize beatmap for preview: %v", err)
+			return
+		}
+		m.playPreview(bMap)
+	})
+}
+
+func (m *songSelectPopup) playPreview(bMap *beatmap.BeatMap) {
 	cT := qpc.GetMilliTimeF()
 
 	var track *bass.TrackBass
