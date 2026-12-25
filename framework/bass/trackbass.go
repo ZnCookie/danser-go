@@ -93,20 +93,30 @@ func (track *TrackBass) AddSilence(seconds float64) {
 }
 
 func (track *TrackBass) Play() {
+	mixer := getMasterMixer()
+	if mixer == 0 {
+		return
+	}
+
 	track.SetVolume(settings.Audio.GeneralVolume * settings.Audio.MusicVolume)
 
-	C.BASS_Mixer_StreamAddChannel(masterMixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
+	C.BASS_Mixer_StreamAddChannel(mixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
 
 	track.playing = true
 	track.addedToMixer = true
 }
 
 func (track *TrackBass) PlayV(volume float64) {
+	mixer := getMasterMixer()
+	if mixer == 0 {
+		return
+	}
+
 	track.SetVolume(volume)
 
 	track.playing = true
 
-	C.BASS_Mixer_StreamAddChannel(masterMixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
+	C.BASS_Mixer_StreamAddChannel(mixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
 	track.addedToMixer = true
 }
 

@@ -9,6 +9,7 @@ import "C"
 import (
 	"io/ioutil"
 	"os"
+	"sync"
 	"unsafe"
 
 	"github.com/wieku/danser-go/app/settings"
@@ -25,11 +26,22 @@ type Sample struct {
 	bassSample C.DWORD
 }
 
-var loopingStreams = make(map[*SampleChannel]int)
+var (
+	loopMu         sync.Mutex
+	loopingStreams = make(map[*SampleChannel]int)
+)
 
 func StopLoops() {
+	loopMu.Lock()
+	channels := make([]*SampleChannel, 0, len(loopingStreams))
 	for k := range loopingStreams {
-		StopSample(k)
+		channels = append(channels, k)
+	}
+	clear(loopingStreams)
+	loopMu.Unlock()
+
+	for _, k := range channels {
+		stopSampleChannel(k)
 	}
 }
 
@@ -82,7 +94,8 @@ func (sample *Sample) PlayLoop() *SampleChannel {
 func (sample *Sample) PlayV(volume float64) *SampleChannel {
 	channel := &SampleChannel{source: sample.bassSample}
 
-	if channel.source == 0 {
+	mixer := getMasterMixer()
+	if channel.source == 0 || mixer == 0 {
 		return channel
 	}
 
@@ -91,7 +104,7 @@ func (sample *Sample) PlayV(volume float64) *SampleChannel {
 	if channel.channel != 0 {
 		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(volume))
 
-		C.BASS_Mixer_StreamAddChannel(masterMixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
+		C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
 	}
 
 	return channel
@@ -120,7 +133,8 @@ func (sample *Sample) PlayRVLoop(volume float64) *SampleChannel {
 func (sample *Sample) PlayRVPos(volume float64, balance float64) *SampleChannel {
 	channel := &SampleChannel{source: sample.bassSample}
 
-	if channel.source == 0 {
+	mixer := getMasterMixer()
+	if channel.source == 0 || mixer == 0 {
 		return channel
 	}
 
@@ -130,7 +144,7 @@ func (sample *Sample) PlayRVPos(volume float64, balance float64) *SampleChannel 
 		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(settings.Audio.GeneralVolume*settings.Audio.SampleVolume*volume))
 		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_PAN, C.float(balance))
 
-		C.BASS_Mixer_StreamAddChannel(masterMixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
+		C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
 	}
 
 	return channel
@@ -145,7 +159,9 @@ func (sample *Sample) PlayRVPosLoop(volume float64, balance float64) *SampleChan
 }
 
 func setLoop(channel *SampleChannel) {
+	loopMu.Lock()
 	loopingStreams[channel] = 1
+	loopMu.Unlock()
 
 	if channel.channel != 0 {
 		C.BASS_ChannelFlags(channel.channel, C.BASS_SAMPLE_LOOP, C.BASS_SAMPLE_LOOP)
@@ -159,8 +175,14 @@ func SetRate(channel *SampleChannel, rate float64) {
 }
 
 func StopSample(channel *SampleChannel) {
+	loopMu.Lock()
 	delete(loopingStreams, channel)
+	loopMu.Unlock()
 
+	stopSampleChannel(channel)
+}
+
+func stopSampleChannel(channel *SampleChannel) {
 	if channel.channel != 0 {
 		C.BASS_Mixer_ChannelRemove(channel.channel)
 
