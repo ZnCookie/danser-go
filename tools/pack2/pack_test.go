@@ -324,6 +324,44 @@ func TestPackDirHardeningRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("relative dangling symlink inside symlinked dir resolves against physical parent", func(t *testing.T) {
+		tmp := t.TempDir()
+		realDir := filepath.Join(tmp, "sub", "real_dir")
+		srcDir := filepath.Join(tmp, "sub", "src")
+		if err := os.MkdirAll(realDir, 0755); err != nil {
+			t.Fatalf("MkdirAll realDir failed: %v", err)
+		}
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("MkdirAll srcDir failed: %v", err)
+		}
+		linkDir := filepath.Join(tmp, "link_dir")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatalf("Symlink linkDir failed: %v", err)
+		}
+		dstLink := filepath.Join(linkDir, "dangling.zip")
+		if err := os.Symlink(filepath.Join("..", "src", "out.zip"), dstLink); err != nil {
+			t.Fatalf("Symlink dstLink failed: %v", err)
+		}
+
+		wantTarget := filepath.Join(srcDir, "out.zip")
+		gotTarget, ok := resolvePathWithSymlinks(dstLink)
+		if !ok {
+			t.Fatalf("resolvePathWithSymlinks(%q) returned ok=false", dstLink)
+		}
+		if realWant, err := filepath.EvalSymlinks(srcDir); err == nil {
+			wantTarget = filepath.Join(realWant, "out.zip")
+		}
+		if gotTarget != wantTarget {
+			t.Fatalf("resolvePathWithSymlinks(%q) = %q, want %q", dstLink, gotTarget, wantTarget)
+		}
+		if err := packDir(dstLink, srcDir); err == nil {
+			t.Fatal("expected error for relative dangling symlink resolving physically inside srcDir")
+		}
+		if _, statErr := os.Stat(filepath.Join(srcDir, "out.zip")); !os.IsNotExist(statErr) {
+			t.Errorf("expected target inside srcDir not to be created, stat err = %v", statErr)
+		}
+	})
+
 	t.Run("symlink inside source pointing to external dst is rejected", func(t *testing.T) {
 		tmp := t.TempDir()
 		srcDir := filepath.Join(tmp, "src")

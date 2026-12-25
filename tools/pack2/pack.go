@@ -44,7 +44,11 @@ func resolvePathWithSymlinks(p string) (string, bool) {
 					return "", false
 				}
 				if !filepath.IsAbs(target) {
-					target = filepath.Join(filepath.Dir(cur), target)
+					dir := filepath.Dir(cur)
+					if resolvedDir, derr := filepath.EvalSymlinks(dir); derr == nil {
+						dir = resolvedDir
+					}
+					target = filepath.Join(dir, target)
 				}
 				for i := len(tail) - 1; i >= 0; i-- {
 					target = filepath.Join(target, tail[i])
