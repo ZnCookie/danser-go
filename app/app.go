@@ -188,7 +188,7 @@ var valueTakingFlags = map[string]struct{}{
 	"out": {}, "ss": {}, "mods": {}, "mods2": {},
 	"replay": {}, "r": {}, "skin": {},
 	"ar": {}, "od": {}, "cs": {}, "hp": {},
-	"offset": {}, "sPatch": {},
+	"offset": {}, "sPatch": {}, "lazerRealm": {},
 }
 
 // prescanLangFlag scans args for -lang/--lang using the same termination and
@@ -302,6 +302,7 @@ type cliFlags struct {
 	hp              *float64
 	offset          *int
 	sPatch          *string
+	lazerRealm      *string
 }
 
 func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *bool) *cliFlags {
@@ -372,6 +373,8 @@ func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *boo
 
 	f.sPatch = fs.String("sPatch", "", i18n.T("Patches the currently loaded settings"))
 
+	f.lazerRealm = fs.String("lazerRealm", "", i18n.T("Specify the path to osu!lazer's client.realm file. Loads beatmaps from osu!lazer without using or modifying danser's beatmap database"))
+
 	return f
 }
 
@@ -404,6 +407,7 @@ func run() {
 		mods, mods2, replay, skin := f.mods, f.mods2, f.replay, f.skin
 		noDbCheck, noUpdCheck := f.noDbCheck, f.noUpdCheck
 		ar, od, cs, hp, offset, sPatch := f.ar, f.od, f.cs, f.hp, f.offset, f.sPatch
+		lazerRealm := f.lazerRealm
 
 		i18n.SetLanguage(*lang)
 
@@ -559,66 +563,76 @@ func run() {
 		setPlayer(nil)
 		var beatMap *beatmap.BeatMap = nil
 
+		initLazerSession()
+
 		if !closeAfterSettingsLoad {
-			err := database.Init()
-			if err != nil {
-				log.Println("Failed to initialize database:", err)
+			if strings.TrimSpace(*lazerRealm) != "" {
+				var err error
+				beatMap, err = loadLazerBeatmap(*lazerRealm, *md5, *id)
+				if err != nil {
+					panic(i18n.Tf("Failed to load osu!lazer beatmap: %s", err))
+				}
 			} else {
-				beatmaps := database.LoadBeatmaps(*noDbCheck, nil)
-
-				if *id > -1 {
-					for _, b := range beatmaps {
-						if b.ID == *id {
-							beatMap = b
-
-							break
-						}
-					}
-				} else if *md5 != "" {
-					for _, b := range beatmaps {
-						if strings.EqualFold(b.MD5, *md5) {
-							beatMap = b
-
-							break
-						}
-					}
+				err := database.Init()
+				if err != nil {
+					log.Println("Failed to initialize database:", err)
 				} else {
-					for _, b := range beatmaps {
-						if (*artist == "" || strings.EqualFold(*artist, b.Artist)) &&
-							(*title == "" || strings.EqualFold(*title, b.Name)) &&
-							(*difficulty == "" || strings.EqualFold(*difficulty, b.Difficulty)) &&
-							(*creator == "" || strings.EqualFold(*creator, b.Creator)) {
-							beatMap = b
+					beatmaps := database.LoadBeatmaps(*noDbCheck, nil)
 
-							break
-						}
-					}
-
-					if beatMap == nil {
-						log.Println("Beatmap with exact parameters not found, searching partially...")
+					if *id > -1 {
 						for _, b := range beatmaps {
-							if (*artist == "" || strings.Contains(strings.ToLower(b.Artist), strings.ToLower(*artist))) &&
-								(*title == "" || strings.Contains(strings.ToLower(b.Name), strings.ToLower(*title))) &&
-								(*difficulty == "" || strings.Contains(strings.ToLower(b.Difficulty), strings.ToLower(*difficulty))) &&
-								(*creator == "" || strings.Contains(strings.ToLower(b.Creator), strings.ToLower(*creator))) {
+							if b.ID == *id {
 								beatMap = b
 
 								break
 							}
 						}
+					} else if *md5 != "" {
+						for _, b := range beatmaps {
+							if strings.EqualFold(b.MD5, *md5) {
+								beatMap = b
+
+								break
+							}
+						}
+					} else {
+						for _, b := range beatmaps {
+							if (*artist == "" || strings.EqualFold(*artist, b.Artist)) &&
+								(*title == "" || strings.EqualFold(*title, b.Name)) &&
+								(*difficulty == "" || strings.EqualFold(*difficulty, b.Difficulty)) &&
+								(*creator == "" || strings.EqualFold(*creator, b.Creator)) {
+								beatMap = b
+
+								break
+							}
+						}
+
+						if beatMap == nil {
+							log.Println("Beatmap with exact parameters not found, searching partially...")
+							for _, b := range beatmaps {
+								if (*artist == "" || strings.Contains(strings.ToLower(b.Artist), strings.ToLower(*artist))) &&
+									(*title == "" || strings.Contains(strings.ToLower(b.Name), strings.ToLower(*title))) &&
+									(*difficulty == "" || strings.Contains(strings.ToLower(b.Difficulty), strings.ToLower(*difficulty))) &&
+									(*creator == "" || strings.Contains(strings.ToLower(b.Creator), strings.ToLower(*creator))) {
+									beatMap = b
+
+									break
+								}
+							}
+						}
 					}
 				}
-			}
 
-			if beatMap == nil {
-				log.Println("Beatmap not found, closing...")
-				closeAfterSettingsLoad = true
-			} else {
-				beatMap.UpdatePlayStats()
-				database.UpdatePlayStats(beatMap)
-			}
+				if beatMap == nil {
+					log.Println("Beatmap not found, closing...")
+					closeAfterSettingsLoad = true
+				} else {
+					beatMap.UpdatePlayStats()
+					database.UpdatePlayStats(beatMap)
+				}
 
-			database.Close()
+				database.Close()
+			}
 		}
 
 		assets.Init(build.Stream == "Dev")
@@ -652,6 +666,7 @@ func run() {
 		}
 
 		if closeAfterSettingsLoad {
+			cleanupLazerSession()
 			os.Exit(0)
 		}
 
@@ -670,6 +685,8 @@ func run() {
 		if strings.TrimSpace(*skin) != "" {
 			settings.Skin.CurrentSkin = *skin
 		}
+
+		prepareLazerSkins(*lazerRealm)
 
 		if *quickstart {
 			settings.SKIP = true
@@ -1285,6 +1302,7 @@ func closeHandler(err any, stackTrace []string) {
 	if shouldReleaseRuntimeResources(loopStopped, stateStopped) {
 		bass.Close()
 	}
+	cleanupLazerSession()
 	settings.CloseWatcher()
 	discord.Disconnect()
 	platform.EnableQuickEdit()

@@ -58,6 +58,17 @@ func TestPrescanLangFlag(t *testing.T) {
 			wantOK: false,
 		},
 		{
+			name:   "lazerRealm consuming -lang as its value",
+			args:   []string{"-lazerRealm", "-lang", "zh-CN"},
+			wantOK: false,
+		},
+		{
+			name:     "lazerRealm before lang",
+			args:     []string{"-lazerRealm", "/tmp/client.realm", "-lang", "zh-CN"},
+			wantLang: "zh-CN",
+			wantOK:   true,
+		},
+		{
 			name:   "double dash terminator stops scan",
 			args:   []string{"--", "-lang", "en"},
 			wantOK: false,
