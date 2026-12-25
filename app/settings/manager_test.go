@@ -186,6 +186,12 @@ func TestStartAndCloseWatcherRaceFree(t *testing.T) {
 	if first == nil || second == nil || first == second {
 		t.Fatalf("expected distinct active watchers on replace, got first=%v second=%v", first, second)
 	}
+	if isActiveWatcher(first) {
+		t.Fatalf("expected replaced watcher to report inactive")
+	}
+	if !isActiveWatcher(second) {
+		t.Fatalf("expected current watcher to report active")
+	}
 
 	// Reload originating from a stale watcher must be ignored.
 	origCfg := NewConfigFile()
@@ -203,4 +209,7 @@ func TestStartAndCloseWatcherRaceFree(t *testing.T) {
 	}
 
 	CloseWatcher()
+	if isActiveWatcher(second) {
+		t.Fatalf("expected closed watcher to report inactive")
+	}
 }

@@ -142,14 +142,27 @@ func setupWatcher(file string) {
 
 					time.Sleep(time.Millisecond * 200)
 
-					sFile, _ := os.Open(event.Name)
+					if !isActiveWatcher(w) {
+						return
+					}
+
+					sFile, err := os.Open(event.Name)
+					if err != nil {
+						log.Println(err)
+						continue
+					}
 
 					loaded, err := LoadConfig(sFile)
 					if err != nil {
+						_ = sFile.Close()
 						panic(err)
 					}
 
-					sFile.Close()
+					_ = sFile.Close()
+
+					if !isActiveWatcher(w) {
+						return
+					}
 
 					loaded.Save("", false)
 
@@ -164,6 +177,13 @@ func setupWatcher(file string) {
 			}
 		}
 	})
+}
+
+func isActiveWatcher(w *fsnotify.Watcher) bool {
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	return w != nil && watcher == w
 }
 
 func closeWatcherLocked() {
