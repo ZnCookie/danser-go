@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/platform"
@@ -25,11 +26,13 @@ type VideoDecoder struct {
 	decodingQueue chan Frame
 	readyQueue    chan Frame
 
+	mu       sync.Mutex
+	stopCh   chan struct{}
 	command  *exec.Cmd
 	pipe     io.ReadCloser
 	running  bool
 	wg       *sync.WaitGroup
-	finished bool
+	finished atomic.Bool
 	format   pixconv.PixFmt
 }
 
@@ -62,21 +65,40 @@ func NewVideoDecoder(filePath string) *VideoDecoder {
 	return decoder
 }
 
-func (dec *VideoDecoder) StartFFmpeg(millis int64) {
-	if dec.running {
-		dec.running = false
-		close(dec.decodingQueue)
+// Stop terminates any running ffmpeg decoder process and waits for the
+// reader goroutine to exit before reaping the process. It is idempotent.
+func (dec *VideoDecoder) Stop() {
+	dec.mu.Lock()
+	defer dec.mu.Unlock()
 
-		dec.wg.Wait()
-
-		if dec.command != nil {
-			err := dec.command.Process.Kill()
-			if err != nil {
-				panic(err)
-			}
-		}
+	if dec.stopCh == nil {
+		return
 	}
 
+	close(dec.stopCh)
+	dec.stopCh = nil
+	dec.running = false
+
+	if dec.command != nil && dec.command.Process != nil {
+		_ = dec.command.Process.Kill()
+	}
+
+	dec.wg.Wait()
+
+	if dec.command != nil {
+		_ = dec.command.Wait()
+		dec.command = nil
+		dec.pipe = nil
+	}
+}
+
+func (dec *VideoDecoder) StartFFmpeg(millis int64) {
+	dec.Stop()
+
+	dec.mu.Lock()
+	defer dec.mu.Unlock()
+
+	dec.finished.Store(false)
 	dec.wg.Add(1)
 
 	var args []string
@@ -127,41 +149,62 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 		panic(fmt.Sprintf("Failed to start ffmpeg decoder. Error: %s", err))
 	}
 
-	dec.running = true
+	stopCh := make(chan struct{})
+	decodingQueue := make(chan Frame, BufferSize)
+	readyQueue := make(chan Frame, BufferSize)
+	pipe := dec.pipe
 
-	dec.decodingQueue = make(chan Frame, BufferSize)
-	dec.readyQueue = make(chan Frame, BufferSize)
+	dec.stopCh = stopCh
+	dec.running = true
+	dec.decodingQueue = decodingQueue
+	dec.readyQueue = readyQueue
 
 	for range BufferSize {
-		dec.decodingQueue <- make([]byte, dec.Metadata.Width*dec.Metadata.Height*3)
+		decodingQueue <- make([]byte, dec.Metadata.Width*dec.Metadata.Height*3)
 	}
 
 	goroutines.RunOS(func() {
-		for dec.running {
-			frame, opened := <-dec.decodingQueue
-			if !opened {
-				break
+		defer dec.wg.Done()
+
+		for {
+			var (
+				frame  Frame
+				opened bool
+			)
+			select {
+			case <-stopCh:
+				return
+			case frame, opened = <-decodingQueue:
+				if !opened {
+					return
+				}
 			}
 
 			var err1 error
 
 			if dec.format == pixconv.RGB {
-				_, err1 = io.ReadFull(dec.pipe, frame)
+				_, err1 = io.ReadFull(pipe, frame)
 			} else {
-				_, err1 = io.ReadFull(dec.pipe, readBuffer)
+				_, err1 = io.ReadFull(pipe, readBuffer)
 
 				pixconv.Convert(readBuffer, dec.format, frame, pixconv.RGB, dec.Metadata.Width, dec.Metadata.Height)
 			}
 
 			if err1 != nil {
-				dec.running = false
-				dec.finished = true
+				dec.finished.Store(true)
+				select {
+				case <-stopCh:
+				case readyQueue <- frame:
+				}
+				return
 			}
 
-			dec.readyQueue <- frame
+			select {
+			case <-stopCh:
+				return
+			case readyQueue <- frame:
+			}
 		}
-
-		dec.wg.Done()
 	})
 }
 
@@ -174,5 +217,5 @@ func (dec *VideoDecoder) Free(frame Frame) {
 }
 
 func (dec *VideoDecoder) HasFinished() bool {
-	return dec.finished
+	return dec.finished.Load()
 }

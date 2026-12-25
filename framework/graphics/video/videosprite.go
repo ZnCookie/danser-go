@@ -100,3 +100,9 @@ func (video *Video) Draw(time float64, batch *batch.QuadBatch) {
 
 	video.Sprite.Draw(time, batch)
 }
+
+func (video *Video) Dispose() {
+	if video != nil && video.decoder != nil {
+		video.decoder.Stop()
+	}
+}

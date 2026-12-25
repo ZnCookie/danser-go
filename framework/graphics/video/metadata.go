@@ -40,10 +40,11 @@ type format struct {
 }
 
 func LoadMetadata(path string) *Metadata {
-	_, err := os.Open(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
+	_ = f.Close()
 
 	mData := getProbeOutput(path, false)
 

@@ -19,10 +19,13 @@ import (
 	"github.com/wieku/danser-go/framework/profiler"
 	"github.com/wieku/danser-go/framework/qpc"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 type Storyboard struct {
@@ -40,8 +43,10 @@ type Storyboard struct {
 	zIndex      int64
 	bgFileUsed  bool
 	widescreen  bool
-	shouldRun   bool
-	currentTime float64
+	shouldRun   atomic.Bool
+	threadMu    sync.Mutex
+	threadDone  chan struct{}
+	currentTime atomic.Uint64
 	limiter     *frame.Limiter
 	counter     *frame.Counter
 	numSprites  int
@@ -227,7 +232,7 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 
 	log.Println("Storyboard loaded")
 
-	storyboard.currentTime = -1000000
+	storyboard.currentTime.Store(math.Float64bits(-1000000))
 	storyboard.limiter = frame.NewLimiter(1000)
 	storyboard.counter = frame.NewCounter()
 
@@ -366,37 +371,66 @@ func (storyboard *Storyboard) getSample(sample string) (bassSample *bass.Sample)
 }
 
 func (storyboard *Storyboard) StartThread() {
-	if storyboard.shouldRun {
+	storyboard.threadMu.Lock()
+	if storyboard.shouldRun.Load() {
+		storyboard.threadMu.Unlock()
 		return
 	}
 
+	storyboard.shouldRun.Store(true)
+	done := make(chan struct{})
+	storyboard.threadDone = done
+	storyboard.threadMu.Unlock()
+
 	goroutines.RunOS(func() {
+		defer close(done)
+
 		lastTime := qpc.GetMilliTimeF()
 
-		for storyboard.shouldRun {
+		for storyboard.shouldRun.Load() {
 			time := qpc.GetMilliTimeF()
 			storyboard.counter.PutSample(time - lastTime)
 			lastTime = time
 
-			storyboard.Update(storyboard.currentTime)
+			storyboard.Update(math.Float64frombits(storyboard.currentTime.Load()))
 
 			storyboard.limiter.Sync()
 		}
 	})
-
-	storyboard.shouldRun = true
 }
 
 func (storyboard *Storyboard) StopThread() {
-	storyboard.shouldRun = false
+	storyboard.threadMu.Lock()
+	storyboard.shouldRun.Store(false)
+	done := storyboard.threadDone
+	storyboard.threadDone = nil
+	storyboard.threadMu.Unlock()
+
+	if done != nil {
+		<-done
+	}
 }
 
 func (storyboard *Storyboard) IsThreadRunning() bool {
-	return storyboard.shouldRun
+	return storyboard.shouldRun.Load()
 }
 
 func (storyboard *Storyboard) UpdateTime(time float64) {
-	storyboard.currentTime = time
+	storyboard.currentTime.Store(math.Float64bits(time))
+}
+
+func (storyboard *Storyboard) Dispose() {
+	if storyboard == nil {
+		return
+	}
+
+	storyboard.StopThread()
+
+	for _, s := range storyboard.videos {
+		if vid, ok := s.(*video2.Video); ok {
+			vid.Dispose()
+		}
+	}
 }
 
 func (storyboard *Storyboard) GetFPS() float64 {
