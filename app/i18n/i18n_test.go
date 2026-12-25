@@ -108,6 +108,67 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 	if got := T("Cinema"); got == "Cinema" {
 		t.Errorf("T(\"Cinema\") not translated")
 	}
+
+	// Lazer data source keys must be present in every map.
+	for _, key := range []string{
+		"Show Lazer maps",
+		"Set the osu!lazer database file in Settings -> General to enable",
+		"Loading Lazer maps...\nThis may take a while...",
+		"Failed to load Lazer maps: %s",
+		"Select Lazer replay",
+		"Loading Lazer replays...",
+		"Selecting Lazer replay...",
+		"No local Lazer replays found",
+		"No matching Lazer replays found",
+		"Failed to load Lazer replays: %s",
+		"Failed to select Lazer replay: %s",
+		"Unknown beatmap",
+		"Beatmap",
+		"Player",
+		"Accuracy",
+		"Replay parse failed",
+		"No local replay file for this score",
+		"The beatmap for this Lazer replay is not available",
+	} {
+		if got := T(key); got == key || got == "" {
+			t.Errorf("zhUI missing translation for %q", key)
+		}
+	}
+	for _, key := range []string{
+		"Specify the path to osu!lazer's client.realm file. Loads beatmaps from osu!lazer without using or modifying danser's beatmap database",
+		"Failed to load osu!lazer beatmap: %s",
+		"osu!lazer realm path is empty",
+		"Failed to open osu!lazer database: %s",
+		"Failed to read osu!lazer beatmaps: %s",
+		"Failed to materialize osu!lazer beatmap: %s",
+		"Specify -md5 or -id when using -lazerRealm",
+		"Beatmap not found in osu!lazer database (md5=%q, id=%d)",
+		"Failed to read osu!lazer skins: %s",
+		"Failed to materialize osu!lazer skin %q: %s",
+		"osu!lazer skin %q not found",
+		"Failed to prepare osu!lazer skin %q: %s",
+	} {
+		if got := T(key); got == key || got == "" {
+			t.Errorf("zhCLI missing translation for %q", key)
+		}
+	}
+	if got := SettingLabel("osu!lazer database file"); got == "osu!lazer database file" {
+		t.Error("zhSettingsLabels missing osu!lazer database file")
+	}
+	if got := SettingTooltip("Path to client.realm inside the osu!lazer data directory. Enables loading beatmaps, replays, and legacy skins from osu!lazer read-only without modifying Lazer files or Stable folders"); got == "Path to client.realm inside the osu!lazer data directory. Enables loading beatmaps, replays, and legacy skins from osu!lazer read-only without modifying Lazer files or Stable folders" {
+		t.Error("zhSettingsTooltips missing osu!lazer realm tooltip")
+	}
+	if got := SettingLabel("Show Lazer skins"); got == "Show Lazer skins" {
+		t.Error("zhSettingsLabels missing Show Lazer skins")
+	}
+	if got := SettingTooltip("Show legacy skins imported from osu!lazer instead of Stable's Skins folder. New Lazer skin layouts are not supported"); got == "Show legacy skins imported from osu!lazer instead of Stable's Skins folder. New Lazer skin layouts are not supported" {
+		t.Error("zhSettingsTooltips missing Show Lazer skins tooltip")
+	}
+	for _, key := range []string{"Select osu!lazer database file", "osu!lazer database (*.realm)"} {
+		if got := SettingDialog(key); got == key {
+			t.Errorf("zhSettingsDialogs missing %q", key)
+		}
+	}
 }
 
 func TestDetectAutoEnvFallback(t *testing.T) {
