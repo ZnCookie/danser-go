@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/wieku/danser-go/build"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -11,12 +12,16 @@ import (
 	"time"
 )
 
+const maxUpdateResponseBytes = 1 << 20
+
 // GetLatestVersionFromGitHub makes a request to GitHub and returns url and tag of the latest version found
 func GetLatestVersionFromGitHub() (url string, tag string, err error) {
 	request, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/ZnCookie/danser-go/releases/latest", nil)
 	if err != nil {
 		return "", "", err
 	}
+	request.Header.Set("Accept", "application/vnd.github+json")
+	request.Header.Set("User-Agent", "danser-go")
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	response, err := client.Do(request)
@@ -34,9 +39,13 @@ func GetLatestVersionFromGitHub() (url string, tag string, err error) {
 		Tag string `json:"tag_name"`
 	}
 
-	err = json.NewDecoder(response.Body).Decode(&data)
+	err = json.NewDecoder(io.LimitReader(response.Body, maxUpdateResponseBytes)).Decode(&data)
 	if err != nil {
 		return "", "", err
+	}
+
+	if !strings.HasPrefix(data.URL, "https://") {
+		return "", "", fmt.Errorf("unexpected release URL %q", data.URL)
 	}
 
 	return data.URL, data.Tag, nil
@@ -122,7 +131,7 @@ func parseVersion(version string) (parsedVersion, error) {
 
 	if len(currentSplit) > 1 {
 		suf := currentSplit[1]
-		if !strings.HasPrefix(suf, "dev") {
+		if suf != "dev" && !strings.HasPrefix(suf, "dev-") {
 			var snapStr string
 			if rest, ok := strings.CutPrefix(suf, "snapshot"); ok {
 				snapStr = rest

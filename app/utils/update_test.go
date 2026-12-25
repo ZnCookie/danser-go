@@ -106,6 +106,9 @@ func TestParseAndCompareVersion(t *testing.T) {
 		"0.12.1-beta1",
 		"0.12.1-zh",
 		"0.12.1-stable",
+		"0.12.1-device",
+		"0.12.1-developer",
+		"0.12.1-dev1",
 	}
 	for _, in := range invalid {
 		if _, err := parseVersion(in); err == nil {
