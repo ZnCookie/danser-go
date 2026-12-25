@@ -17,10 +17,35 @@ import (
 	"github.com/wieku/danser-go/framework/math/scaling"
 	"github.com/wieku/danser-go/framework/math/vector"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+var rankingLoadWG sync.WaitGroup
+
+// WaitPendingLoads waits for in-flight asynchronous ranking background reads to
+// finish, bounded by timeout (0 waits indefinitely).
+func WaitPendingLoads(timeout time.Duration) {
+	if timeout <= 0 {
+		rankingLoadWG.Wait()
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		rankingLoadWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
 
 const (
 	img1  = 40 / 0.625
@@ -74,13 +99,30 @@ func NewRankingPanel(cursor *graphics.Cursor, ruleset *osu.OsuRuleSet, hitError 
 	bg.SetColor(color.NewL(0.75))
 
 	bgLoadFunc := func() {
-		image, err := texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), ruleset.GetBeatMap().Dir, ruleset.GetBeatMap().Bg))
-		if err != nil {
-			image, err = assets.GetPixmap("assets/textures/background-1.png")
-			if err != nil {
-				panic(err)
+		var (
+			image *texture.Pixmap
+			err   error
+		)
+
+		func() {
+			if !settings.RECORD {
+				defer rankingLoadWG.Done()
 			}
-		}
+
+			bMap := ruleset.GetBeatMap()
+			if bMap.Bg == "" {
+				err = os.ErrNotExist
+			} else {
+				image, err = texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), bMap.Dir, bMap.Bg))
+			}
+
+			if err != nil {
+				image, err = assets.GetPixmap("assets/textures/background-1.png")
+				if err != nil {
+					panic(err)
+				}
+			}
+		}()
 
 		if image != nil {
 			goroutines.CallNonBlockMain(func() {
@@ -99,6 +141,7 @@ func NewRankingPanel(cursor *graphics.Cursor, ruleset *osu.OsuRuleSet, hitError 
 	if settings.RECORD {
 		bgLoadFunc()
 	} else {
+		rankingLoadWG.Add(1)
 		go bgLoadFunc()
 	}
 

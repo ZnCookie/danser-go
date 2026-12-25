@@ -31,6 +31,7 @@ type VideoDecoder struct {
 	command  *exec.Cmd
 	pipe     io.ReadCloser
 	running  bool
+	disposed bool
 	wg       *sync.WaitGroup
 	finished atomic.Bool
 	format   pixconv.PixFmt
@@ -70,6 +71,20 @@ func NewVideoDecoder(filePath string) *VideoDecoder {
 func (dec *VideoDecoder) Stop() {
 	dec.mu.Lock()
 	defer dec.mu.Unlock()
+	dec.stopLocked()
+}
+
+// Dispose permanently stops the decoder and prevents future StartFFmpeg calls
+// from respawning ffmpeg. It is idempotent.
+func (dec *VideoDecoder) Dispose() {
+	dec.mu.Lock()
+	defer dec.mu.Unlock()
+	dec.disposed = true
+	dec.stopLocked()
+}
+
+func (dec *VideoDecoder) stopLocked() {
+	dec.finished.Store(true)
 
 	if dec.stopCh == nil {
 		return
@@ -79,27 +94,31 @@ func (dec *VideoDecoder) Stop() {
 	dec.stopCh = nil
 	dec.running = false
 
-	if dec.command != nil && dec.command.Process != nil {
-		_ = dec.command.Process.Kill()
+	cmd := dec.command
+	dec.command = nil
+	dec.pipe = nil
+
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
 	}
 
 	dec.wg.Wait()
 
-	if dec.command != nil {
-		_ = dec.command.Wait()
-		dec.command = nil
-		dec.pipe = nil
+	if cmd != nil {
+		_ = cmd.Wait()
 	}
 }
 
 func (dec *VideoDecoder) StartFFmpeg(millis int64) {
-	dec.Stop()
-
 	dec.mu.Lock()
 	defer dec.mu.Unlock()
 
+	if dec.disposed {
+		return
+	}
+
+	dec.stopLocked()
 	dec.finished.Store(false)
-	dec.wg.Add(1)
 
 	var args []string
 
@@ -137,11 +156,15 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 
 	dec.pipe, err = dec.command.StdoutPipe()
 	if err != nil {
+		dec.command = nil
+		dec.pipe = nil
 		panic(err)
 	}
 
 	err = dec.command.Start()
 	if err != nil {
+		dec.command = nil
+		dec.pipe = nil
 		if strings.Contains(err.Error(), "127") || strings.Contains(strings.ToLower(err.Error()), "0xc0000135") {
 			panic(fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err))
 		}
@@ -163,8 +186,12 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 		decodingQueue <- make([]byte, dec.Metadata.Width*dec.Metadata.Height*3)
 	}
 
+	dec.wg.Add(1)
 	goroutines.RunOS(func() {
-		defer dec.wg.Done()
+		defer func() {
+			dec.finished.Store(true)
+			dec.wg.Done()
+		}()
 
 		for {
 			var (
@@ -209,11 +236,41 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 }
 
 func (dec *VideoDecoder) GetFrame() Frame {
-	return <-dec.readyQueue
+	dec.mu.Lock()
+	ready := dec.readyQueue
+	stopCh := dec.stopCh
+	dec.mu.Unlock()
+
+	if ready == nil || stopCh == nil {
+		return nil
+	}
+
+	select {
+	case frame := <-ready:
+		return frame
+	case <-stopCh:
+		return nil
+	}
 }
 
 func (dec *VideoDecoder) Free(frame Frame) {
-	dec.decodingQueue <- frame
+	if frame == nil {
+		return
+	}
+
+	dec.mu.Lock()
+	q := dec.decodingQueue
+	stopCh := dec.stopCh
+	dec.mu.Unlock()
+
+	if q == nil || stopCh == nil {
+		return
+	}
+
+	select {
+	case q <- frame:
+	case <-stopCh:
+	}
 }
 
 func (dec *VideoDecoder) HasFinished() bool {
