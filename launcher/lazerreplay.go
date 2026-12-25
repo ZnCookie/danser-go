@@ -3,7 +3,6 @@ package launcher
 import (
 	"cmp"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -373,7 +372,7 @@ func buildLazerReplayEntries(scores []lazer.Score, beatmaps []lazer.Beatmap) []l
 // the configured client.realm. It does not modify the lazer installation.
 func loadLazerReplayEntries(realmPath string) ([]lazerReplayEntry, error) {
 	if strings.TrimSpace(realmPath) == "" {
-		return nil, errors.New(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
+		return nil, errLazerRealmNotConfigured
 	}
 
 	store, err := lazer.Open(realmPath, "")
@@ -381,7 +380,7 @@ func loadLazerReplayEntries(realmPath string) ([]lazerReplayEntry, error) {
 		return nil, err
 	}
 
-	scores, err := store.ScoresWithOptions(false, false)
+	scores, err := store.OsuScoresWithOptions(false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +409,7 @@ func (l *launcher) applySelectedLazerReplay(entry lazerReplayEntry, replay *knoc
 		}
 	}
 	if bMap == nil {
-		return errors.New(i18n.T("The beatmap for this Lazer replay is not available"))
+		return errLazerBeatmapUnavailable
 	}
 
 	if err := l.ensureLazerBeatmapMaterialized(bMap); err != nil {
@@ -431,7 +430,7 @@ func (l *launcher) applySelectedLazerReplay(entry lazerReplayEntry, replay *knoc
 // and configures replay mode.
 func (l *launcher) selectLazerReplay(entry lazerReplayEntry) error {
 	if !entry.Score.Replay.Exists || entry.Score.Replay.Path == "" {
-		return errors.New(i18n.T("No local replay file for this score"))
+		return errLazerNoLocalReplay
 	}
 
 	replay, err := l.loadReplayFile(entry.Score.Replay.Path)

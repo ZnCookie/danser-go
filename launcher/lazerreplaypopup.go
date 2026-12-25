@@ -1,7 +1,6 @@
 package launcher
 
 import (
-	"errors"
 	"strconv"
 	"strings"
 
@@ -92,14 +91,20 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 	}
 
 	if !entry.Score.Replay.Exists || entry.Score.Replay.Path == "" {
-		p.selectErr = errors.New(i18n.T("No local replay file for this score"))
+		p.selectErr = errLazerNoLocalReplay
 		return
 	}
 
 	realmPath := p.l.currentLazerRealmPath()
 	cacheRoot := p.l.lazerCacheRoot()
 	needMaps := p.l.lazerBeatmaps == nil || p.l.lazerMapsRealm != realmPath
-	var mapsSnapshot []*beatmap.BeatMap
+	var (
+		mapsSnapshot []*beatmap.BeatMap
+		matGen       uint64
+	)
+	p.l.lazerMatMu.Lock()
+	matGen = p.l.lazerMatGen
+	p.l.lazerMatMu.Unlock()
 	if !needMaps {
 		mapsSnapshot = p.l.lazerBeatmaps
 	}
@@ -173,18 +178,23 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 
 			if needMaps {
 				if p.l.currentLazerRealmPath() != realmPath {
-					p.selectErr = errors.New(i18n.T("The beatmap for this Lazer replay is not available"))
+					p.selectErr = errLazerBeatmapUnavailable
 					return
 				}
 				p.l.setLazerBeatmapIndex(realmPath, idx)
-			}
-			if materializedDir != "" {
-				p.l.markLazerSetMaterialized(materializedDir)
+				if materializedDir != "" {
+					p.l.markLazerSetMaterialized(materializedDir)
+				}
+			} else if materializedDir != "" && p.l.currentLazerRealmPath() == realmPath {
+				p.l.markLazerSetMaterializedIfGen(materializedDir, matGen)
 			}
 
 			if err := p.l.applySelectedLazerReplay(entry, replay); err != nil {
 				p.selectErr = err
 				return
+			}
+			if materializedDir != "" && p.l.bld.currentMap != nil && p.l.bld.currentMap.Dir == materializedDir {
+				p.l.prevMap = nil
 			}
 
 			p.closeRequested = true
@@ -208,7 +218,9 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 		return
 	case p.loadErr != nil:
 		imgui.PushStyleColorVec4(imgui.ColText, vec4(1, 0.4, 0.4, 1))
+		imgui.PushTextWrapPos()
 		imgui.TextUnformatted(i18n.Tf("Failed to load Lazer replays: %s", p.loadErr))
+		imgui.PopTextWrapPos()
 		imgui.PopStyleColor()
 		return
 	case len(p.entries) == 0:
@@ -218,7 +230,9 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 
 	if p.selectErr != nil {
 		imgui.PushStyleColorVec4(imgui.ColText, vec4(1, 0.4, 0.4, 1))
+		imgui.PushTextWrapPos()
 		imgui.TextUnformatted(i18n.Tf("Failed to select Lazer replay: %s", p.selectErr))
+		imgui.PopTextWrapPos()
 		imgui.PopStyleColor()
 	}
 
@@ -300,7 +314,7 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 			if label == "" {
 				label = "-"
 			}
-			if imgui.SelectableBoolV(label+"##lazerreplay"+strconv.Itoa(i), false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
+			if imgui.SelectableBoolV(sanitizeImGuiLabel(label)+"##lazerreplay"+strconv.Itoa(i), false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
 				p.selectEntry(*e)
 			}
 

@@ -26,6 +26,7 @@ type timePopup struct {
 	graphStatus string
 
 	timeCMap *beatmap.BeatMap
+	graphSeq uint64
 	peaks    api.StrainPeaks
 	sGraph   *play.StrainGraph
 
@@ -127,29 +128,54 @@ func (m *timePopup) drawStrainGraph() {
 	if m.timeCMap != m.bld.currentMap {
 		m.sGraph = nil
 		m.timeCMap = m.bld.currentMap
-		m.graphStatus = "Loading graph..."
+		m.graphSeq++
 
-		goroutines.Run(func() {
-			defer func() {
-				if err := recover(); err != nil { //TODO: Technically should be fixed but unexpected parsing problem won't crash whole process
-					m.graphStatus = "Failed to load"
-				}
-			}()
+		if m.timeCMap == nil {
+			m.graphStatus = "No map selected"
+		} else {
+			m.graphStatus = "Loading graph..."
+			bMap := m.timeCMap
+			seq := m.graphSeq
+			ensureMat := m.ensureMaterialized
 
-			if m.ensureMaterialized != nil {
-				if err := m.ensureMaterialized(m.timeCMap); err != nil {
-					m.graphStatus = "Failed to load"
-					return
-				}
-			}
+			goroutines.Run(func() {
+				var (
+					peaks  api.StrainPeaks
+					failed bool
+				)
+				func() {
+					defer func() {
+						if err := recover(); err != nil { //TODO: Technically should be fixed but unexpected parsing problem won't crash whole process
+							failed = true
+						}
+					}()
 
-			beatmap.ParseTimingPointsAndPauses(m.timeCMap)
-			beatmap.ParseObjects(m.timeCMap, true, false)
+					if ensureMat != nil {
+						if err := ensureMat(bMap); err != nil {
+							failed = true
+							return
+						}
+					}
 
-			m.peaks = performance.GetDifficultyCalculator().CalculateStrainPeaks(m.timeCMap, m.timeCMap.Diff)
+					beatmap.ParseTimingPointsAndPauses(bMap)
+					beatmap.ParseObjects(bMap, true, false)
 
-			m.graphStatus = ""
-		})
+					peaks = performance.GetDifficultyCalculator().CalculateStrainPeaks(bMap, bMap.Diff)
+				}()
+
+				goroutines.CallNonBlockMain(func() {
+					if m.graphSeq != seq || m.timeCMap != bMap {
+						return
+					}
+					if failed {
+						m.graphStatus = "Failed to load"
+						return
+					}
+					m.peaks = peaks
+					m.graphStatus = ""
+				})
+			})
+		}
 	}
 
 	sHeight := 70

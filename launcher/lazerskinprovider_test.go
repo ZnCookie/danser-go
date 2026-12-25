@@ -81,17 +81,32 @@ func TestBuildLazerSkinOptionsDuplicatesAndSpecialChars(t *testing.T) {
 		t.Errorf("parseComboOption(default) = (%q, %q), want (%q, %q)", val, label, "default", "default")
 	}
 
-	// Verify sanitizeImGuiLabel removes all '##' sequences including runs.
+	// Verify sanitizeImGuiLabel removes all '##' sequences and guards trailing '#'.
 	for _, tc := range []struct{ in, want string }{
 		{"plain", "plain"},
-		{"#", "#"},
+		{"#", "# "},
+		{"Skin#", "Skin# "},
+		{"User##1", "User# #1"},
+		{"##test", "# #test"},
+		{"A###B", "A# # #B"},
 		{"Foo##Bar", "Foo# #Bar"},
-		{"###", "# # #"},
-		{"####", "# # # #"},
+		{"###", "# # # "},
+		{"####", "# # # # "},
 	} {
 		if got := sanitizeImGuiLabel(tc.in); got != tc.want {
 			t.Errorf("sanitizeImGuiLabel(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+
+	// Verify skins with FileCount > 0 and nil Files (as returned by SkinsWithOptions(false, false, false)) are kept.
+	unstat := []lazer.Skin{
+		{ID: "fast111", Name: "Fast Legacy", Kind: lazer.SkinLegacy, FileCount: 3},
+		{ID: "empty222", Name: "Empty", Kind: lazer.SkinLegacy, FileCount: 0},
+	}
+	gotFast := buildLazerSkinOptions(unstat)
+	wantFast := []string{"default", "lazer:fast111|Fast Legacy (Lazer)"}
+	if !slices.Equal(gotFast, wantFast) {
+		t.Errorf("buildLazerSkinOptions(unstat) = %v, want %v", gotFast, wantFast)
 	}
 }
 
@@ -170,7 +185,7 @@ func TestSkinOptionsProviderToggleAndCache(t *testing.T) {
 	if err := os.Chtimes(realmPath, future, future); err != nil {
 		t.Fatal(err)
 	}
-	if opts, ok := provider.options(); ok || opts != nil {
+	if opts, ok := provider.refreshSync(realmPath); ok || opts != nil {
 		t.Errorf("expected cache invalidation fallback, got (%v, %v)", opts, ok)
 	}
 }
@@ -236,14 +251,14 @@ func TestSkinOptionsProviderErrorCachingAndInvalidation(t *testing.T) {
 	}
 
 	// First failed open logs once; repeated calls with unchanged mtime/size do not retry or spam logs.
-	if opts, ok := provider.options(); ok || opts != nil {
+	if opts, ok := provider.refreshSync(realmPath); ok || opts != nil {
 		t.Fatalf("first corrupt realm call = (%v, %v), want (nil, false)", opts, ok)
 	}
 	if got := countLines(); got != 1 {
 		t.Fatalf("log lines after first failure = %d, want 1 (%q)", got, logBuf.String())
 	}
 
-	if opts, ok := provider.options(); ok || opts != nil {
+	if opts, ok := provider.refreshSync(realmPath); ok || opts != nil {
 		t.Fatalf("cached failure call = (%v, %v), want (nil, false)", opts, ok)
 	}
 	if got := countLines(); got != 1 {
@@ -256,7 +271,7 @@ func TestSkinOptionsProviderErrorCachingAndInvalidation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if opts, ok := provider.options(); ok || opts != nil {
+			if opts, ok := provider.refreshSync(realmPath); ok || opts != nil {
 				t.Errorf("concurrent cached failure = (%v, %v), want (nil, false)", opts, ok)
 			}
 		}()
@@ -271,7 +286,7 @@ func TestSkinOptionsProviderErrorCachingAndInvalidation(t *testing.T) {
 	if err := os.Chtimes(realmPath, future, future); err != nil {
 		t.Fatal(err)
 	}
-	if opts, ok := provider.options(); ok || opts != nil {
+	if opts, ok := provider.refreshSync(realmPath); ok || opts != nil {
 		t.Fatalf("after mtime change = (%v, %v), want (nil, false)", opts, ok)
 	}
 	if got := countLines(); got != 2 {
@@ -285,7 +300,7 @@ func TestSkinOptionsProviderErrorCachingAndInvalidation(t *testing.T) {
 	if err := os.Chtimes(realmPath, future, future); err != nil {
 		t.Fatal(err)
 	}
-	if opts, ok := provider.options(); ok || opts != nil {
+	if opts, ok := provider.refreshSync(realmPath); ok || opts != nil {
 		t.Fatalf("after size change = (%v, %v), want (nil, false)", opts, ok)
 	}
 	if got := countLines(); got != 3 {
@@ -294,13 +309,131 @@ func TestSkinOptionsProviderErrorCachingAndInvalidation(t *testing.T) {
 
 	// Changing path to empty invalidates cache and logs once without spamming.
 	cfg.General.OsuLazerRealmPath = ""
-	if opts, ok := provider.options(); ok || opts != nil {
+	if opts, ok := provider.refreshSync(""); ok || opts != nil {
 		t.Fatalf("after empty path = (%v, %v), want (nil, false)", opts, ok)
 	}
-	if opts, ok := provider.options(); ok || opts != nil {
+	if opts, ok := provider.refreshSync(""); ok || opts != nil {
 		t.Fatalf("repeated empty path = (%v, %v), want (nil, false)", opts, ok)
 	}
 	if got := countLines(); got != 4 {
 		t.Fatalf("log lines after repeated empty path = %d, want 4 (%q)", got, logBuf.String())
+	}
+}
+
+func TestSkinOptionsProviderAsyncAndStatThrottle(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	realmPath := filepath.Join(t.TempDir(), "client.realm")
+	if err := os.WriteFile(realmPath, []byte("placeholder"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(realmPath, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		clockMu sync.Mutex
+		now     = baseTime
+	)
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var (
+		loadMu    sync.Mutex
+		loadCalls int
+		skinsResp = []lazer.Skin{
+			{ID: "skin-1", Name: "First Skin", Kind: lazer.SkinLegacy, FileCount: 2},
+		}
+	)
+
+	cfg := settings.NewConfigFile()
+	cfg.Skin.UseLazerSkins = true
+	cfg.General.OsuLazerRealmPath = realmPath
+	provider := &lazerSkinOptionsProvider{
+		getConfig: func() *settings.Config { return cfg },
+		now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+		loadSkins: func(path string) ([]lazer.Skin, error) {
+			loadMu.Lock()
+			loadCalls++
+			resp := skinsResp
+			loadMu.Unlock()
+			started <- struct{}{}
+			<-release
+			return resp, nil
+		},
+	}
+
+	// Cache miss returns ["default"] immediately without blocking while async refresh runs.
+	opts, ok := provider.options()
+	if !ok || !slices.Equal(opts, []string{"default"}) {
+		t.Fatalf("initial async options = (%v, %v), want ([default], true)", opts, ok)
+	}
+	<-started
+
+	// Repeated calls while loading do not spawn duplicate refreshes.
+	if opts2, ok2 := provider.options(); !ok2 || !slices.Equal(opts2, []string{"default"}) {
+		t.Fatalf("in-flight async options = (%v, %v), want ([default], true)", opts2, ok2)
+	}
+	close(release)
+
+	// Wait until background refresh populates the cache.
+	deadline := time.Now().Add(2 * time.Second)
+	wantFirst := []string{"default", "lazer:skin-1|First Skin (Lazer)"}
+	for time.Now().Before(deadline) {
+		got, gotOK := provider.options()
+		if gotOK && slices.Equal(got, wantFirst) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got, gotOK := provider.options(); !gotOK || !slices.Equal(got, wantFirst) {
+		t.Fatalf("loaded async options = (%v, %v), want (%v, true)", got, gotOK, wantFirst)
+	}
+
+	// Mutating mtime within the 1s stat throttle window keeps serving cached options without re-statting.
+	newTime := baseTime.Add(time.Minute)
+	if err := os.Chtimes(realmPath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	loadMu.Lock()
+	skinsResp = []lazer.Skin{
+		{ID: "skin-2", Name: "Second Skin", Kind: lazer.SkinLegacy, FileCount: 1},
+	}
+	loadMu.Unlock()
+
+	if got, gotOK := provider.options(); !gotOK || !slices.Equal(got, wantFirst) {
+		t.Fatalf("throttled options = (%v, %v), want cached %v", got, gotOK, wantFirst)
+	}
+	loadMu.Lock()
+	if loadCalls != 1 {
+		t.Errorf("loadCalls within throttle window = %d, want 1", loadCalls)
+	}
+	loadMu.Unlock()
+
+	// Advancing past the throttle detects the mtime change, keeps returning previous valid options while refreshing, then swaps in new options.
+	clockMu.Lock()
+	now = baseTime.Add(2 * time.Second)
+	clockMu.Unlock()
+
+	if got, gotOK := provider.options(); !gotOK || !slices.Equal(got, wantFirst) {
+		t.Fatalf("stale-while-revalidate options = (%v, %v), want previous %v", got, gotOK, wantFirst)
+	}
+	<-started
+
+	wantSecond := []string{"default", "lazer:skin-2|Second Skin (Lazer)"}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got, gotOK := provider.options()
+		if gotOK && slices.Equal(got, wantSecond) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got, gotOK := provider.options(); !gotOK || !slices.Equal(got, wantSecond) {
+		t.Fatalf("reloaded async options = (%v, %v), want (%v, true)", got, gotOK, wantSecond)
 	}
 }

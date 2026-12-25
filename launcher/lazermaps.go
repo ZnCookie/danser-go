@@ -2,7 +2,6 @@ package launcher
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"log"
 	"runtime"
@@ -11,11 +10,28 @@ import (
 	"sync"
 
 	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/beatmap/difficulty"
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/goroutines"
+)
+
+// localizedError wraps an English i18n key so Error() always reflects the
+// active UI language when cached across live language switches.
+type localizedError struct {
+	key string
+}
+
+func (e localizedError) Error() string {
+	return i18n.T(e.key)
+}
+
+var (
+	errLazerRealmNotConfigured = localizedError{key: "Set the osu!lazer database file in Settings -> General to enable"}
+	errLazerNoLocalReplay      = localizedError{key: "No local replay file for this score"}
+	errLazerBeatmapUnavailable = localizedError{key: "The beatmap for this Lazer replay is not available"}
 )
 
 var (
@@ -112,7 +128,7 @@ func getLazerRealmPath(cfg *settings.Config) string {
 // logged and skipped so one broken map does not hide the rest of the library.
 func buildLazerBeatmaps(realmPath, cacheRoot string) (lazerBeatmapIndex, error) {
 	if strings.TrimSpace(realmPath) == "" {
-		return lazerBeatmapIndex{}, errors.New(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
+		return lazerBeatmapIndex{}, errLazerRealmNotConfigured
 	}
 
 	store, err := lazer.Open(realmPath, "")
@@ -214,6 +230,21 @@ func (l *launcher) markLazerSetMaterialized(setDir string) {
 		l.lazerMaterializedSets = make(map[string]bool)
 	}
 	l.lazerMaterializedSets[setDir] = true
+	l.lazerMatMu.Unlock()
+}
+
+func (l *launcher) markLazerSetMaterializedIfGen(setDir string, gen uint64) {
+	if setDir == "" {
+		return
+	}
+
+	l.lazerMatMu.Lock()
+	if l.lazerMatGen == gen {
+		if l.lazerMaterializedSets == nil {
+			l.lazerMaterializedSets = make(map[string]bool)
+		}
+		l.lazerMaterializedSets[setDir] = true
+	}
 	l.lazerMatMu.Unlock()
 }
 
@@ -371,7 +402,7 @@ func (l *launcher) ensureLazerBeatmaps() error {
 	realmPath := l.currentLazerRealmPath()
 	if strings.TrimSpace(realmPath) == "" {
 		l.clearLazerBeatmaps()
-		l.lazerMapsErr = errors.New(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
+		l.lazerMapsErr = errLazerRealmNotConfigured
 		return l.lazerMapsErr
 	}
 
@@ -379,7 +410,7 @@ func (l *launcher) ensureLazerBeatmaps() error {
 		return l.lazerMapsErr
 	}
 
-	l.splashText = i18n.T("Loading Lazer maps...\nThis may take a while...")
+	l.setSplashText(i18n.T("Loading Lazer maps...\nThis may take a while..."))
 
 	idx, err := buildLazerBeatmaps(realmPath, l.lazerCacheRoot())
 	if err != nil {
@@ -454,16 +485,19 @@ func (l *launcher) resetSelectedMap() {
 		l.selectWindow.stopPreview()
 	}
 
+	l.bld.removeReplay()
+	l.bld.baseDiff.RemoveMod(^difficulty.None)
+	l.bld.diff.RemoveMod(^difficulty.None)
 	l.bld.currentMap = nil
-	l.bld.currentReplay = nil
 	l.bld.replayPath = ""
 	l.bld.knockoutReplays = nil
+	l.knockoutManager = nil
 	l.prevMap = nil
 }
 
 // activateBeatmapSource switches to an already-loaded source without rebuilding
 // any beatmap lists. It is used when a replay matches a map from the inactive
-// source.
+// source. Must be called on the main thread.
 func (l *launcher) activateBeatmapSource(showLazer bool) {
 	if showLazer {
 		launcherConfig.ShowLazerMaps = true
@@ -477,9 +511,7 @@ func (l *launcher) activateBeatmapSource(showLazer bool) {
 
 	saveLauncherConfig()
 
-	if l.selectWindow != nil {
-		goroutines.CallNonBlockMain(l.syncSelectWindow)
-	}
+	l.syncSelectWindow()
 }
 
 // findMapByMD5 searches the active list first, then the other loaded source,
@@ -545,7 +577,7 @@ func (l *launcher) switchBeatmapSource(showLazer bool) {
 	realmPath := l.currentLazerRealmPath()
 	if strings.TrimSpace(realmPath) == "" {
 		l.clearLazerBeatmaps()
-		l.applyBeatmapSource(errors.New(i18n.T("Set the osu!lazer database file in Settings -> General to enable")))
+		l.applyBeatmapSource(errLazerRealmNotConfigured)
 		l.reconcileSelectedMap()
 		l.syncSelectWindow()
 		return
@@ -563,7 +595,7 @@ func (l *launcher) switchBeatmapSource(showLazer bool) {
 	cacheRoot := l.lazerCacheRoot()
 	l.lazerMapsErr = nil
 	l.mapsLoaded = false
-	l.splashText = i18n.T("Loading Lazer maps...\nThis may take a while...")
+	l.setSplashText(i18n.T("Loading Lazer maps...\nThis may take a while..."))
 
 	goroutines.RunOS(func() {
 		idx, loadErr := buildLazerBeatmaps(realmPath, cacheRoot)

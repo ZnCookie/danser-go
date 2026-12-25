@@ -6,14 +6,18 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wieku/rplpa"
 
 	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/beatmap/difficulty"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/lazer/realm"
 	"github.com/wieku/danser-go/app/settings"
@@ -314,6 +318,9 @@ func newTestRealmBuilder() *testRealmBuilder {
 }
 
 func (b *testRealmBuilder) node(inner bool, wtype, width uint8, size uint32, payload []byte) uint64 {
+	for b.buf.Len()%8 != 0 {
+		b.buf.WriteByte(0)
+	}
 	off := uint64(b.buf.Len())
 	var widthEnc uint8
 	for enc := uint8(0); enc <= 7; enc++ {
@@ -897,5 +904,153 @@ func TestStartPreviewCancelsStaleMaterialization(t *testing.T) {
 	pending[mapB](nil)
 	if s.PreviewedSong != nil || s.prevMap != nil {
 		t.Errorf("cancelled B completion started preview: song=%v prevMap=%v", s.PreviewedSong, s.prevMap)
+	}
+}
+
+func TestResetSelectedMapClearsReplayAndMods(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	l, _, lazerMap := newTestLauncherWithSources(filepath.Join(t.TempDir(), "client.realm"))
+	l.bld.setMap(lazerMap)
+	l.bld.replayPath = "/tmp/lazer-score.osr"
+	l.bld.setReplay(&rplpa.Replay{
+		BeatmapMD5: lazerMap.MD5,
+		OsuVersion: 30000019,
+		Mods:       uint32(difficulty.Hidden | difficulty.DoubleTime),
+	})
+	l.bld.knockoutReplays = []*knockoutReplay{{path: "/tmp/k.osr", included: true}}
+	l.knockoutManager = &knockoutManagerPopup{}
+	l.prevMap = lazerMap
+
+	// Sanity check replay state is populated before reset.
+	if l.bld.sourceDiff.ScoreVersion == 0 || l.bld.sourceDiff.Mods == difficulty.None || l.bld.baseDiff.Mods == difficulty.None || l.bld.diff.Mods == difficulty.None {
+		t.Fatalf("expected replay ScoreVersion and mods to be set before reset: source=%v/%v base=%v/%v diff=%v/%v",
+			l.bld.sourceDiff.ScoreVersion, l.bld.sourceDiff.Mods,
+			l.bld.baseDiff.ScoreVersion, l.bld.baseDiff.Mods,
+			l.bld.diff.ScoreVersion, l.bld.diff.Mods)
+	}
+
+	l.resetSelectedMap()
+
+	if l.bld.currentMap != nil || l.bld.currentReplay != nil || l.bld.replayPath != "" || l.bld.knockoutReplays != nil || l.knockoutManager != nil || l.prevMap != nil {
+		t.Errorf("resetSelectedMap left stale fields: map=%v replay=%v path=%q knockout=%v mgr=%v prev=%v",
+			l.bld.currentMap, l.bld.currentReplay, l.bld.replayPath, l.bld.knockoutReplays, l.knockoutManager, l.prevMap)
+	}
+	if l.bld.sourceDiff.ScoreVersion != 0 || l.bld.baseDiff.ScoreVersion != 0 || l.bld.diff.ScoreVersion != 0 {
+		t.Errorf("resetSelectedMap left ScoreVersion: source=%d base=%d diff=%d",
+			l.bld.sourceDiff.ScoreVersion, l.bld.baseDiff.ScoreVersion, l.bld.diff.ScoreVersion)
+	}
+	if l.bld.sourceDiff.Mods != difficulty.None || l.bld.baseDiff.Mods != difficulty.None || l.bld.diff.Mods != difficulty.None {
+		t.Errorf("resetSelectedMap left mods: source=%v base=%v diff=%v",
+			l.bld.sourceDiff.Mods, l.bld.baseDiff.Mods, l.bld.diff.Mods)
+	}
+}
+
+func TestLocalizedErrorTracksLanguageChanges(t *testing.T) {
+	origLang := i18n.GetLanguage()
+	t.Cleanup(func() { i18n.SetLanguage(origLang) })
+
+	i18n.SetLanguage(i18n.LangEn)
+	enMsg := errLazerRealmNotConfigured.Error()
+	if enMsg != "Set the osu!lazer database file in Settings -> General to enable" {
+		t.Fatalf("en err = %q", enMsg)
+	}
+
+	i18n.SetLanguage(i18n.LangZhCN)
+	zhMsg := errLazerRealmNotConfigured.Error()
+	if zhMsg == enMsg || zhMsg == "" {
+		t.Fatalf("zh err not translated: %q", zhMsg)
+	}
+
+	i18n.SetLanguage(i18n.LangEn)
+	if got := errLazerNoLocalReplay.Error(); got != "No local replay file for this score" {
+		t.Errorf("en errLazerNoLocalReplay = %q", got)
+	}
+	if got := errLazerBeatmapUnavailable.Error(); got != "The beatmap for this Lazer replay is not available" {
+		t.Errorf("en errLazerBeatmapUnavailable = %q", got)
+	}
+}
+
+func TestSplashTextConcurrency(t *testing.T) {
+	l := &launcher{}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			for range 100 {
+				l.setSplashText("loading " + string(rune('a'+id)))
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				_ = l.getSplashText()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestMarkLazerSetMaterializedIfGen(t *testing.T) {
+	l := &launcher{}
+	l.setLazerBeatmapIndex("realm-a", lazerBeatmapIndex{})
+	gen := l.lazerMatGen
+
+	l.markLazerSetMaterializedIfGen("set-1", gen-1)
+	if l.lazerMaterializedSets["set-1"] {
+		t.Fatal("stale generation should not mark set materialized")
+	}
+
+	l.markLazerSetMaterializedIfGen("set-1", gen)
+	if !l.lazerMaterializedSets["set-1"] {
+		t.Fatal("matching generation should mark set materialized")
+	}
+}
+
+func TestHelperSleepProcess(t *testing.T) {
+	if os.Getenv("DANSER_TEST_HELPER_SLEEP") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+func TestKillAndWaitChildCleansUpSession(t *testing.T) {
+	dataDir := t.TempDir()
+	sess := lazer.NewSessionCache(dataDir)
+	if err := os.MkdirAll(sess.Root(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(sess.Root(), "child.tmp")
+	if err := os.WriteFile(marker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSleepProcess$")
+	cmd.Env = append(os.Environ(), "DANSER_TEST_HELPER_SLEEP=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		_ = sess.Cleanup()
+		close(done)
+	}()
+
+	l := &launcher{
+		activeChildCmd:     cmd,
+		activeChildSession: sess,
+		activeChildDone:    done,
+	}
+	curCmd, curSess, curDone := l.getActiveChild()
+	killAndWaitChild(curCmd, curSess, curDone, 3*time.Second)
+	if !l.clearActiveChild(curCmd) {
+		t.Fatal("clearActiveChild returned false for matching cmd")
+	}
+
+	if _, err := os.Stat(sess.Root()); !os.IsNotExist(err) {
+		t.Errorf("child session root still exists after killAndWaitChild: %s", sess.Root())
 	}
 }

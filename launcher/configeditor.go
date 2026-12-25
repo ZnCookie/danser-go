@@ -1611,5 +1611,8 @@ func sanitizeImGuiLabel(s string) string {
 	for strings.Contains(s, "##") {
 		s = strings.ReplaceAll(s, "##", "# #")
 	}
+	if strings.HasSuffix(s, "#") {
+		s += " "
+	}
 	return s
 }
