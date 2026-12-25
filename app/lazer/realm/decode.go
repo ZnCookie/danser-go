@@ -307,23 +307,43 @@ func signedFromUint(v uint64, bits uint8) int64 {
 	}
 }
 
-// decodeTimestampColumn reads ArrayTimestamp: a 2-ref array [seconds, nanoseconds].
-// Seconds is an ArrayIntNull (null sentinel at element 0), nanoseconds an ArrayInteger.
+// decodeTimestampColumn reads ArrayTimestamp (leaf or B+ tree): each leaf is
+// a 2-ref array [seconds, nanoseconds]. Seconds is an ArrayIntNull (null
+// sentinel at element 0), nanoseconds an ArrayInteger.
 func decodeTimestampColumn(data []byte, ref uint64, out []Value) error {
-	refs, err := readArray(data, ref)
+	leaves, err := collectLeafRefs(data, ref, 0)
 	if err != nil {
 		return err
 	}
+	idx := 0
+	for _, leaf := range leaves {
+		if idx >= len(out) {
+			break
+		}
+		written, err := decodeTimestampLeaf(data, leaf, out[idx:])
+		if err != nil {
+			return err
+		}
+		idx += written
+	}
+	return nil
+}
+
+func decodeTimestampLeaf(data []byte, leaf uint64, out []Value) (int, error) {
+	refs, err := readArray(data, leaf)
+	if err != nil {
+		return 0, err
+	}
 	if len(refs) < 2 {
-		return fmt.Errorf("timestamp column needs 2 refs, got %d", len(refs))
+		return 0, fmt.Errorf("timestamp column needs 2 refs, got %d", len(refs))
 	}
 	secs, err := readArray(data, refs[0])
 	if err != nil {
-		return fmt.Errorf("timestamp seconds: %w", err)
+		return 0, fmt.Errorf("timestamp seconds: %w", err)
 	}
 	nanos, err := readArray(data, refs[1])
 	if err != nil {
-		return fmt.Errorf("timestamp nanoseconds: %w", err)
+		return 0, fmt.Errorf("timestamp nanoseconds: %w", err)
 	}
 	sentinel := uint64(0)
 	start := 0
@@ -333,19 +353,27 @@ func decodeTimestampColumn(data []byte, ref uint64, out []Value) error {
 	}
 	secBits := uint8(64)
 	if sh, err := nodeHeaderAt(data, refs[0]); err != nil {
-		return fmt.Errorf("timestamp seconds header: %w", err)
+		return 0, fmt.Errorf("timestamp seconds header: %w", err)
 	} else {
 		secBits = elementBits(sh)
 	}
 	nanoBits := uint8(64)
 	if nh, err := nodeHeaderAt(data, refs[1]); err != nil {
-		return fmt.Errorf("timestamp nanoseconds header: %w", err)
+		return 0, fmt.Errorf("timestamp nanoseconds header: %w", err)
 	} else {
 		nanoBits = elementBits(nh)
 	}
-	for i := 0; i < len(out); i++ {
+	avail := 0
+	if len(secs) > start {
+		avail = len(secs) - start
+	}
+	n := avail
+	if n > len(out) {
+		n = len(out)
+	}
+	for i := 0; i < n; i++ {
 		si := start + i
-		if si >= len(secs) || secs[si] == sentinel {
+		if secs[si] == sentinel {
 			out[i] = nullValue()
 			continue
 		}
@@ -355,7 +383,7 @@ func decodeTimestampColumn(data []byte, ref uint64, out []Value) error {
 		}
 		out[i] = Value{Kind: KindTimestamp, I: signedFromUint(secs[si], secBits), Nanos: ns}
 	}
-	return nil
+	return n, nil
 }
 
 // decodeUUIDColumn reads ArrayUUIDNull (leaf or B+ tree): dense 16-byte UUIDs
@@ -707,30 +735,38 @@ func readListItemsBudget(data []byte, ref uint64, col Column, remaining *int) ([
 }
 
 func readTimestampListLeaf(data []byte, ref uint64, remaining *int) ([]Value, error) {
-	refs, err := readArray(data, ref)
+	leaves, err := collectLeafRefs(data, ref, 0)
 	if err != nil {
 		return nil, err
 	}
-	if len(refs) < 2 {
-		return nil, fmt.Errorf("timestamp list needs 2 refs, got %d", len(refs))
+	var vals []Value
+	for _, leaf := range leaves {
+		refs, err := readArray(data, leaf)
+		if err != nil {
+			return nil, err
+		}
+		if len(refs) < 2 {
+			return nil, fmt.Errorf("timestamp list needs 2 refs, got %d", len(refs))
+		}
+		secs, err := readArray(data, refs[0])
+		if err != nil {
+			return nil, fmt.Errorf("timestamp list seconds: %w", err)
+		}
+		count := 0
+		if len(secs) > 0 {
+			count = len(secs) - 1
+		}
+		if count > *remaining {
+			return nil, errors.New("list element budget exceeded")
+		}
+		sub := make([]Value, count)
+		if _, err := decodeTimestampLeaf(data, leaf, sub); err != nil {
+			return nil, err
+		}
+		*remaining -= count
+		vals = append(vals, sub...)
 	}
-	secs, err := readArray(data, refs[0])
-	if err != nil {
-		return nil, fmt.Errorf("timestamp list seconds: %w", err)
-	}
-	count := 0
-	if len(secs) > 0 {
-		count = len(secs) - 1
-	}
-	if count > *remaining {
-		return nil, errors.New("list element budget exceeded")
-	}
-	out := make([]Value, count)
-	if err := decodeTimestampColumn(data, ref, out); err != nil {
-		return nil, err
-	}
-	*remaining -= count
-	return out, nil
+	return vals, nil
 }
 
 func readUUIDListLeaf(data []byte, ref uint64, remaining *int) ([]Value, error) {

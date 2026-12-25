@@ -1535,6 +1535,42 @@ func TestListTimestampAndUUID(t *testing.T) {
 	if err != nil || len(uVals) != 1 || uVals[0].S != "0102030405060708090a0b0c0d0e0f10" {
 		t.Fatalf("List<UUID>: got %+v err=%v", uVals, err)
 	}
+
+	t.Run("multi-leaf B+Tree Timestamp column and list", func(t *testing.T) {
+		mb := &bytes.Buffer{}
+		mb.Write(make([]byte, fileHeaderSize))
+		sec1 := appendAt(mb, bitsNode(32, []uint64{0x7fffffff, 100, 0x7fffffff}))
+		nsec1 := appendAt(mb, bitsNode(32, []uint64{10, 0}))
+		leaf1 := appendAt(mb, bitsNode(32, []uint64{sec1, nsec1}))
+		sec2 := appendAt(mb, bitsNode(32, []uint64{0x7fffffff, 200, 300}))
+		nsec2 := appendAt(mb, bitsNode(32, []uint64{20, 30}))
+		leaf2 := appendAt(mb, bitsNode(32, []uint64{sec2, nsec2}))
+		tree := appendAt(mb, bitsInnerNode32([]uint64{leaf1, leaf2, 9}))
+		mdata := mb.Bytes()
+
+		out := make([]Value, 4)
+		if err := decodeTimestampColumn(mdata, tree, out); err != nil {
+			t.Fatalf("decodeTimestampColumn(B+Tree): %v", err)
+		}
+		if out[0].I != 100 || out[0].Nanos != 10 || !out[1].IsNull() || out[2].I != 200 || out[2].Nanos != 20 || out[3].I != 300 || out[3].Nanos != 30 {
+			t.Fatalf("decodeTimestampColumn(B+Tree) got %+v", out)
+		}
+
+		// List<Timestamp> across multiple leaves.
+		listVals, err := readListItems(mdata, tree, Column{Name: "Ts", Type: TypeTimestamp, Attr: AttrList})
+		if err != nil || len(listVals) != 4 {
+			t.Fatalf("readListItems(B+Tree Timestamp): len=%d err=%v", len(listVals), err)
+		}
+		if listVals[0].I != 100 || !listVals[1].IsNull() || listVals[2].I != 200 || listVals[3].I != 300 || listVals[3].Nanos != 30 {
+			t.Fatalf("readListItems(B+Tree Timestamp) got %+v", listVals)
+		}
+
+		// Budget enforcement across leaves.
+		budget := 3
+		if _, err := readTimestampListLeaf(mdata, tree, &budget); err == nil {
+			t.Fatal("expected budget exceeded error for multi-leaf List<Timestamp>")
+		}
+	})
 }
 
 func TestElementBitsNoOverflow(t *testing.T) {
