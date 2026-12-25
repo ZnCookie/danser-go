@@ -29,6 +29,7 @@ import (
 	"github.com/wieku/danser-go/app/discord"
 	"github.com/wieku/danser-go/app/ffmpeg"
 	"github.com/wieku/danser-go/app/i18n"
+	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/app/states"
 	"github.com/wieku/danser-go/app/utils"
@@ -562,13 +563,14 @@ func run() {
 
 		setPlayer(nil)
 		var beatMap *beatmap.BeatMap = nil
+		var lazerStore *lazer.Store = nil
 
 		initLazerSession()
 
 		if !closeAfterSettingsLoad {
 			if strings.TrimSpace(*lazerRealm) != "" {
 				var err error
-				beatMap, err = loadLazerBeatmap(*lazerRealm, *md5, *id)
+				beatMap, lazerStore, err = loadLazerBeatmapWithStore(*lazerRealm, *md5, *id)
 				if err != nil {
 					panic(i18n.Tf("Failed to load osu!lazer beatmap: %s", err))
 				}
@@ -686,7 +688,8 @@ func run() {
 			settings.Skin.CurrentSkin = *skin
 		}
 
-		prepareLazerSkins(*lazerRealm)
+		prepareLazerSkins(*lazerRealm, lazerStore)
+		lazerStore = nil
 
 		if *quickstart {
 			settings.SKIP = true

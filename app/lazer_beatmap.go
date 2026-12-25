@@ -21,7 +21,8 @@ var (
 
 // initLazerSession initializes the process-scoped lazy session cache for
 // osu!lazer materialization. If DANSER_LAZER_CACHE_DIR is set (e.g. passed by
-// the launcher), that directory is reused.
+// the launcher), it is validated and reused; invalid paths fall back to a new
+// session under lazer.CacheRoot(env.DataDir()).
 func initLazerSession() *lazer.SessionCache {
 	lazerSessionMu.Lock()
 	if appLazerSession == nil {
@@ -35,16 +36,6 @@ func initLazerSession() *lazer.SessionCache {
 	lazerSessionMu.Unlock()
 	skin.SetLazerSkinsDir(s.SkinsDir())
 	return s
-}
-
-func lazerSessionSkinsDir() string {
-	lazerSessionMu.Lock()
-	s := appLazerSession
-	lazerSessionMu.Unlock()
-	if s != nil {
-		return s.SkinsDir()
-	}
-	return lazer.SkinsCacheDir(env.DataDir())
 }
 
 // cleanupLazerSession removes the active session cache directory (and the
@@ -79,31 +70,39 @@ func lazerCacheRoot() string {
 // read-only osu!lazer realm and materializes it for playback. It never touches
 // the stable SQLite database or the lazer installation.
 func loadLazerBeatmap(realmPath, md5 string, id int64) (*beatmap.BeatMap, error) {
-	if strings.TrimSpace(realmPath) == "" {
-		return nil, errors.New(i18n.T("osu!lazer realm path is empty"))
+	bMap, _, err := loadLazerBeatmapWithStore(realmPath, md5, id)
+	return bMap, err
+}
+
+// loadLazerBeatmapWithStore is like loadLazerBeatmap, and also returns the
+// opened read-only *lazer.Store so startup can reuse it for skin resolution.
+func loadLazerBeatmapWithStore(realmPath, md5 string, id int64) (*beatmap.BeatMap, *lazer.Store, error) {
+	realmPath = strings.TrimSpace(realmPath)
+	if realmPath == "" {
+		return nil, nil, errors.New(i18n.T("osu!lazer realm path is empty"))
 	}
 	if id < 0 && md5 == "" {
-		return nil, errors.New(i18n.T("Specify -md5 or -id when using -lazerRealm"))
+		return nil, nil, errors.New(i18n.T("Specify -md5 or -id when using -lazerRealm"))
 	}
 
 	store, err := lazer.Open(realmPath, "")
 	if err != nil {
-		return nil, errors.New(i18n.Tf("Failed to open osu!lazer database: %s", err))
+		return nil, nil, errors.New(i18n.Tf("Failed to open osu!lazer database: %s", err))
 	}
 
 	found, err := store.FindBeatmap(true, md5, id)
 	if err != nil {
-		return nil, errors.New(i18n.Tf("Failed to read osu!lazer beatmaps: %s", err))
+		return nil, nil, errors.New(i18n.Tf("Failed to read osu!lazer beatmaps: %s", err))
 	}
 
 	if found == nil {
-		return nil, errors.New(i18n.Tf("Beatmap not found in osu!lazer database (md5=%q, id=%d)", md5, id))
+		return nil, nil, errors.New(i18n.Tf("Beatmap not found in osu!lazer database (md5=%q, id=%d)", md5, id))
 	}
 
 	bMap, err := lazer.LoadBeatmap(lazerCacheRoot(), *found)
 	if err != nil {
-		return nil, errors.New(i18n.Tf("Failed to materialize osu!lazer beatmap: %s", err))
+		return nil, nil, errors.New(i18n.Tf("Failed to materialize osu!lazer beatmap: %s", err))
 	}
 
-	return bMap, nil
+	return bMap, store, nil
 }

@@ -56,6 +56,27 @@ func TestLoadLazerBeatmapErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("whitespace padded realm path is trimmed", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "files"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realm := filepath.Join(dir, "client.realm")
+		if err := writeTestFile(realm, []byte("not a realm file")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadLazerBeatmap("  "+realm+" \t", "abc", -1)
+		if err == nil {
+			t.Fatal("expected error for invalid realm file")
+		}
+		if strings.Contains(err.Error(), "empty") {
+			t.Errorf("unexpected empty path error: %v", err)
+		}
+		if !strings.Contains(err.Error(), realm) {
+			t.Errorf("expected trimmed path error referencing %q, got %v", realm, err)
+		}
+	})
+
 	t.Run("invalid realm file", func(t *testing.T) {
 		dir := t.TempDir()
 		realm := filepath.Join(dir, "client.realm")
@@ -88,7 +109,6 @@ func TestLazerSessionEnvAndCleanup(t *testing.T) {
 		t.Setenv(lazer.EnvSessionCacheDir, "")
 
 		s := initLazerSession()
-		skin.SetLazerSkinsDir(lazerSessionSkinsDir())
 		if !strings.HasPrefix(filepath.Base(s.Root()), "session-") {
 			t.Fatalf("unexpected session root %q", s.Root())
 		}
@@ -110,11 +130,10 @@ func TestLazerSessionEnvAndCleanup(t *testing.T) {
 
 	t.Run("explicit env session cleaned up on exit", func(t *testing.T) {
 		cleanupLazerSession()
-		explicitDir := filepath.Join(t.TempDir(), "from-launcher")
+		explicitDir := filepath.Join(lazer.CacheRoot(env.DataDir()), "session-from-launcher")
 		t.Setenv(lazer.EnvSessionCacheDir, explicitDir)
 
 		s := initLazerSession()
-		skin.SetLazerSkinsDir(lazerSessionSkinsDir())
 		if got := lazerCacheRoot(); got != explicitDir {
 			t.Fatalf("lazerCacheRoot() = %q, want %q", got, explicitDir)
 		}
@@ -128,6 +147,41 @@ func TestLazerSessionEnvAndCleanup(t *testing.T) {
 		cleanupLazerSession()
 		if _, err := os.Stat(explicitDir); !os.IsNotExist(err) {
 			t.Fatalf("explicit session dir still exists after cleanup: err=%v", err)
+		}
+	})
+
+	t.Run("external env session falls back without deleting external dir", func(t *testing.T) {
+		cleanupLazerSession()
+		externalDir := t.TempDir()
+		sentinel := filepath.Join(externalDir, "keep-me.txt")
+		if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(lazer.EnvSessionCacheDir, externalDir)
+
+		s := initLazerSession()
+		if got := lazerCacheRoot(); got == externalDir {
+			t.Fatalf("initLazerSession accepted external dir %q", externalDir)
+		}
+		if got, wantParent := filepath.Dir(s.Root()), lazer.CacheRoot(env.DataDir()); got != wantParent {
+			t.Fatalf("fallback session parent = %q, want %q", got, wantParent)
+		}
+		if !strings.HasPrefix(filepath.Base(s.Root()), "session-") {
+			t.Fatalf("unexpected fallback session name %q", s.Root())
+		}
+		if got, ok := skin.ResolveLazerSkinDir(settings.LazerSkinPrefix + "abc"); !ok || got != filepath.Join(s.SkinsDir(), "abc") {
+			t.Fatalf("ResolveLazerSkinDir = (%q, %v), want under %q", got, ok, s.SkinsDir())
+		}
+		if err := writeTestFile(filepath.Join(s.Root(), "beatmap-sets", "x", "a.osu"), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+
+		cleanupLazerSession()
+		if _, err := os.Stat(s.Root()); !os.IsNotExist(err) {
+			t.Fatalf("fallback session dir still exists after cleanup: err=%v", err)
+		}
+		if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
+			t.Fatalf("external sentinel damaged after cleanup: data=%q err=%v", data, err)
 		}
 	})
 }
