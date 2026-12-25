@@ -75,7 +75,7 @@ func buildLazerSkinOptions(skins []lazer.Skin) []string {
 			continue
 		}
 
-		name := strings.TrimSpace(sk.Name)
+		name := strings.TrimSpace(strings.ReplaceAll(sk.Name, "\x00", ""))
 		if name == "" {
 			name = sk.ID
 		}
@@ -314,6 +314,10 @@ func (p *lazerSkinOptionsProvider) options() ([]string, bool) {
 	}
 
 	if p.hasCache && p.key == key {
+		if p.loading {
+			p.gen++
+			p.loading = false
+		}
 		if p.valid {
 			return p.cachedOptions, true
 		}

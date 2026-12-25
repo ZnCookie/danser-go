@@ -1084,18 +1084,22 @@ func TestKillAndWaitChildCleansUpSession(t *testing.T) {
 	}()
 
 	l := &launcher{
+		danserCmd:          cmd,
 		activeChildCmd:     cmd,
 		activeChildSession: sess,
 		activeChildDone:    done,
 	}
 	curCmd, curSess, curDone := l.getActiveChild()
-	killAndWaitChild(curCmd, curSess, curDone, 3*time.Second)
+	if !l.killDanser(curCmd) {
+		t.Fatal("killDanser returned false for matching cmd")
+	}
+	waitAndCleanupChild(curSess, curDone, 3*time.Second)
 	if !l.clearActiveChild(curCmd) {
 		t.Fatal("clearActiveChild returned false for matching cmd")
 	}
 
 	if _, err := os.Stat(sess.Root()); !os.IsNotExist(err) {
-		t.Errorf("child session root still exists after killAndWaitChild: %s", sess.Root())
+		t.Errorf("child session root still exists after kill/waitAndCleanupChild: %s", sess.Root())
 	}
 }
 

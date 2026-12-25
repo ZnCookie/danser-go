@@ -12,6 +12,7 @@ import (
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/lazer"
+	"github.com/wieku/danser-go/app/utils"
 )
 
 // ReplaySortBy selects the ordering used by the Lazer replay select popup.
@@ -59,6 +60,61 @@ type lazerReplayEntry struct {
 	Score   lazer.Score
 	Beatmap *lazer.Beatmap
 	MD5     string
+
+	precomputed bool
+	playerText  string
+	titleText   string
+	scoreText   string
+	accText     string
+	comboText   string
+	modsText    string
+}
+
+func (e *lazerReplayEntry) precomputeDisplay() {
+	e.precomputed = true
+	e.playerText = e.player()
+	if e.Beatmap != nil {
+		e.titleText = fmt.Sprintf("%s - %s [%s]", e.Beatmap.Artist, e.Beatmap.Title, e.Beatmap.DifficultyName)
+	}
+	e.scoreText = utils.Humanize(e.scoreValue())
+	e.accText = formatLazerAccuracy(e.Score.Accuracy)
+	e.comboText = utils.Humanize(e.comboValue())
+	e.modsText = formatLazerMods(e.Score.ModsJSON)
+}
+
+func (e lazerReplayEntry) displayPlayer() string {
+	if e.precomputed {
+		return e.playerText
+	}
+	return e.player()
+}
+
+func (e lazerReplayEntry) displayScore() string {
+	if e.precomputed {
+		return e.scoreText
+	}
+	return utils.Humanize(e.scoreValue())
+}
+
+func (e lazerReplayEntry) displayAccuracy() string {
+	if e.precomputed {
+		return e.accText
+	}
+	return formatLazerAccuracy(e.Score.Accuracy)
+}
+
+func (e lazerReplayEntry) displayCombo() string {
+	if e.precomputed {
+		return e.comboText
+	}
+	return utils.Humanize(e.comboValue())
+}
+
+func (e lazerReplayEntry) displayMods() string {
+	if e.precomputed {
+		return e.modsText
+	}
+	return formatLazerMods(e.Score.ModsJSON)
 }
 
 func (e lazerReplayEntry) player() string {
@@ -74,6 +130,9 @@ func (e lazerReplayEntry) player() string {
 func (e lazerReplayEntry) mapTitle() string {
 	if e.Beatmap == nil {
 		return i18n.T("Unknown beatmap")
+	}
+	if e.precomputed {
+		return e.titleText
 	}
 	return fmt.Sprintf("%s - %s [%s]", e.Beatmap.Artist, e.Beatmap.Title, e.Beatmap.DifficultyName)
 }
@@ -352,11 +411,13 @@ func buildLazerReplayEntries(scores []lazer.Score, beatmaps []lazer.Beatmap) []l
 			md5 = sc.BeatmapHash
 		}
 
-		entries = append(entries, lazerReplayEntry{
+		entry := lazerReplayEntry{
 			Score:   sc,
 			Beatmap: bm,
 			MD5:     md5,
-		})
+		}
+		entry.precomputeDisplay()
+		entries = append(entries, entry)
 	}
 
 	slices.SortFunc(entries, func(a, b lazerReplayEntry) int {
@@ -394,10 +455,22 @@ func loadLazerReplayEntries(realmPath string) ([]lazerReplayEntry, error) {
 	return buildLazerReplayEntries(scores, beatmaps), nil
 }
 
+// replayLookupMD5 resolves the beatmap MD5 to match for a replay, preferring
+// the authoritative MD5 embedded in the .osr (matching CLI -replay behavior)
+// and falling back to entry.MD5. Returns "" when neither is set.
+func replayLookupMD5(entry lazerReplayEntry, replay *knockoutReplay) string {
+	if replay != nil && replay.parsedReplay != nil {
+		if md5 := strings.TrimSpace(replay.parsedReplay.BeatmapMD5); md5 != "" {
+			return md5
+		}
+	}
+	return strings.TrimSpace(entry.MD5)
+}
+
 func (l *launcher) findLazerBeatmapForReplay(entry lazerReplayEntry, replay *knockoutReplay) *beatmap.BeatMap {
-	md5 := entry.MD5
-	if md5 == "" && replay != nil && replay.parsedReplay != nil {
-		md5 = replay.parsedReplay.BeatmapMD5
+	md5 := replayLookupMD5(entry, replay)
+	if md5 == "" {
+		return nil
 	}
 
 	for _, b := range l.lazerBeatmaps {
@@ -440,41 +513,4 @@ func (l *launcher) applySelectedLazerReplayMain(entry lazerReplayEntry, replay *
 	}
 
 	return nil
-}
-
-// applySelectedLazerReplay finds the matching beatmap in l.lazerBeatmaps,
-// switches to the Lazer source, and configures replay mode.
-func (l *launcher) applySelectedLazerReplay(entry lazerReplayEntry, replay *knockoutReplay) error {
-	bMap := l.findLazerBeatmapForReplay(entry, replay)
-	if bMap == nil {
-		return errLazerBeatmapUnavailable
-	}
-
-	if err := l.ensureLazerBeatmapMaterialized(bMap); err != nil {
-		return err
-	}
-
-	l.configureSelectedLazerReplay(entry, replay, bMap)
-
-	return nil
-}
-
-// selectLazerReplay parses the local .osr, materializes the matching Lazer
-// beatmap (using the cached list when possible), switches to the Lazer source
-// and configures replay mode.
-func (l *launcher) selectLazerReplay(entry lazerReplayEntry) error {
-	if !entry.Score.Replay.Exists || entry.Score.Replay.Path == "" {
-		return errLazerNoLocalReplay
-	}
-
-	replay, err := l.loadReplayFile(entry.Score.Replay.Path)
-	if err != nil {
-		return err
-	}
-
-	if err := l.ensureLazerBeatmaps(); err != nil {
-		return err
-	}
-
-	return l.applySelectedLazerReplay(entry, replay)
 }

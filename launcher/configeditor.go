@@ -1133,8 +1133,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 			lb := base
 
 			for s := range options {
-				val, optionLabel := parseComboOption(s)
-
+				val, optionLabel := splitComboOption(s)
 				if !(okCS && cFunc == "SkinOptions") {
 					optionLabel = i18n.SettingCombo(optionLabel)
 				}
@@ -1150,7 +1149,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 			if _, okSearch := d.Tag.Lookup("search"); okSearch {
 				mWidth := imgui.CalcItemWidth() - imgui.CurrentStyle().FramePadding().X*2
 
-				if imgui.BeginComboV(jsonPath, lb, imgui.ComboFlagsHeightLarge) {
+				if imgui.BeginComboV(jsonPath, sanitizeImGuiLabel(lb), imgui.ComboFlagsHeightLarge) {
 					editor.blockSearch = true
 
 					for _, s := range labels {
@@ -1213,7 +1212,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					imgui.EndCombo()
 				}
 			} else {
-				if imgui.BeginCombo(jsonPath, lb) {
+				if imgui.BeginCombo(jsonPath, sanitizeImGuiLabel(lb)) {
 					handleDragScroll()
 
 					justOpened := imgui.IsWindowAppearing()
@@ -1599,15 +1598,16 @@ func parseFloat64Or(value string, alt float64) float64 {
 	return alt
 }
 
-func parseComboOption(s string) (value, label string) {
+func splitComboOption(s string) (value, label string) {
 	val, lbl, hasSep := strings.Cut(s, "|")
 	if hasSep {
-		return val, i18n.SettingCombo(lbl)
+		return val, lbl
 	}
-	return val, i18n.SettingCombo(val)
+	return val, val
 }
 
 func sanitizeImGuiLabel(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
 	for strings.Contains(s, "##") {
 		s = strings.ReplaceAll(s, "##", "# #")
 	}

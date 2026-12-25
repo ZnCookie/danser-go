@@ -404,33 +404,6 @@ func (l *launcher) currentLazerRealmPath() string {
 	return getLazerRealmPath(l.currentConfig)
 }
 
-// ensureLazerBeatmaps builds or returns the cached Lazer beatmap summary list
-// for the currently configured realm path. It must be called off the main/GL thread.
-func (l *launcher) ensureLazerBeatmaps() error {
-	realmPath := l.currentLazerRealmPath()
-	if strings.TrimSpace(realmPath) == "" {
-		l.clearLazerBeatmaps()
-		l.lazerMapsErr = errLazerRealmNotConfigured
-		return l.lazerMapsErr
-	}
-
-	if l.lazerBeatmaps != nil && l.lazerMapsRealm == realmPath {
-		return l.lazerMapsErr
-	}
-
-	l.setSplashText(i18n.T("Loading Lazer maps...\nThis may take a while..."))
-
-	idx, err := buildLazerBeatmaps(realmPath, l.lazerCacheRoot())
-	if err != nil {
-		l.clearLazerBeatmaps()
-		l.lazerMapsErr = err
-		return err
-	}
-
-	l.setLazerBeatmapIndex(realmPath, idx)
-	return nil
-}
-
 // applyBeatmapSource publishes the active map list and builder realm. Callers
 // on the main thread should follow it with reconcileSelectedMap so an existing
 // selection is preserved by MD5 or cleared when unavailable.
@@ -510,6 +483,9 @@ func (l *launcher) resetSelectedMap() {
 // any beatmap lists. It is used when a replay matches a map from the inactive
 // source. Must be called on the main thread.
 func (l *launcher) activateBeatmapSource(showLazer bool) {
+	if l.mapsLoaded {
+		l.lazerLoadSeq++
+	}
 	if showLazer {
 		launcherConfig.ShowLazerMaps = true
 		l.beatmaps = l.lazerBeatmaps

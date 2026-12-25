@@ -73,19 +73,21 @@ func TestBuildLazerSkinOptionsDuplicatesAndSpecialChars(t *testing.T) {
 		t.Errorf("buildLazerSkinOptions() =\n%v\nwant\n%v", got, want)
 	}
 
-	// Verify parseComboOption preserves pipes and full labels after the first '|'.
-	val, label := parseComboOption("lazer:pipe1234|A|B|C (Lazer)")
+	// Verify splitComboOption preserves pipes and full labels after the first '|'.
+	val, label := splitComboOption("lazer:pipe1234|A|B|C (Lazer)")
 	if val != "lazer:pipe1234" || label != "A|B|C (Lazer)" {
-		t.Errorf("parseComboOption(pipe) = (%q, %q), want (%q, %q)", val, label, "lazer:pipe1234", "A|B|C (Lazer)")
+		t.Errorf("splitComboOption(pipe) = (%q, %q), want (%q, %q)", val, label, "lazer:pipe1234", "A|B|C (Lazer)")
 	}
-	val, label = parseComboOption("default")
+	val, label = splitComboOption("default")
 	if val != "default" || label != "default" {
-		t.Errorf("parseComboOption(default) = (%q, %q), want (%q, %q)", val, label, "default", "default")
+		t.Errorf("splitComboOption(default) = (%q, %q), want (%q, %q)", val, label, "default", "default")
 	}
 
-	// Verify sanitizeImGuiLabel removes all '##' sequences and guards trailing '#'.
+	// Verify sanitizeImGuiLabel strips NUL bytes, removes all '##' sequences, and guards trailing '#'.
 	for _, tc := range []struct{ in, want string }{
 		{"plain", "plain"},
+		{"a\x00b", "ab"},
+		{"\x00##test\x00", "# #test"},
 		{"#", "# "},
 		{"Skin#", "Skin# "},
 		{"User##1", "User# #1"},
@@ -437,5 +439,71 @@ func TestSkinOptionsProviderAsyncAndStatThrottle(t *testing.T) {
 	}
 	if got, gotOK := provider.options(); !gotOK || !slices.Equal(got, wantSecond) {
 		t.Fatalf("reloaded async options = (%v, %v), want (%v, true)", got, gotOK, wantSecond)
+	}
+}
+
+func TestBuildLazerSkinOptionsStripsNULAndCancelsInFlightOnCacheHit(t *testing.T) {
+	skins := []lazer.Skin{
+		{ID: "nul-1", Name: "\x00", Kind: lazer.SkinLegacy, FileCount: 1},
+		{ID: "nul-2", Name: "Skin\x00A", Kind: lazer.SkinLegacy, FileCount: 1},
+		{ID: "nul-3", Name: "Skin\x00B", Kind: lazer.SkinLegacy, FileCount: 1},
+	}
+	got := buildLazerSkinOptions(skins)
+	want := []string{
+		"default",
+		"lazer:nul-1|nul-1 (Lazer)",
+		"lazer:nul-2|SkinA (Lazer)",
+		"lazer:nul-3|SkinB (Lazer)",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("buildLazerSkinOptions(NUL) = %v, want %v", got, want)
+	}
+
+	dir := t.TempDir()
+	realmA := filepath.Join(dir, "a.realm")
+	realmB := filepath.Join(dir, "b.realm")
+	for _, p := range []string{realmA, realmB} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := settings.NewConfigFile()
+	cfg.Skin.UseLazerSkins = true
+	cfg.General.OsuLazerRealmPath = realmA
+
+	releaseB := make(chan struct{})
+	startedB := make(chan struct{}, 1)
+	p := &lazerSkinOptionsProvider{
+		getConfig: func() *settings.Config { return cfg },
+		loadSkins: func(path string) ([]lazer.Skin, error) {
+			if path == realmA {
+				return []lazer.Skin{{ID: "skin-a", Name: "A", Kind: lazer.SkinLegacy, FileCount: 1}}, nil
+			}
+			startedB <- struct{}{}
+			<-releaseB
+			return []lazer.Skin{{ID: "skin-b", Name: "B", Kind: lazer.SkinLegacy, FileCount: 1}}, nil
+		},
+	}
+	wantA := []string{"default", "lazer:skin-a|A (Lazer)"}
+	if opts, ok := p.refreshSync(realmA); !ok || !slices.Equal(opts, wantA) {
+		t.Fatalf("refreshSync(realmA) = (%v, %v), want %v", opts, ok, wantA)
+	}
+
+	cfg.General.OsuLazerRealmPath = realmB
+	p.options()
+	<-startedB
+
+	// Reverting to cached realmA cancels the stale in-flight load for realmB.
+	cfg.General.OsuLazerRealmPath = realmA
+	if opts, ok := p.options(); !ok || !slices.Equal(opts, wantA) {
+		t.Fatalf("revert options() = (%v, %v), want %v", opts, ok, wantA)
+	}
+	close(releaseB)
+	time.Sleep(20 * time.Millisecond)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.key.realmPath != realmA || !slices.Equal(p.cachedOptions, wantA) {
+		t.Fatalf("stale realmB load overwrote cached realmA: key=%q opts=%v", p.key.realmPath, p.cachedOptions)
 	}
 }

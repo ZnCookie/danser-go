@@ -328,6 +328,33 @@ func makeReplayTestLauncher(t *testing.T) (*launcher, *beatmap.BeatMap, string) 
 	return l, lazerMap, realmPath
 }
 
+func selectLazerReplayForTest(l *launcher, entry lazerReplayEntry) error {
+	if !entry.Score.Replay.Exists || entry.Score.Replay.Path == "" {
+		return errLazerNoLocalReplay
+	}
+	replay, err := l.loadReplayFile(entry.Score.Replay.Path)
+	if err != nil {
+		return err
+	}
+	realmPath := l.currentLazerRealmPath()
+	if l.lazerBeatmaps == nil || l.lazerMapsRealm != realmPath {
+		idx, err := buildLazerBeatmaps(realmPath, l.lazerCacheRoot())
+		if err != nil {
+			return err
+		}
+		l.setLazerBeatmapIndex(realmPath, idx)
+	}
+	bMap := l.findLazerBeatmapForReplay(entry, replay)
+	if bMap == nil {
+		return errLazerBeatmapUnavailable
+	}
+	if err := l.ensureLazerBeatmapMaterialized(bMap); err != nil {
+		return err
+	}
+	l.configureSelectedLazerReplay(entry, replay, bMap)
+	return nil
+}
+
 func TestSelectLazerReplaySwitchesSourceAndBuildsArgs(t *testing.T) {
 	l, lazerMap, realmPath := makeReplayTestLauncher(t)
 	osrPath := filepath.Join(t.TempDir(), "score.osr")
@@ -337,8 +364,8 @@ func TestSelectLazerReplaySwitchesSourceAndBuildsArgs(t *testing.T) {
 		Score: lazer.Score{Username: "Tester", Replay: lazer.FileRef{Filename: "score.osr", Path: osrPath, Exists: true}},
 		MD5:   lazerMap.MD5,
 	}
-	if err := l.selectLazerReplay(entry); err != nil {
-		t.Fatalf("selectLazerReplay: %v", err)
+	if err := selectLazerReplayForTest(l, entry); err != nil {
+		t.Fatalf("selectLazerReplayForTest: %v", err)
 	}
 
 	if !launcherConfig.ShowLazerMaps || launcherConfig.CurrentMode != Replay {
@@ -371,13 +398,13 @@ func TestSelectLazerReplayExtensionlessHashPath(t *testing.T) {
 		t.Fatal("loadReplay should reject extensionless path")
 	}
 
-	// Lazer replays live at extensionless SHA256 paths in files/, so selectLazerReplay must accept them.
+	// Lazer replays live at extensionless SHA256 paths in files/, so selectLazerReplayForTest must accept them.
 	entry := lazerReplayEntry{
 		Score: lazer.Score{Username: "Tester", Replay: lazer.FileRef{Filename: "score.osr", Path: hashPath, Exists: true}},
 		MD5:   lazerMap.MD5,
 	}
-	if err := l.selectLazerReplay(entry); err != nil {
-		t.Fatalf("selectLazerReplay(extensionless): %v", err)
+	if err := selectLazerReplayForTest(l, entry); err != nil {
+		t.Fatalf("selectLazerReplayForTest(extensionless): %v", err)
 	}
 
 	if l.bld.currentMap != lazerMap || l.bld.replayPath != hashPath || l.bld.lazerRealm != realmPath {
@@ -556,7 +583,7 @@ func TestSelectLazerReplayErrors(t *testing.T) {
 
 	t.Run("missing local replay file", func(t *testing.T) {
 		entry := lazerReplayEntry{Score: lazer.Score{Replay: lazer.FileRef{Filename: "score.osr", Path: "/missing.osr", Exists: false}}}
-		if err := l.selectLazerReplay(entry); err == nil || !strings.Contains(err.Error(), "No local replay file") {
+		if err := selectLazerReplayForTest(l, entry); err == nil || !strings.Contains(err.Error(), "No local replay file") {
 			t.Errorf("expected missing file error, got %v", err)
 		}
 	})
@@ -567,7 +594,7 @@ func TestSelectLazerReplayErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry := lazerReplayEntry{Score: lazer.Score{Replay: lazer.FileRef{Filename: "broken.osr", Path: broken, Exists: true}}}
-		if err := l.selectLazerReplay(entry); err == nil {
+		if err := selectLazerReplayForTest(l, entry); err == nil {
 			t.Error("expected error for corrupt replay")
 		}
 	})
@@ -579,7 +606,7 @@ func TestSelectLazerReplayErrors(t *testing.T) {
 			Score: lazer.Score{Replay: lazer.FileRef{Filename: "score.osr", Path: valid, Exists: true}},
 			MD5:   "unknown-md5",
 		}
-		if err := l.selectLazerReplay(entry); err == nil || !strings.Contains(err.Error(), "not available") {
+		if err := selectLazerReplayForTest(l, entry); err == nil || !strings.Contains(err.Error(), "not available") {
 			t.Errorf("expected unknown beatmap error, got %v", err)
 		}
 	})
@@ -654,5 +681,89 @@ func TestApplySelectedLazerReplayMainDoesNotBlock(t *testing.T) {
 	}
 	if !launcherConfig.ShowLazerMaps || launcherConfig.CurrentMode != Replay || l.bld.currentMap != lazerMap {
 		t.Fatalf("replay selection state not applied: showLazer=%v mode=%v map=%v", launcherConfig.ShowLazerMaps, launcherConfig.CurrentMode, l.bld.currentMap)
+	}
+}
+
+func TestReplayNilModElementAndLookupMD5AndPrecomputedDisplay(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	t.Run("loadReplayFile and setReplay skip nil ModInfo elements", func(t *testing.T) {
+		origParse := parseReplayFunc
+		t.Cleanup(func() { parseReplayFunc = origParse })
+		parseReplayFunc = func(_ []byte) (*rplpa.Replay, error) {
+			return &rplpa.Replay{
+				PlayMode:   0,
+				OsuVersion: 30000019,
+				BeatmapMD5: "abc123",
+				ReplayData: []*rplpa.ReplayData{{}, {}},
+				ScoreInfo: &rplpa.ScoreInfo{
+					Mods: []*rplpa.ModInfo{nil, {Acronym: "HD"}, nil},
+				},
+			}, nil
+		}
+		p := filepath.Join(t.TempDir(), "nilmod.osr")
+		if err := os.WriteFile(p, []byte("stub"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l := &launcher{bld: newBuilder()}
+		rep, err := l.loadReplayFile(p)
+		if err != nil {
+			t.Fatalf("loadReplayFile failed: %v", err)
+		}
+		l.bld.setReplay(rep.parsedReplay)
+	})
+
+	t.Run("replayLookupMD5 prefers osr MD5 and rejects empty", func(t *testing.T) {
+		emptyMap := &beatmap.BeatMap{MD5: ""}
+		l := &launcher{lazerBeatmaps: []*beatmap.BeatMap{emptyMap}}
+		if got := l.findLazerBeatmapForReplay(lazerReplayEntry{}, &knockoutReplay{parsedReplay: &rplpa.Replay{}}); got != nil {
+			t.Fatalf("empty MD5 erroneously matched %v", got)
+		}
+
+		rep := &knockoutReplay{parsedReplay: &rplpa.Replay{BeatmapMD5: "osr-md5"}}
+		entry := lazerReplayEntry{MD5: "entry-md5"}
+		if got := replayLookupMD5(entry, rep); got != "osr-md5" {
+			t.Fatalf("replayLookupMD5 = %q, want osr-md5", got)
+		}
+		if got := replayLookupMD5(entry, nil); got != "entry-md5" {
+			t.Fatalf("replayLookupMD5(nil replay) = %q, want entry-md5", got)
+		}
+	})
+
+	t.Run("buildLazerReplayEntries precomputes display strings", func(t *testing.T) {
+		bm := []lazer.Beatmap{{Hash: "h1", MD5Hash: "m1", Artist: "Artist", Title: "Title", DifficultyName: "Insane"}}
+		sc := []lazer.Score{{
+			ID:           "s1",
+			BeatmapHash:  "h1",
+			Username:     "Player1",
+			RulesetShort: "osu",
+			TotalScore:   123456,
+			MaxCombo:     500,
+			Accuracy:     0.985,
+			ModsJSON:     `[{"acronym":"HD"},{"acronym":"DT"}]`,
+			Replay:       lazer.FileRef{Filename: "r.osr", Path: "/r.osr", Exists: true},
+		}}
+		entries := buildLazerReplayEntries(sc, bm)
+		if len(entries) != 1 || !entries[0].precomputed {
+			t.Fatalf("expected 1 precomputed entry, got %+v", entries)
+		}
+		if entries[0].displayMods() != "HD, DT" || entries[0].displayAccuracy() != "98.50%" {
+			t.Errorf("unexpected precomputed display: mods=%q acc=%q", entries[0].displayMods(), entries[0].displayAccuracy())
+		}
+		if entries[0].mapTitle() != "Artist - Title [Insane]" || entries[0].displayPlayer() != "Player1" {
+			t.Errorf("unexpected precomputed title/player: %q / %q", entries[0].mapTitle(), entries[0].displayPlayer())
+		}
+	})
+}
+
+func TestIsLazerReplayPopupOpen(t *testing.T) {
+	pop := newLazerReplayPopup(&launcher{})
+	l := &launcher{lazerReplayPopup: pop}
+	if l.isLazerReplayPopupOpen() {
+		t.Error("expected closed popup to report false")
+	}
+	l.popupStack = append(l.popupStack, pop)
+	if !l.isLazerReplayPopupOpen() {
+		t.Error("expected open popup to report true")
 	}
 }

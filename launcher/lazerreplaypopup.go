@@ -8,7 +8,6 @@ import (
 
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/i18n"
-	"github.com/wieku/danser-go/app/utils"
 	"github.com/wieku/danser-go/framework/goroutines"
 )
 
@@ -124,21 +123,19 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 		}
 
 		if err == nil {
-			md5 := entry.MD5
-			if md5 == "" && replay.parsedReplay != nil {
-				md5 = replay.parsedReplay.BeatmapMD5
-			}
-
+			md5 := replayLookupMD5(entry, replay)
 			candidates := mapsSnapshot
 			if needMaps {
 				candidates = idx.maps
 			}
 
 			var matched *beatmap.BeatMap
-			for _, b := range candidates {
-				if strings.EqualFold(b.MD5, md5) {
-					matched = b
-					break
+			if md5 != "" {
+				for _, b := range candidates {
+					if strings.EqualFold(b.MD5, md5) {
+						matched = b
+						break
+					}
 				}
 			}
 
@@ -311,7 +308,7 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 			imgui.TableNextRow()
 			imgui.TableNextColumn()
 
-			label := e.player()
+			label := e.displayPlayer()
 			if label == "" {
 				label = "-"
 			}
@@ -320,10 +317,10 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 			}
 
 			textColumn(e.mapTitle())
-			textColumn(utils.Humanize(e.scoreValue()))
-			textColumn(formatLazerAccuracy(e.Score.Accuracy))
-			textColumn(utils.Humanize(e.comboValue()))
-			textColumn(formatLazerMods(e.Score.ModsJSON))
+			textColumn(e.displayScore())
+			textColumn(e.displayAccuracy())
+			textColumn(e.displayCombo())
+			textColumn(e.displayMods())
 		}
 
 		imgui.EndTable()
