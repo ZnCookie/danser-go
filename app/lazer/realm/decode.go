@@ -105,7 +105,9 @@ func decodeColumnBudget(data []byte, slotRef uint64, col Column, rows int, listB
 		err = errors.New("unsupported dictionary column")
 	case col.Attr&AttrSet != 0:
 		err = errors.New("unsupported set column")
-	case col.Attr&AttrList != 0 || col.Type == TypeLinkList:
+	case col.Attr&AttrList != 0:
+		// v24 collection links are TypeLink columns carrying AttrList; there is
+		// no separate LinkList column type (wire value 13 is unassigned).
 		err = decodeListColumn(data, slotRef, col, out, listBudget)
 	case col.Type == typeMixed:
 		err = errors.New("unsupported column type Mixed")
@@ -219,13 +221,16 @@ func decodeScalarColumn(data []byte, ref uint64, typ ColumnType, nullable bool, 
 		}
 		start := uint64(0)
 		sentinel := uint64(0)
+		isBool := typ == TypeBool
 		// ArrayKey (nullable link) stores objKey = rowIndex + 1 with 0 for null;
 		// ArrayFloatNull/ArrayDoubleNull store null inline as a quiet NaN bit
-		// pattern. Neither has a leading null sentinel unlike ArrayIntNull.
-		linkKey := nullable && (typ == TypeLink || typ == TypeLinkList)
+		// pattern; ArrayBoolNull stores null inline as value 3. None of these
+		// have a leading null sentinel unlike ArrayIntNull.
+		linkKey := nullable && typ == TypeLink
 		floatNull := nullable && (typ == TypeFloat || typ == TypeDouble)
-		if nullable && !linkKey && !floatNull && n > 0 {
-			// ArrayIntNull/ArrayBoolNull keep the null sentinel at element 0.
+		if nullable && !linkKey && !floatNull && !isBool && n > 0 {
+			// ArrayIntNull keeps the null sentinel at element 0. ArrayBoolNull
+			// has no sentinel: its packed 2-bit values are 0/1/3 with 3 = null.
 			sentinel, err = readElemInt(payload, h, 0)
 			if err != nil {
 				return err
@@ -250,6 +255,13 @@ func decodeScalarColumn(data []byte, ref uint64, typ ColumnType, nullable bool, 
 					out[idx] = nullValue()
 				} else {
 					out[idx] = sv
+				}
+			} else if isBool {
+				// ArrayBoolNull: inline 2-bit null marker 3, no leading sentinel.
+				if nullable && v == boolNullValue {
+					out[idx] = nullValue()
+				} else {
+					out[idx] = Value{Kind: KindBool, B: v != 0}
 				}
 			} else if nullable && v == sentinel {
 				out[idx] = nullValue()
@@ -281,7 +293,7 @@ func scalarFromUint(v uint64, typ ColumnType, bits uint8) Value {
 		return Value{Kind: KindFloat, F: float64(math.Float32frombits(uint32(v)))}
 	case TypeDouble:
 		return Value{Kind: KindFloat, F: math.Float64frombits(v)}
-	case TypeLink, TypeLinkList:
+	case TypeLink:
 		return Value{Kind: KindLink, I: signedFromUint(v, bits)}
 	case TypeInt:
 		return Value{Kind: KindInt, I: signedFromUint(v, bits)}
@@ -400,8 +412,88 @@ func decodeTimestampLeaf(data []byte, leaf uint64, out []Value) (int, error) {
 	return n, nil
 }
 
-// decodeUUIDColumn reads ArrayUUIDNull (leaf or B+ tree): dense 16-byte UUIDs
-// starting at payload offset 1 when payload[0] == 0.
+const (
+	uuidElementSize = 16
+	uuidBlockSlots  = 8
+	// uuidBlockSize is one full ArrayFixedBytes block: 1 null-bitmap byte
+	// followed by 8 x 16 byte UUID slots (realm-core array_fixed_bytes.hpp,
+	// s_block_size = s_width*8 + 1 = 129). The final block may be shorter.
+	uuidBlockSize = uuidElementSize*uuidBlockSlots + 1
+	// boolNullValue is ArrayBoolNull's inline null marker (array_bool.hpp).
+	boolNullValue uint64 = 3
+)
+
+// parseUUIDLeafPayload decodes one ArrayFixedBytes<UUID,16> / ArrayUUIDNull
+// leaf payload. Elements are grouped into blocks of up to 8: each block starts
+// with a null bitmap byte (bit j marks slot j null) followed by the fixed 16-byte
+// slots. A full block is 129 bytes; the final block holds only the present
+// slots. Null slots still occupy their 16 data bytes but decode to KindNull.
+func parseUUIDLeafPayload(payload []byte, leaf uint64) ([]Value, error) {
+	var vals []Value
+	pos := 0
+	for pos < len(payload) {
+		blockStart := pos
+		bitmap := payload[pos]
+		remaining := len(payload) - pos
+		var k int
+		if remaining >= uuidBlockSize {
+			k = uuidBlockSlots
+		} else {
+			// Final partial block: 1 bitmap byte + k*16 data bytes.
+			if remaining < 1+uuidElementSize {
+				return nil, fmt.Errorf("UUID leaf at %#x: truncated block at offset %d (%d bytes left)", leaf, pos, remaining)
+			}
+			dataBytes := remaining - 1
+			if dataBytes%uuidElementSize != 0 {
+				return nil, fmt.Errorf("UUID leaf at %#x: misaligned block data at offset %d (%d data bytes)", leaf, pos, dataBytes)
+			}
+			k = dataBytes / uuidElementSize
+			if k < 1 || k > uuidBlockSlots {
+				return nil, fmt.Errorf("UUID leaf at %#x: invalid block element count %d", leaf, k)
+			}
+		}
+		for j := 0; j < k; j++ {
+			isNull := bitmap&(1<<uint(j)) != 0
+			dataOff := blockStart + 1 + j*uuidElementSize
+			if dataOff+uuidElementSize > len(payload) {
+				return nil, fmt.Errorf("UUID leaf at %#x: element %d data out of bounds", leaf, len(vals)+j)
+			}
+			raw := payload[dataOff : dataOff+uuidElementSize]
+			if isNull {
+				vals = append(vals, nullValue())
+			} else {
+				vals = append(vals, Value{Kind: KindUUID, S: hex.EncodeToString(raw)})
+			}
+		}
+		pos += 1 + k*uuidElementSize
+	}
+	return vals, nil
+}
+
+// uuidLeafNode validates the common ArrayFixedBytes leaf header and returns its
+// payload. Empty leaves (width 0, size 0) are accepted as zero elements.
+func uuidLeafPayload(data []byte, leaf uint64) (nodeHeader, []byte, error) {
+	h, payload, err := nodeAt(data, leaf)
+	if err != nil {
+		return h, nil, err
+	}
+	if h.inner {
+		return h, nil, fmt.Errorf("UUID leaf at %#x is an inner node", leaf)
+	}
+	if h.wtype != wtypeMultiply {
+		return h, nil, fmt.Errorf("UUID leaf at %#x has unexpected wtype=%d (want %d)", leaf, h.wtype, wtypeMultiply)
+	}
+	if len(payload) == 0 {
+		return h, payload, nil
+	}
+	if h.width != 1 {
+		return h, nil, fmt.Errorf("UUID leaf at %#x has unexpected multiply width=%d (want 1)", leaf, h.width)
+	}
+	return h, payload, nil
+}
+
+// decodeUUIDColumn reads an ArrayUUID/ArrayUUIDNull column (leaf or B+ tree) in
+// the real ArrayFixedBytes block layout.
 func decodeUUIDColumn(data []byte, ref uint64, out []Value) error {
 	leaves, err := collectLeafRefs(data, ref, 0)
 	if err != nil {
@@ -412,27 +504,22 @@ func decodeUUIDColumn(data []byte, ref uint64, out []Value) error {
 		if idx >= len(out) {
 			break
 		}
-		h, payload, err := nodeAt(data, leaf)
+		_, payload, err := uuidLeafPayload(data, leaf)
 		if err != nil {
 			return err
 		}
-		if h.inner || h.wtype != wtypeIgnore {
-			return fmt.Errorf("UUID leaf at %#x has unexpected header (inner=%v wtype=%d)", leaf, h.inner, h.wtype)
+		if len(payload) == 0 {
+			continue
 		}
-		if len(payload) < 1 {
-			return fmt.Errorf("UUID leaf at %#x too short", leaf)
+		vals, err := parseUUIDLeafPayload(payload, leaf)
+		if err != nil {
+			return err
 		}
-		if payload[0] != 0 {
-			return fmt.Errorf("UUID leaf at %#x: unsupported nullable UUID layout (flag=%d)", leaf, payload[0])
-		}
-		rem := len(payload) - 1
-		if rem%16 != 0 {
-			return fmt.Errorf("UUID leaf at %#x: truncated payload (%d bytes after header)", leaf, rem)
-		}
-		count := rem / 16
-		for i := 0; i < count && idx < len(out); i++ {
-			off := 1 + i*16
-			out[idx] = Value{Kind: KindUUID, S: hex.EncodeToString(payload[off : off+16])}
+		for _, v := range vals {
+			if idx >= len(out) {
+				break
+			}
+			out[idx] = v
 			idx++
 		}
 	}
@@ -853,32 +940,22 @@ func readUUIDListLeaf(data []byte, ref uint64, remaining *int) ([]Value, error) 
 	}
 	var vals []Value
 	for _, leaf := range leaves {
-		h, payload, err := nodeAt(data, leaf)
+		_, payload, err := uuidLeafPayload(data, leaf)
 		if err != nil {
 			return nil, err
 		}
-		if h.inner || h.wtype != wtypeIgnore {
-			return nil, fmt.Errorf("UUID list leaf at %#x has unexpected header (inner=%v wtype=%d)", leaf, h.inner, h.wtype)
+		if len(payload) == 0 {
+			continue
 		}
-		if len(payload) < 1 {
-			return nil, fmt.Errorf("UUID list leaf at %#x too short", leaf)
+		sub, err := parseUUIDLeafPayload(payload, leaf)
+		if err != nil {
+			return nil, err
 		}
-		if payload[0] != 0 {
-			return nil, fmt.Errorf("UUID list leaf at %#x: unsupported nullable UUID layout (flag=%d)", leaf, payload[0])
-		}
-		rem := len(payload) - 1
-		if rem%16 != 0 {
-			return nil, fmt.Errorf("UUID list leaf at %#x: truncated payload (%d bytes after header)", leaf, rem)
-		}
-		count := rem / 16
-		if count > *remaining {
+		if len(sub) > *remaining {
 			return nil, errors.New("list element budget exceeded")
 		}
-		for i := 0; i < count; i++ {
-			off := 1 + i*16
-			vals = append(vals, Value{Kind: KindUUID, S: hex.EncodeToString(payload[off : off+16])})
-		}
-		*remaining -= count
+		vals = append(vals, sub...)
+		*remaining -= len(sub)
 	}
 	return vals, nil
 }
@@ -922,9 +999,10 @@ func scalarListLeafBudget(data []byte, ref uint64, typ ColumnType, nullable bool
 		}
 		start := uint64(0)
 		var sentinel uint64
-		linkKey := nullable && (typ == TypeLink || typ == TypeLinkList)
+		isBool := typ == TypeBool
+		linkKey := nullable && typ == TypeLink
 		floatNull := nullable && (typ == TypeFloat || typ == TypeDouble)
-		if nullable && !linkKey && !floatNull && n > 0 {
+		if nullable && !linkKey && !floatNull && !isBool && n > 0 {
 			sentinel, err = readElemInt(payload, h, 0)
 			if err != nil {
 				return nil, err
@@ -951,6 +1029,13 @@ func scalarListLeafBudget(data []byte, ref uint64, typ ColumnType, nullable bool
 					vals = append(vals, nullValue())
 				} else {
 					vals = append(vals, sv)
+				}
+			} else if isBool {
+				// ArrayBoolNull: inline 2-bit null marker 3, no leading sentinel.
+				if nullable && v == boolNullValue {
+					vals = append(vals, nullValue())
+				} else {
+					vals = append(vals, Value{Kind: KindBool, B: v != 0})
 				}
 			} else if nullable && v == sentinel {
 				vals = append(vals, nullValue())

@@ -3,6 +3,7 @@ package realm
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"math"
 	"os"
 	"path/filepath"
@@ -81,6 +82,44 @@ func ignoreNode(payload []byte) []byte {
 	buf := &bytes.Buffer{}
 	buf.Write(makeHeader(false, wtypeIgnore, 0, uint32(len(payload))))
 	buf.Write(payload)
+	return buf.Bytes()
+}
+
+// fixedBytesNode builds a wtypeMultiply/width=1 leaf carrying an
+// ArrayFixedBytes payload (realm-core ArrayFixedBytes<UUID,16> / ArrayUUIDNull).
+func fixedBytesNode(payload []byte) []byte {
+	buf := &bytes.Buffer{}
+	buf.Write(makeHeader(false, wtypeMultiply, 1, uint32(len(payload))))
+	buf.Write(payload)
+	return buf.Bytes()
+}
+
+// uuidBlockPayload packs 16-byte UUID values into ArrayFixedBytes blocks of up
+// to 8 elements. Each block is a null-bitmap byte followed by the fixed slots;
+// nullAt may be nil, and a null slot still occupies its 16 data bytes.
+func uuidBlockPayload(uuids [][]byte, nullAt func(int) bool) []byte {
+	var buf bytes.Buffer
+	n := len(uuids)
+	for start := 0; start < n; start += 8 {
+		end := start + 8
+		if end > n {
+			end = n
+		}
+		var bitmap byte
+		for i := start; i < end; i++ {
+			if nullAt != nil && nullAt(i) {
+				bitmap |= 1 << uint(i-start)
+			}
+		}
+		buf.WriteByte(bitmap)
+		for i := start; i < end; i++ {
+			if nullAt != nil && nullAt(i) {
+				buf.Write(make([]byte, 16))
+			} else {
+				buf.Write(uuids[i])
+			}
+		}
+	}
 	return buf.Bytes()
 }
 
@@ -1475,6 +1514,9 @@ func TestNullableStringListsAndBinaryPreservation(t *testing.T) {
 	})
 
 	t.Run("TypeBinary preserves trailing NUL", func(t *testing.T) {
+		if TypeBinary != ColumnType(4) {
+			t.Fatalf("TypeBinary = %d, want realm-core col_type_Binary = 4", TypeBinary)
+		}
 		col := Column{Name: "B", Type: TypeBinary}
 		for _, tc := range []struct {
 			name string
@@ -1500,24 +1542,100 @@ func TestNullableStringListsAndBinaryPreservation(t *testing.T) {
 func TestUUIDColumnValidation(t *testing.T) {
 	u1 := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	u2 := []byte{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}
+	hex1 := hex.EncodeToString(u1)
+	hex2 := hex.EncodeToString(u2)
+
+	// mkUUID builds distinct 16-byte values for block-boundary tests.
+	mkUUID := func(seed byte) []byte {
+		b := make([]byte, 16)
+		for j := range b {
+			b[j] = seed + byte(j)
+		}
+		return b
+	}
 
 	buf := &bytes.Buffer{}
 	buf.Write(make([]byte, fileHeaderSize))
-	validLeaf := appendAt(buf, ignoreNode(append(append([]byte{0}, u1...), u2...)))
-	leaf1 := appendAt(buf, ignoreNode(append([]byte{0}, u1...)))
-	leaf2 := appendAt(buf, ignoreNode(append([]byte{0}, u2...)))
-	bptree := appendAt(buf, bitsInnerNode32([]uint64{leaf1, leaf2, 5}))
-	nonZeroFlag := appendAt(buf, ignoreNode(append([]byte{1}, u1...)))
-	truncated := appendAt(buf, ignoreNode(append([]byte{0}, u1[:10]...)))
-	data := buf.Bytes()
 
+	leaf1 := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u1}, nil)))
+	leaf2 := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u2}, nil)))
+	validLeaf := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u1, u2}, nil)))
+
+	// n=8: exactly one full 129-byte block (bitmap + 8 UUID slots).
+	u8 := make([][]byte, 8)
+	for i := range u8 {
+		u8[i] = mkUUID(byte(0x10 + i))
+	}
+	leaf8 := appendAt(buf, fixedBytesNode(uuidBlockPayload(u8, nil)))
+
+	// n=9: full block plus a one-element partial block; exercises the 129-byte
+	// block stride and the second block's bitmap offset.
+	u9 := make([][]byte, 9)
+	for i := range u9 {
+		u9[i] = mkUUID(byte(0x30 + i))
+	}
+	leaf9 := appendAt(buf, fixedBytesNode(uuidBlockPayload(u9, nil)))
+
+	// Null bitmap: [u1, null, u2] -> bitmap bit 1 set; the null slot is 16 zero
+	// bytes that the decoder must skip based on the bitmap rather than decode.
+	nullLeaf := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u1, u2, u2}, func(i int) bool {
+		return i == 1
+	})))
+
+	// Multi-leaf B+tree: inner node children leaf1, leaf2; trailing elem is count.
+	bptree := appendAt(buf, bitsInnerNode32([]uint64{leaf1, leaf2, 2}))
+
+	// Malformed leaves.
+	truncatedShort := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u1, u2}, nil)[:10]))
+	truncatedMisaligned := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u1, u2}, nil)[:20]))
+	wrongWtype := appendAt(buf, ignoreNode(append([]byte{0}, u1...)))
+
+	data := buf.Bytes()
 	col := Column{Name: "ID", Type: TypeUUID, Attr: AttrNullable}
-	t.Run("valid leaf", func(t *testing.T) {
+
+	t.Run("valid leaf n=2", func(t *testing.T) {
 		vals, err := decodeColumn(data, validLeaf, col, 2)
 		if err != nil {
 			t.Fatalf("decodeColumn: %v", err)
 		}
-		if vals[0].S != "000102030405060708090a0b0c0d0e0f" || vals[1].S != "101112131415161718191a1b1c1d1e1f" {
+		if len(vals) != 2 || vals[0].S != hex1 || vals[1].S != hex2 {
+			t.Fatalf("got %+v", vals)
+		}
+	})
+	t.Run("n=1 single block", func(t *testing.T) {
+		vals, err := decodeColumn(data, leaf1, col, 1)
+		if err != nil || len(vals) != 1 || vals[0].S != hex1 {
+			t.Fatalf("got %+v err=%v", vals, err)
+		}
+	})
+	t.Run("n=8 full block", func(t *testing.T) {
+		vals, err := decodeColumn(data, leaf8, col, 8)
+		if err != nil || len(vals) != 8 {
+			t.Fatalf("got len=%d err=%v", len(vals), err)
+		}
+		for i := 0; i < 8; i++ {
+			if want := hex.EncodeToString(u8[i]); vals[i].S != want {
+				t.Fatalf("[%d] got %s want %s", i, vals[i].S, want)
+			}
+		}
+	})
+	t.Run("n=9 crosses block boundary", func(t *testing.T) {
+		vals, err := decodeColumn(data, leaf9, col, 9)
+		if err != nil || len(vals) != 9 {
+			t.Fatalf("got len=%d err=%v", len(vals), err)
+		}
+		for i := 0; i < 9; i++ {
+			if want := hex.EncodeToString(u9[i]); vals[i].S != want {
+				t.Fatalf("[%d] got %s want %s", i, vals[i].S, want)
+			}
+		}
+	})
+	t.Run("null bitmap decoded", func(t *testing.T) {
+		vals, err := decodeColumn(data, nullLeaf, col, 3)
+		if err != nil {
+			t.Fatalf("decodeColumn: %v", err)
+		}
+		if len(vals) != 3 || vals[0].S != hex1 || !vals[1].IsNull() || vals[2].S != hex2 {
 			t.Fatalf("got %+v", vals)
 		}
 	})
@@ -1526,18 +1644,23 @@ func TestUUIDColumnValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decodeColumn: %v", err)
 		}
-		if vals[0].S != "000102030405060708090a0b0c0d0e0f" || vals[1].S != "101112131415161718191a1b1c1d1e1f" {
+		if vals[0].S != hex1 || vals[1].S != hex2 {
 			t.Fatalf("got %+v", vals)
 		}
 	})
-	t.Run("nonzero flag rejected", func(t *testing.T) {
-		if _, err := decodeColumn(data, nonZeroFlag, col, 1); err == nil {
-			t.Fatal("expected error for payload[0] != 0")
+	t.Run("truncated short block rejected", func(t *testing.T) {
+		if _, err := decodeColumn(data, truncatedShort, col, 2); err == nil {
+			t.Fatal("expected error for truncated UUID block")
 		}
 	})
-	t.Run("truncated stride rejected", func(t *testing.T) {
-		if _, err := decodeColumn(data, truncated, col, 1); err == nil {
-			t.Fatal("expected error for truncated UUID payload")
+	t.Run("misaligned block rejected", func(t *testing.T) {
+		if _, err := decodeColumn(data, truncatedMisaligned, col, 2); err == nil {
+			t.Fatal("expected error for misaligned UUID block data")
+		}
+	})
+	t.Run("wrong leaf wtype rejected", func(t *testing.T) {
+		if _, err := decodeColumn(data, wrongWtype, col, 1); err == nil {
+			t.Fatal("expected error for wtypeIgnore UUID leaf")
 		}
 	})
 	t.Run("fewer UUIDs than rows rejected", func(t *testing.T) {
@@ -1551,8 +1674,9 @@ func TestNullableBoolPre1970TimestampAndSignedLink(t *testing.T) {
 	buf := &bytes.Buffer{}
 	buf.Write(make([]byte, fileHeaderSize))
 
-	// ArrayBoolNull: sentinel 2, rows [false, true, null].
-	boolRef := appendAt(buf, bitsNode(2, []uint64{2, 0, 1, 2}))
+	// ArrayBoolNull has no leading sentinel: packed 2-bit values are
+	// 0=false, 1=true, 3=null for rows [false, true, null].
+	boolRef := appendAt(buf, bitsNode(2, []uint64{0, 1, 3}))
 	// Timestamp pre-1970 with negative 32-bit nanoseconds (-500_000_000).
 	secRef := appendAt(buf, bitsNode(32, []uint64{0x7fffffff, uint64(uint32(^uint32(10) + 1))})) // -10s
 	nanoRef := appendAt(buf, bitsNode(32, []uint64{uint64(uint32(^uint32(500000000) + 1))}))
@@ -1752,7 +1876,7 @@ func TestListTimestampAndUUID(t *testing.T) {
 	nsec := appendAt(buf, bitsNode(32, []uint64{10, 20}))
 	tsList := appendAt(buf, bitsNode(32, []uint64{sec, nsec}))
 	u := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	uuidList := appendAt(buf, ignoreNode(append([]byte{0}, u...)))
+	uuidList := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u}, nil)))
 	data := buf.Bytes()
 
 	tsVals, err := readListItems(data, tsList, Column{Name: "Ts", Type: TypeTimestamp, Attr: AttrList})

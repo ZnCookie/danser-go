@@ -34,15 +34,21 @@ const (
 	TypeInt       ColumnType = 0
 	TypeBool      ColumnType = 1
 	TypeString    ColumnType = 2
-	TypeBinary    ColumnType = 3 // old string / binary
+	TypeBinary    ColumnType = 4 // col_type_Binary; wire value 3 is deprecated OldStringEnum
 	TypeFloat     ColumnType = 9
 	TypeDouble    ColumnType = 10
 	TypeTimestamp ColumnType = 8
 	TypeLink      ColumnType = 12
-	TypeLinkList  ColumnType = 13
 	TypeBackLink  ColumnType = 14
 	TypeUUID      ColumnType = 17
 )
+
+// Realm file format 24 column type codes (realm-core v14 column_type.hpp):
+// Int=0 Bool=1 String=2 Binary=4 Mixed=6 Timestamp=8 Float=9 Double=10
+// Decimal=11 Link=12 BackLink=14 ObjectId=15 TypedLink=16 UUID=17.
+// Wire values 3 (OldStringEnum), 5 (OldTable), 7 (OldDateTime) are deprecated
+// and 13 is unassigned: collection links are a Link column (12) with AttrList,
+// not a separate LinkList column type.
 
 // Additional realm-core column types rejected with explicit errors when read.
 const (
@@ -73,8 +79,6 @@ func (t ColumnType) String() string {
 		return "Decimal"
 	case TypeLink:
 		return "Link"
-	case TypeLinkList:
-		return "LinkList"
 	case TypeBackLink:
 		return "BackLink"
 	case typeObjectID:

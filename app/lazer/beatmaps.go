@@ -102,10 +102,19 @@ func (s *Store) beatmapSets(osuOnly, includeDeleted bool) ([]BeatmapSet, error) 
 		if osuOnly && osuCount == 0 {
 			continue
 		}
-		id, _ := r.String("ID")
-		hash, _ := r.String("Hash")
-		onlineID, _ := r.Int64("OnlineID")
-		added, _, _ := r.Timestamp("DateAdded")
+		id, _, idErr := stringField(r, "ID")
+		if idErr != nil {
+			return nil, fmt.Errorf("BeatmapSet[%d] ID: %w", i, idErr)
+		}
+		hash, _, hashErr := stringField(r, "Hash")
+		if hashErr != nil {
+			return nil, fmt.Errorf("BeatmapSet[%d] Hash: %w", i, hashErr)
+		}
+		onlineID, _, oidErr := int64Field(r, "OnlineID")
+		if oidErr != nil {
+			return nil, fmt.Errorf("BeatmapSet[%d] OnlineID: %w", i, oidErr)
+		}
+		added := optTimestamp(r, "BeatmapSet", "DateAdded")
 		files, err := s.usageList(r, "Files")
 		if err != nil {
 			return nil, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
@@ -126,15 +135,15 @@ func (s *Store) beatmapSets(osuOnly, includeDeleted bool) ([]BeatmapSet, error) 
 }
 
 func (s *Store) rulesetShortName(row realm.Row) string {
-	ref, err := row.Link("Ruleset")
-	if err != nil {
+	ref, ok := optionalLink(row, "Beatmap", "Ruleset")
+	if !ok {
 		return ""
 	}
 	return s.rulesetShortNameByRef(ref)
 }
 
 func (s *Store) isOsuBeatmap(row realm.Row, includeDeleted bool) bool {
-	hidden, _ := row.Bool("Hidden")
+	hidden := optBool(row, "Beatmap", "Hidden")
 	if hidden && !includeDeleted {
 		return false
 	}
@@ -158,11 +167,20 @@ func beatmapSetRefs(row realm.Row) ([]uint64, error) {
 	return bmRefs, nil
 }
 
-func (s *Store) buildBeatmap(setRow realm.Row, r realm.Row, metadataT *realm.Table, hidden bool, ruleShort string) Beatmap {
-	setID, _ := setRow.String("ID")
-	setOnlineID, _ := setRow.Int64("OnlineID")
-	setHash, _ := setRow.String("Hash")
-	setDateAdded, _, _ := setRow.Timestamp("DateAdded")
+func (s *Store) buildBeatmap(setRow realm.Row, r realm.Row, metadataT *realm.Table, hidden bool, ruleShort string) (Beatmap, error) {
+	setID, _, err := stringField(setRow, "ID")
+	if err != nil {
+		return Beatmap{}, fmt.Errorf("set ID: %w", err)
+	}
+	setHash, _, err := stringField(setRow, "Hash")
+	if err != nil {
+		return Beatmap{}, fmt.Errorf("set Hash: %w", err)
+	}
+	setOnlineID, _, err := int64Field(setRow, "OnlineID")
+	if err != nil {
+		return Beatmap{}, fmt.Errorf("set OnlineID: %w", err)
+	}
+	setDateAdded := optTimestamp(setRow, "BeatmapSet", "DateAdded")
 
 	bm := Beatmap{
 		SetID:        setID,
@@ -172,31 +190,48 @@ func (s *Store) buildBeatmap(setRow realm.Row, r realm.Row, metadataT *realm.Tab
 		Hidden:       hidden,
 		RulesetShort: ruleShort,
 	}
-	bm.ID, _ = r.String("ID")
-	bm.DifficultyName, _ = r.String("DifficultyName")
-	bm.MD5Hash, _ = r.String("MD5Hash")
-	bm.Hash, _ = r.String("Hash")
-	bm.OnlineID, _ = r.Int64("OnlineID")
-	bm.StarRating, _ = r.Float("StarRating")
-	bm.BPM, _ = r.Float("BPM")
-	bm.Length, _ = r.Float("Length")
 
-	if metaRef, err := r.Link("Metadata"); err == nil {
-		if mr, err := metadataT.RowByKey(metaRef); err == nil {
-			bm.Title, _ = mr.String("Title")
-			bm.TitleUnicode, _ = mr.String("TitleUnicode")
-			bm.Artist, _ = mr.String("Artist")
-			bm.ArtistUnicode, _ = mr.String("ArtistUnicode")
-			bm.AudioFile, _ = mr.String("AudioFile")
-			bm.BackgroundFile, _ = mr.String("BackgroundFile")
-			if authorRef, err := mr.Link("Author"); err == nil {
-				if ur, err := s.row("class_RealmUser", authorRef); err == nil {
-					bm.Author, _ = ur.String("Username")
+	bmID, _, err := stringField(r, "ID")
+	if err != nil {
+		return Beatmap{}, fmt.Errorf("ID: %w", err)
+	}
+	bm.ID = bmID
+	bm.DifficultyName = optString(r, "Beatmap", "DifficultyName")
+	md5, _, err := stringField(r, "MD5Hash")
+	if err != nil {
+		return Beatmap{}, fmt.Errorf("MD5Hash: %w", err)
+	}
+	bm.MD5Hash = md5
+	bmHash, _, err := stringField(r, "Hash")
+	if err != nil {
+		return Beatmap{}, fmt.Errorf("Hash: %w", err)
+	}
+	bm.Hash = bmHash
+	onlineID, _, err := int64Field(r, "OnlineID")
+	if err != nil {
+		return Beatmap{}, fmt.Errorf("OnlineID: %w", err)
+	}
+	bm.OnlineID = onlineID
+	bm.StarRating = optFloat64(r, "Beatmap", "StarRating")
+	bm.BPM = optFloat64(r, "Beatmap", "BPM")
+	bm.Length = optFloat64(r, "Beatmap", "Length")
+
+	if metaRef, ok := optionalLink(r, "Beatmap", "Metadata"); ok {
+		if mr, rowErr := metadataT.RowByKey(metaRef); rowErr == nil {
+			bm.Title = optString(mr, "BeatmapMetadata", "Title")
+			bm.TitleUnicode = optString(mr, "BeatmapMetadata", "TitleUnicode")
+			bm.Artist = optString(mr, "BeatmapMetadata", "Artist")
+			bm.ArtistUnicode = optString(mr, "BeatmapMetadata", "ArtistUnicode")
+			bm.AudioFile = optString(mr, "BeatmapMetadata", "AudioFile")
+			bm.BackgroundFile = optString(mr, "BeatmapMetadata", "BackgroundFile")
+			if authorRef, authorOK := optionalLink(mr, "BeatmapMetadata", "Author"); authorOK {
+				if ur, userErr := s.row("class_RealmUser", authorRef); userErr == nil {
+					bm.Author = optString(ur, "RealmUser", "Username")
 				}
 			}
 		}
 	}
-	return bm
+	return bm, nil
 }
 
 type fileIndex struct {
@@ -355,7 +390,10 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 		if err != nil {
 			return nil, fmt.Errorf("BeatmapSet[%d] Beatmaps: %w", i, err)
 		}
-		setID, _ := setRow.String("ID")
+		setID, _, idErr := stringField(setRow, "ID")
+		if idErr != nil {
+			return nil, fmt.Errorf("BeatmapSet[%d] ID: %w", i, idErr)
+		}
 
 		var matched []matchedRow
 		for _, bmRef := range bmRefs {
@@ -363,7 +401,7 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 			if err != nil {
 				return nil, fmt.Errorf("BeatmapSet %s -> Beatmap key %d: %w", setID, bmRef, err)
 			}
-			hidden, _ := r.Bool("Hidden")
+			hidden := optBool(r, "Beatmap", "Hidden")
 			if hidden && !includeDeleted {
 				continue
 			}
@@ -388,7 +426,10 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 				idx = buildFileIndex(files)
 			}
 			for _, m := range matched {
-				bm := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+				bm, bmErr := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+				if bmErr != nil {
+					return nil, fmt.Errorf("BeatmapSet[%d] Beatmap: %w", i, bmErr)
+				}
 				attachBeatmapFilesIndexed(&bm, files, idx)
 				result = append(result, bm)
 			}
@@ -402,7 +443,10 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 			neededNames := make(map[string]struct{}, len(matched)*2)
 			neededHashes := make(map[string]struct{}, len(matched))
 			for j, m := range matched {
-				bm := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+				bm, bmErr := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+				if bmErr != nil {
+					return nil, fmt.Errorf("BeatmapSet[%d] Beatmap: %w", i, bmErr)
+				}
 				built[j] = bm
 				if bm.Hash != "" {
 					neededHashes[strings.ToLower(bm.Hash)] = struct{}{}
@@ -430,7 +474,10 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 		}
 
 		for _, m := range matched {
-			bm := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+			bm, bmErr := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+			if bmErr != nil {
+				return nil, fmt.Errorf("BeatmapSet[%d] Beatmap: %w", i, bmErr)
+			}
 			result = append(result, bm)
 		}
 	}
@@ -468,14 +515,20 @@ func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 		if deleted {
 			continue
 		}
-		id, _ := setRow.String("ID")
+		id, _, idErr := stringField(setRow, "ID")
+		if idErr != nil {
+			return nil, fmt.Errorf("BeatmapSet[%d] ID: %w", i, idErr)
+		}
 		if setID != "" && strings.EqualFold(id, setID) {
 			matchedIdx = i
 			matchedRow = setRow
 			break
 		}
 		if matchedIdx < 0 && setHash != "" {
-			hash, _ := setRow.String("Hash")
+			hash, _, hashErr := stringField(setRow, "Hash")
+			if hashErr != nil {
+				return nil, fmt.Errorf("BeatmapSet[%d] Hash: %w", i, hashErr)
+			}
 			if strings.EqualFold(hash, setHash) {
 				matchedIdx = i
 				matchedRow = setRow
@@ -485,10 +538,19 @@ func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 	if matchedIdx < 0 {
 		return nil, nil
 	}
-	id, _ := matchedRow.String("ID")
-	hash, _ := matchedRow.String("Hash")
-	onlineID, _ := matchedRow.Int64("OnlineID")
-	added, _, _ := matchedRow.Timestamp("DateAdded")
+	id, _, idErr := stringField(matchedRow, "ID")
+	if idErr != nil {
+		return nil, fmt.Errorf("BeatmapSet[%d] ID: %w", matchedIdx, idErr)
+	}
+	hash, _, hashErr := stringField(matchedRow, "Hash")
+	if hashErr != nil {
+		return nil, fmt.Errorf("BeatmapSet[%d] Hash: %w", matchedIdx, hashErr)
+	}
+	onlineID, _, oidErr := int64Field(matchedRow, "OnlineID")
+	if oidErr != nil {
+		return nil, fmt.Errorf("BeatmapSet[%d] OnlineID: %w", matchedIdx, oidErr)
+	}
+	added := optTimestamp(matchedRow, "BeatmapSet", "DateAdded")
 	bmRefs, err := beatmapSetRefs(matchedRow)
 	if err != nil {
 		return nil, fmt.Errorf("BeatmapSet[%d] Beatmaps: %w", matchedIdx, err)
@@ -559,14 +621,17 @@ func (s *Store) FindBeatmap(osuOnly bool, md5 string, onlineID int64) (*Beatmap,
 		if err != nil {
 			return nil, fmt.Errorf("BeatmapSet[%d] Beatmaps: %w", i, err)
 		}
-		setID, _ := setRow.String("ID")
+		setID, _, idErr := stringField(setRow, "ID")
+		if idErr != nil {
+			return nil, fmt.Errorf("BeatmapSet[%d] ID: %w", i, idErr)
+		}
 
 		for _, bmRef := range bmRefs {
 			r, err := beatmapsT.RowByKey(bmRef)
 			if err != nil {
 				return nil, fmt.Errorf("BeatmapSet %s -> Beatmap key %d: %w", setID, bmRef, err)
 			}
-			hidden, _ := r.Bool("Hidden")
+			hidden := optBool(r, "Beatmap", "Hidden")
 			if hidden {
 				continue
 			}
@@ -576,13 +641,19 @@ func (s *Store) FindBeatmap(osuOnly bool, md5 string, onlineID int64) (*Beatmap,
 			}
 
 			if onlineID > 0 {
-				bmOnlineID, err := r.Int64("OnlineID")
-				if err != nil || bmOnlineID != onlineID {
+				bmOnlineID, isNull, matchErr := int64Field(r, "OnlineID")
+				if matchErr != nil {
+					return nil, fmt.Errorf("BeatmapSet %s -> Beatmap key %d OnlineID: %w", setID, bmRef, matchErr)
+				}
+				if isNull || bmOnlineID != onlineID {
 					continue
 				}
 			} else {
-				bmMD5, err := r.String("MD5Hash")
-				if err != nil || !strings.EqualFold(bmMD5, md5) {
+				bmMD5, isNull, matchErr := stringField(r, "MD5Hash")
+				if matchErr != nil {
+					return nil, fmt.Errorf("BeatmapSet %s -> Beatmap key %d MD5Hash: %w", setID, bmRef, matchErr)
+				}
+				if isNull || !strings.EqualFold(bmMD5, md5) {
 					continue
 				}
 			}
@@ -591,7 +662,10 @@ func (s *Store) FindBeatmap(osuOnly bool, md5 string, onlineID int64) (*Beatmap,
 			if err != nil {
 				return nil, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
 			}
-			bm := s.buildBeatmap(setRow, r, metadataT, hidden, ruleShort)
+			bm, bmErr := s.buildBeatmap(setRow, r, metadataT, hidden, ruleShort)
+			if bmErr != nil {
+				return nil, fmt.Errorf("BeatmapSet %s -> Beatmap key %d: %w", setID, bmRef, bmErr)
+			}
 			attachBeatmapFiles(&bm, files)
 			return &bm, nil
 		}

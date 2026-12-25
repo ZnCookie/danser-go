@@ -143,29 +143,46 @@ func (s *Store) scoresWithOptions(osuOnly, includeDeleted, parseReplays bool) ([
 			DeletePending: deleted,
 			RulesetShort:  ruleShort,
 		}
-		sc.ID, _ = r.String("ID")
-		sc.BeatmapHash, _ = r.String("BeatmapHash")
+		scoreID, _, idErr := stringField(r, "ID")
+		if idErr != nil {
+			return nil, fmt.Errorf("Score[%d] ID: %w", i, idErr)
+		}
+		sc.ID = scoreID
+		bmHash, _, bhErr := stringField(r, "BeatmapHash")
+		if bhErr != nil {
+			return nil, fmt.Errorf("Score[%d] BeatmapHash: %w", i, bhErr)
+		}
+		sc.BeatmapHash = bmHash
 		if sc.BeatmapHash == "" {
-			if bmRef, err := r.Link("BeatmapInfo"); err == nil {
-				if br, err := s.row("class_Beatmap", bmRef); err == nil {
-					sc.BeatmapHash, _ = br.String("Hash")
-					if sc.BeatmapHash == "" {
-						sc.BeatmapHash, _ = br.String("MD5Hash")
+			if bmRef, ok := optionalLink(r, "Score", "BeatmapInfo"); ok {
+				if br, rowErr := s.row("class_Beatmap", bmRef); rowErr == nil {
+					if h := optString(br, "Score->Beatmap", "Hash"); h != "" {
+						sc.BeatmapHash = h
+					} else {
+						sc.BeatmapHash = optString(br, "Score->Beatmap", "MD5Hash")
 					}
 				}
 			}
 		}
-		sc.Hash, _ = r.String("Hash")
-		sc.ModsJSON, _ = r.String("Mods")
-		sc.TotalScore, _ = r.Int64("TotalScore")
-		sc.MaxCombo, _ = r.Int64("MaxCombo")
-		sc.Accuracy, _ = r.Float("Accuracy")
-		sc.PP, _ = r.Float("PP")
-		sc.OnlineID, _ = r.Int64("OnlineID")
+		hash, _, hErr := stringField(r, "Hash")
+		if hErr != nil {
+			return nil, fmt.Errorf("Score[%d] Hash: %w", i, hErr)
+		}
+		sc.Hash = hash
+		sc.ModsJSON = optString(r, "Score", "Mods")
+		sc.TotalScore = optInt64(r, "Score", "TotalScore")
+		sc.MaxCombo = optInt64(r, "Score", "MaxCombo")
+		sc.Accuracy = optFloat64(r, "Score", "Accuracy")
+		sc.PP = optFloat64(r, "Score", "PP")
+		onlineID, _, oidErr := int64Field(r, "OnlineID")
+		if oidErr != nil {
+			return nil, fmt.Errorf("Score[%d] OnlineID: %w", i, oidErr)
+		}
+		sc.OnlineID = onlineID
 
-		if userRef, err := r.Link("User"); err == nil {
-			if ur, err := s.row("class_RealmUser", userRef); err == nil {
-				sc.Username, _ = ur.String("Username")
+		if userRef, ok := optionalLink(r, "Score", "User"); ok {
+			if ur, rowErr := s.row("class_RealmUser", userRef); rowErr == nil {
+				sc.Username = optString(ur, "RealmUser", "Username")
 			}
 		}
 

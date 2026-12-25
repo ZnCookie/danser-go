@@ -3,6 +3,7 @@ package lazer
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -240,13 +241,64 @@ func TestRealStoreIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(skins) == 0 {
+		t.Fatal("no active skins in real database")
+	}
 	for _, sk := range skins {
+		if sk.ID == "" {
+			t.Fatalf("skin %q has empty decoded ID", sk.Name)
+		}
 		if sk.LegacySupported != (sk.Kind == SkinLegacy) {
 			t.Fatalf("skin %q legacy support mismatch: kind=%s supported=%v", sk.Name, sk.Kind, sk.LegacySupported)
 		}
+		// Every active skin must be re-findable by its decoded ID. The real
+		// database only ships built-in skins; FindSkin is read-only and must
+		// not be assumed to yield a materializable user legacy skin.
+		found, findErr := store.FindSkin(sk.ID, false)
+		if findErr != nil {
+			t.Fatalf("FindSkin(%q): %v", sk.ID, findErr)
+		}
+		if found == nil || found.ID != sk.ID {
+			t.Fatalf("FindSkin(%q) = %+v, want matching skin", sk.ID, found)
+		}
 	}
-	if _, err := store.Scores(false); err != nil {
+
+	scores, err := store.Scores(false)
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, sc := range scores {
+		if sc.ID == "" {
+			t.Fatalf("score %q has empty decoded ID", sc.Username)
+		}
+	}
+
+	// Active beatmap sets and beatmaps must carry decoded UUID IDs.
+	for _, set := range allSets {
+		if set.ID == "" {
+			t.Fatalf("beatmap set %q has empty decoded ID", set.Hash)
+		}
+	}
+	for _, bm := range maps {
+		if bm.ID == "" || bm.SetID == "" {
+			t.Fatalf("beatmap %q has empty decoded ID/SetID: %+v", bm.DifficultyName, bm)
+		}
+	}
+
+	// FindBeatmapSet must hit by decoded ID. Check a bounded sample to keep the
+	// read-only integration run fast.
+	sampleSets := sets
+	if len(sampleSets) > 3 {
+		sampleSets = sampleSets[:3]
+	}
+	for _, set := range sampleSets {
+		found, findErr := store.FindBeatmapSet(set.ID, "")
+		if findErr != nil {
+			t.Fatalf("FindBeatmapSet(%q): %v", set.ID, findErr)
+		}
+		if found == nil || found.ID != set.ID {
+			t.Fatalf("FindBeatmapSet(%q) = %+v, want matching set", set.ID, found)
+		}
 	}
 }
 
@@ -337,6 +389,41 @@ func (b *syntheticRealmBuilder) stringRefs(vals []string) uint64 {
 		refs[i] = b.node(false, 2, 0, uint32(len(data)), data)
 	}
 	return b.bits(32, refs)
+}
+
+// synthUUIDBytes maps a short human-readable fixture label (<=16 bytes) to the
+// 16 stored UUID bytes, ASCII zero-padded. The real v24 schema stores ID columns
+// as TypeUUID ArrayFixedBytes blocks; this keeps fixtures readable while using
+// the on-disk block layout.
+func synthUUIDBytes(label string) [16]byte {
+	var slot [16]byte
+	copy(slot[:], []byte(label))
+	return slot
+}
+
+// synthUUIDHex returns the 32-char lowercase hex ID the parser decodes for a label.
+func synthUUIDHex(label string) string {
+	slot := synthUUIDBytes(label)
+	return hex.EncodeToString(slot[:])
+}
+
+// uuidRef builds a non-null TypeUUID ArrayFixedBytes block leaf for labels
+// (wtypeMultiply=1, width=1, 8 slots per bitmap block).
+func (b *syntheticRealmBuilder) uuidRef(labels []string) uint64 {
+	const blockSlots = 8
+	var payload bytes.Buffer
+	for start := 0; start < len(labels); start += blockSlots {
+		end := start + blockSlots
+		if end > len(labels) {
+			end = len(labels)
+		}
+		payload.WriteByte(0x00) // null bitmap: every ID slot is present
+		for i := start; i < end; i++ {
+			slot := synthUUIDBytes(labels[i])
+			payload.Write(slot[:])
+		}
+	}
+	return b.node(false, 1, 1, uint32(payload.Len()), payload.Bytes())
 }
 
 type synthCol struct {
@@ -433,7 +520,7 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 		{name: "Author", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1})},
 	})
 	b.addTable("class_Beatmap", 3, []synthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"bm-osu", "bm-hidden", "bm-taiko"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"bm-osu", "bm-hidden", "bm-taiko"})},
 		{name: "DifficultyName", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Hard", "Hidden", "Oni"})},
 		{name: "MD5Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{"AABBCCDD", "11223344", "DEADBEEF"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{osuFile.Hash, osuFile.Hash, taikoFile.Hash})},
@@ -447,7 +534,7 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 	set0Files := b.bits(16, []uint64{0, 1})
 	set1Files := b.bits(16, []uint64{2})
 	b.addTable("class_BeatmapSet", 2, []synthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"set-osu", "set-taiko"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"set-osu", "set-taiko"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{sha256HexOf("set-osu"), sha256HexOf("set-taiko")})},
 		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{500, 600})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 0})},
@@ -480,11 +567,11 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 
 	// FindBeatmap matches by onlineID and case-insensitive MD5.
 	byID, err := store.FindBeatmap(true, "", 1001)
-	if err != nil || byID == nil || byID.ID != "bm-osu" || !byID.OSU.Exists || len(byID.SetFiles) != 2 {
+	if err != nil || byID == nil || byID.ID != synthUUIDHex("bm-osu") || !byID.OSU.Exists || len(byID.SetFiles) != 2 {
 		t.Fatalf("FindBeatmap by ID: %+v err=%v", byID, err)
 	}
 	byMD5, err := store.FindBeatmap(true, "aabbccdd", -1)
-	if err != nil || byMD5 == nil || byMD5.ID != "bm-osu" || !byMD5.Audio.Exists {
+	if err != nil || byMD5 == nil || byMD5.ID != synthUUIDHex("bm-osu") || !byMD5.Audio.Exists {
 		t.Fatalf("FindBeatmap by MD5: %+v err=%v", byMD5, err)
 	}
 	// Hidden and taiko beatmaps are excluded when osuOnly=true.
@@ -494,7 +581,7 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 	if got, err := store.FindBeatmap(true, "", 2001); err != nil || got != nil {
 		t.Fatalf("expected nil for taiko beatmap with osuOnly=true, got %+v err=%v", got, err)
 	}
-	if got, err := store.FindBeatmap(false, "", 2001); err != nil || got == nil || got.ID != "bm-taiko" {
+	if got, err := store.FindBeatmap(false, "", 2001); err != nil || got == nil || got.ID != synthUUIDHex("bm-taiko") {
 		t.Fatalf("expected taiko beatmap with osuOnly=false, got %+v err=%v", got, err)
 	}
 	if got, err := store.FindBeatmap(true, "", -1); err != nil || got != nil {
@@ -520,12 +607,12 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 	}
 
 	// FindBeatmapSet resolves Files (with os.Stat) only for the matched set.
-	foundSet, err := store.FindBeatmapSet("SET-OSU", "")
-	if err != nil || foundSet == nil || foundSet.ID != "set-osu" || len(foundSet.Files) != 2 || !foundSet.Files[0].Exists {
+	foundSet, err := store.FindBeatmapSet(strings.ToUpper(synthUUIDHex("set-osu")), "")
+	if err != nil || foundSet == nil || foundSet.ID != synthUUIDHex("set-osu") || len(foundSet.Files) != 2 || !foundSet.Files[0].Exists {
 		t.Fatalf("FindBeatmapSet by ID: %+v err=%v", foundSet, err)
 	}
 	foundByHash, err := store.FindBeatmapSet("", strings.ToUpper(sha256HexOf("set-taiko")))
-	if err != nil || foundByHash == nil || foundByHash.ID != "set-taiko" || len(foundByHash.Files) != 1 || !foundByHash.Files[0].Exists {
+	if err != nil || foundByHash == nil || foundByHash.ID != synthUUIDHex("set-taiko") || len(foundByHash.Files) != 1 || !foundByHash.Files[0].Exists {
 		t.Fatalf("FindBeatmapSet by Hash: %+v err=%v", foundByHash, err)
 	}
 	if got, err := store.FindBeatmapSet("missing", ""); err != nil || got != nil {
@@ -556,7 +643,7 @@ func TestScoresWithOptions(t *testing.T) {
 	})
 	scoreFiles := b.bits(16, []uint64{0})
 	b.addTable("class_Score", 1, []synthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"score-1"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"score-1"})},
 		{name: "BeatmapHash", typ: realm.TypeString, leafRef: b.stringRefs([]string{"AABB"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{badOSR.Hash})},
 		{name: "Mods", typ: realm.TypeString, leafRef: b.stringRefs([]string{"[]"})},
@@ -612,7 +699,7 @@ func TestSkinsWithOptionsFindSkinAndStats(t *testing.T) {
 	skin0Files := b.bits(16, []uint64{0})
 	skin1Files := b.bits(16, []uint64{1})
 	b.addTable("class_Skin", 2, []synthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"skin-legacy", "skin-argon"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"skin-legacy", "skin-argon"})},
 		{name: "Name", typ: realm.TypeString, leafRef: b.stringRefs([]string{"My Legacy", "Argon"})},
 		{name: "Creator", typ: realm.TypeString, leafRef: b.stringRefs([]string{"User", "ppy"})},
 		{name: "InstantiationInfo", typ: realm.TypeString, leafRef: b.stringRefs([]string{"osu.Game.Skinning.LegacySkin, osu.Game", "osu.Game.Skinning.ArgonSkin, osu.Game"})},
@@ -622,7 +709,7 @@ func TestSkinsWithOptionsFindSkinAndStats(t *testing.T) {
 		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{skin0Files, skin1Files})},
 	})
 	b.addTable("class_Beatmap", 1, []synthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"bm-1"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"bm-1"})},
 		{name: "OnlineID", typ: realm.TypeInt, attr: realm.AttrNullable, leafRef: b.bits(32, []uint64{0})},
 		{name: "Hidden", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0})},
 		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1})},
@@ -630,7 +717,7 @@ func TestSkinsWithOptionsFindSkinAndStats(t *testing.T) {
 	set0BMs := b.bits(16, []uint64{0})
 	set1BMs := b.bits(16, []uint64{})
 	b.addTable("class_BeatmapSet", 2, []synthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"set-1", "set-2"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"set-1", "set-2"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{sha256HexOf("hash-a"), sha256HexOf("hash-b")})},
 		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{10, 20})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 0})},
@@ -671,8 +758,8 @@ func TestSkinsWithOptionsFindSkinAndStats(t *testing.T) {
 	}
 
 	// FindSkin resolves the requested skin only.
-	sk, err := store.FindSkin("SKIN-LEGACY", false)
-	if err != nil || sk == nil || sk.ID != "skin-legacy" || len(sk.Files) != 1 {
+	sk, err := store.FindSkin(strings.ToUpper(synthUUIDHex("skin-legacy")), false)
+	if err != nil || sk == nil || sk.ID != synthUUIDHex("skin-legacy") || len(sk.Files) != 1 {
 		t.Fatalf("FindSkin: %+v err=%v", sk, err)
 	}
 	if got, err := store.FindSkin("missing", false); err != nil || got != nil {
@@ -689,11 +776,11 @@ func TestSkinsWithOptionsFindSkinAndStats(t *testing.T) {
 	}
 
 	// FindBeatmapSet prefers setID match over setHash match.
-	byIDOverHash, err := store.FindBeatmapSet("set-2", sha256HexOf("hash-a"))
-	if err != nil || byIDOverHash == nil || byIDOverHash.ID != "set-2" {
+	byIDOverHash, err := store.FindBeatmapSet(synthUUIDHex("set-2"), sha256HexOf("hash-a"))
+	if err != nil || byIDOverHash == nil || byIDOverHash.ID != synthUUIDHex("set-2") {
 		t.Fatalf("FindBeatmapSet should prefer ID over Hash: got %+v err=%v", byIDOverHash, err)
 	}
-	withOsu, err := store.FindBeatmapSet("set-1", "")
+	withOsu, err := store.FindBeatmapSet(synthUUIDHex("set-1"), "")
 	if err != nil || withOsu == nil || !withOsu.HasOsuBeatmap || withOsu.OsuBeatmapCount != 1 {
 		t.Fatalf("FindBeatmapSet should populate osu counts: got %+v err=%v", withOsu, err)
 	}
@@ -701,6 +788,79 @@ func TestSkinsWithOptionsFindSkinAndStats(t *testing.T) {
 	// FindBeatmap with onlineID == 0 must not match rows with NULL/0 OnlineID.
 	if got, err := store.FindBeatmap(true, "", 0); err != nil || got != nil {
 		t.Fatalf("FindBeatmap(onlineID=0) matched %+v err=%v", got, err)
+	}
+}
+
+// TestCriticalColumnDecodeFailureReturnsError ensures a decode failure on a
+// critical identity column (Skin.ID) is propagated through the existing error
+// return values instead of silently yielding empty IDs or nil Find matches.
+func TestCriticalColumnDecodeFailureReturnsError(t *testing.T) {
+	filesDir := t.TempDir()
+	b := newSyntheticRealmBuilder()
+	// TypeUUID ID column whose leaf uses the wrong array wtype (a raw
+	// wtypeIgnore node), simulating a corrupt or unsupported v24 UUID layout.
+	badID := b.node(false, 2, 0, 4, []byte{0, 1, 2, 3})
+	b.addTable("class_Skin", 1, []synthCol{
+		{name: "ID", typ: realm.TypeUUID, leafRef: badID},
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0})},
+	})
+	store := openSyntheticStore(t, filesDir, b)
+
+	if _, err := store.Skins(false); err == nil {
+		t.Fatal("Skins: expected error for corrupt ID column, got nil")
+	}
+	if _, err := store.FindSkin(synthUUIDHex("anything"), false); err == nil {
+		t.Fatal("FindSkin: expected error for corrupt ID column, got nil")
+	}
+}
+
+// TestMissingCriticalColumnReturnsError verifies M1: when a required identity or
+// matching column is entirely absent from the table spec (schema drift or a
+// fixture that omitted it), queries return an error instead of silently yielding
+// empty IDs or nil matches. Legal nulls and present-but-corrupt leaves are covered
+// by TestCriticalColumnDecodeFailureReturnsError and the nullable/UUID tests.
+func TestMissingCriticalColumnReturnsError(t *testing.T) {
+	filesDir := t.TempDir()
+	b := newSyntheticRealmBuilder()
+
+	// class_Skin with no ID column at all (only DeletePending).
+	b.addTable("class_Skin", 1, []synthCol{
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0})},
+	})
+
+	// Minimal beatmap/set: class_Beatmap intentionally omits both MD5Hash and
+	// OnlineID; the set carries the Beatmaps list so FindBeatmap reaches the
+	// per-beatmap matching column reads.
+	b.addTable("class_Beatmap", 1, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"bm-1"})},
+		{name: "Hidden", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0})},
+	})
+	bmList := b.bits(16, []uint64{0})
+	b.addTable("class_BeatmapSet", 1, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"set-1"})},
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0})},
+		{name: "Beatmaps", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{bmList})},
+	})
+	// FindBeatmap resolves the metadata table up front; an empty one suffices.
+	b.addTable("class_BeatmapMetadata", 0, []synthCol{
+		{name: "Title", typ: realm.TypeString, leafRef: b.stringRefs(nil)},
+	})
+
+	store := openSyntheticStore(t, filesDir, b)
+
+	if _, err := store.Skins(false); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("Skins with missing ID column: err=%v, want not-found error", err)
+	}
+	if _, err := store.FindSkin("any-id", false); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("FindSkin with missing ID column: err=%v, want not-found error", err)
+	}
+
+	// osuOnly=false skips the Ruleset filter short-circuit before the column read.
+	if _, err := store.FindBeatmap(false, "md5-anything", -1); err == nil || !strings.Contains(err.Error(), "MD5Hash") {
+		t.Fatalf("FindBeatmap with missing MD5Hash column: err=%v, want MD5Hash error", err)
+	}
+	if _, err := store.FindBeatmap(false, "", 1001); err == nil || !strings.Contains(err.Error(), "OnlineID") {
+		t.Fatalf("FindBeatmap with missing OnlineID column: err=%v, want OnlineID error", err)
 	}
 }
 

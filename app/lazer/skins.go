@@ -2,6 +2,7 @@ package lazer
 
 import (
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/wieku/danser-go/app/lazer/realm"
@@ -62,27 +63,33 @@ func (s *Store) buildSkin(r realm.Row, deleted, resolveFiles, statFiles bool) (S
 		DeletePending: deleted,
 		Kind:          SkinLegacy,
 	}
-	skin.ID, _ = r.String("ID")
-	skin.Name, _ = r.String("Name")
-	skin.Creator, _ = r.String("Creator")
-	skin.InstantiationInfo, _ = r.String("InstantiationInfo")
-	skin.Hash, _ = r.String("Hash")
-	skin.Protected, _ = r.Bool("Protected")
+	id, _, err := stringField(r, "ID")
+	if err != nil {
+		return Skin{}, fmt.Errorf("ID: %w", err)
+	}
+	skin.ID = id
+	skin.Name = optString(r, "Skin", "Name")
+	skin.Creator = optString(r, "Skin", "Creator")
+	skin.InstantiationInfo = optString(r, "Skin", "InstantiationInfo")
+	skin.Hash = optString(r, "Skin", "Hash")
+	skin.Protected = optBool(r, "Skin", "Protected")
 	skin.Kind = ClassifySkin(skin.InstantiationInfo)
 	skin.LegacySupported = skin.Kind == SkinLegacy
 
 	if resolveFiles {
-		var err error
-		skin.Files, err = s.usageListWithStat(r, "Files", statFiles)
+		files, err := s.usageListWithStat(r, "Files", statFiles)
 		if err != nil {
 			return Skin{}, err
 		}
+		skin.Files = files
 		skin.FileCount = len(skin.Files)
 		if ini, ok := findByName(skin.Files, "skin.ini"); ok {
 			skin.SkinINI = ini
 		}
-	} else if items, err := r.List("Files"); err == nil {
+	} else if items, listErr := r.List("Files"); listErr == nil {
 		skin.FileCount = len(items)
+	} else {
+		log.Printf("WARNING: lazer: Skin: optional Files list: %v", listErr)
 	}
 	return skin, nil
 }
@@ -117,8 +124,8 @@ func (s *Store) SkinsWithOptions(includeDeleted, resolveFiles, statFiles bool) (
 		}
 		shouldResolve := resolveFiles
 		if shouldResolve {
-			protected, _ := r.Bool("Protected")
-			instInfo, _ := r.String("InstantiationInfo")
+			protected := optBool(r, "Skin", "Protected")
+			instInfo := optString(r, "Skin", "InstantiationInfo")
 			if protected || ClassifySkin(instInfo) == SkinOther {
 				shouldResolve = false
 			}
@@ -156,7 +163,10 @@ func (s *Store) FindSkin(id string, includeDeleted bool) (*Skin, error) {
 		if deleted && !includeDeleted {
 			continue
 		}
-		rowID, _ := r.String("ID")
+		rowID, _, idErr := stringField(r, "ID")
+		if idErr != nil {
+			return nil, fmt.Errorf("Skin[%d] ID: %w", i, idErr)
+		}
 		if !strings.EqualFold(rowID, id) {
 			continue
 		}

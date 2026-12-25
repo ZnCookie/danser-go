@@ -526,6 +526,12 @@ func (t *Table) columnValues(f *File, cluster uint64, colIdx int) ([]Value, erro
 	return values, nil
 }
 
+// ErrColumnNotFound is wrapped by Row.Get when a named column does not exist in
+// the table spec. It distinguishes structural schema/fixture absence from a
+// decode failure on a present column: callers may treat it as an absent optional
+// value rather than a corrupt database.
+var ErrColumnNotFound = errors.New("realm column not found")
+
 // Row is a lazy read-only single row accessor for one table. Columns are
 // decoded and cached per (cluster, column) only when accessed via Get.
 type Row struct {
@@ -557,7 +563,7 @@ func (r Row) Get(name string) (Value, error) {
 	}
 	idx := r.table.ColumnIndex(name)
 	if idx < 0 {
-		return nullValue(), fmt.Errorf("column %q not found in %q", name, r.table.Name)
+		return nullValue(), fmt.Errorf("column %q not found in %q: %w", name, r.table.Name, ErrColumnNotFound)
 	}
 	colVals, err := r.table.columnValues(r.table.file, r.loc.cluster, idx)
 	if err != nil {
