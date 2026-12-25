@@ -4,6 +4,7 @@ import (
 	stdctx "context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -59,14 +60,29 @@ func mergeCJKFont() {
 }
 
 func readBoundedFontFile(p string) ([]byte, error) {
-	info, err := os.Stat(p)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 100 || info.Size() > maxImGuiFontBytes {
 		return nil, os.ErrInvalid
 	}
-	return os.ReadFile(p)
+
+	data, err := io.ReadAll(io.LimitReader(f, maxImGuiFontBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) <= 100 || len(data) > maxImGuiFontBytes {
+		return nil, os.ErrInvalid
+	}
+
+	return data, nil
 }
 
 func loadCJKFontBytes() ([]byte, uint32, string) {
