@@ -170,12 +170,16 @@ func collectLeafRefsWalk(data []byte, ref uint64, depth int, visited map[uint64]
 	if err != nil {
 		return err
 	}
-	if len(elems) < 2 {
-		return fmt.Errorf("empty inner node at %#x", ref)
+	// BPlusTreeInner on-disk layout (realm-core v14 bplustree.cpp):
+	//   elems[0]    = m_offsets ref (even, non-compact) or tagged
+	//                 elems_per_child (odd, compact) -- metadata, NOT a child;
+	//   elems[1..N] = N child refs (N = Array::size() - 2 = get_node_size());
+	//   elems[N+1]  = tagged total tree size (odd) -- metadata, NOT a child.
+	// An inner node always has at least one child: meta + child + tree size.
+	if len(elems) < 3 {
+		return fmt.Errorf("malformed BPlusTree inner node at %#x: %d elements (need meta, child, tree size)", ref, len(elems))
 	}
-	// BPlusTree inner nodes store children at indices 0..len-2 and the trailing
-	// element is the tagged total element count (or offsets ref).
-	for i := 0; i < len(elems)-1; i++ {
+	for i := 1; i < len(elems)-1; i++ {
 		child := elems[i]
 		if child == 0 {
 			continue

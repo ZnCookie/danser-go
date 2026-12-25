@@ -244,6 +244,7 @@ func TestRealStoreIntegration(t *testing.T) {
 	if len(skins) == 0 {
 		t.Fatal("no active skins in real database")
 	}
+	resolvedFiles := make(map[string]int)
 	for _, sk := range skins {
 		if sk.ID == "" {
 			t.Fatalf("skin %q has empty decoded ID", sk.Name)
@@ -251,9 +252,11 @@ func TestRealStoreIntegration(t *testing.T) {
 		if sk.LegacySupported != (sk.Kind == SkinLegacy) {
 			t.Fatalf("skin %q legacy support mismatch: kind=%s supported=%v", sk.Name, sk.Kind, sk.LegacySupported)
 		}
-		// Every active skin must be re-findable by its decoded ID. The real
-		// database only ships built-in skins; FindSkin is read-only and must
-		// not be assumed to yield a materializable user legacy skin.
+		// Every active skin must be re-findable by its decoded ID. A real database
+		// may contain both built-in skins and imported user Legacy skins; FindSkin
+		// is read-only and must work for both. Files assertions only apply to
+		// Legacy skins that carry a Files list: an imported legacy skin can
+		// legitimately have an empty list (empty skin dir, all files removed).
 		found, findErr := store.FindSkin(sk.ID, false)
 		if findErr != nil {
 			t.Fatalf("FindSkin(%q): %v", sk.ID, findErr)
@@ -261,6 +264,63 @@ func TestRealStoreIntegration(t *testing.T) {
 		if found == nil || found.ID != sk.ID {
 			t.Fatalf("FindSkin(%q) = %+v, want matching skin", sk.ID, found)
 		}
+		resolved := len(found.Files)
+		resolvedFiles[sk.ID] = resolved
+		// User-importable legacy skins (plain LegacySkin, not the built-in
+		// Retro/DefaultLegacy partials) carry their own Files list. A large
+		// imported skin stores that list as a BPlusTreeInner; resolving it must
+		// return the full list rather than silently zero. An empty Files list is
+		// legal (empty import / removed files) and is logged, not fatal.
+		if sk.Kind == SkinLegacy {
+			if resolved != sk.FileCount {
+				t.Fatalf("legacy skin %q file count mismatch: list=%d foundCount=%d foundLen=%d",
+					sk.Name, sk.FileCount, found.FileCount, resolved)
+			}
+			if sk.FileCount > 0 {
+				t.Logf("legacy skin %q: FileCount=%d, FindSkin resolved %d files",
+					sk.Name, sk.FileCount, resolved)
+			} else {
+				t.Logf("legacy skin %q (%s) has an empty Files list; allowed", sk.Name, sk.ID)
+			}
+		}
+	}
+
+	// Listing-only path (resolveFiles=false, statFiles=false): buildSkin counts
+	// Files via r.List without resolving/statting each usage. The Files B+tree
+	// must still decode so FileCount is populated; this regressed for large
+	// legacy skins when BPlusTreeInner elem[0] (compact meta) was read as a child.
+	listed, listErr := store.SkinsWithOptions(false, false, false)
+	if listErr != nil {
+		t.Fatalf("SkinsWithOptions(list-only): %v", listErr)
+	}
+	listedLegacy := 0
+	nonEmptyLegacy := 0
+	for _, sk := range listed {
+		if sk.Kind != SkinLegacy {
+			continue
+		}
+		listedLegacy++
+		expected := resolvedFiles[sk.ID]
+		// The list-only count must agree with the FindSkin-resolved count. For a
+		// non-empty legacy list this catches a BPlusTree regression to 0; an empty
+		// legacy list (expected 0) is legal and does not false-fail.
+		if sk.FileCount != expected {
+			t.Fatalf("list-only legacy skin %q (%s): FileCount=%d, want FindSkin-resolved %d",
+				sk.Name, sk.ID, sk.FileCount, expected)
+		}
+		if sk.FileCount > 0 {
+			nonEmptyLegacy++
+		} else {
+			t.Logf("list-only legacy skin %q (%s) has an empty Files list; allowed", sk.Name, sk.ID)
+		}
+	}
+	switch {
+	case listedLegacy == 0:
+		t.Log("no user Legacy skin in real database; skipped legacy Files list-path assertion")
+	case nonEmptyLegacy == 0:
+		t.Logf("%d Legacy skin(s) all have empty Files lists; non-empty list-path assertion skipped", listedLegacy)
+	default:
+		t.Logf("list-only path validated %d non-empty Legacy skin(s); FileCount cross-checked vs FindSkin", nonEmptyLegacy)
 	}
 
 	scores, err := store.Scores(false)

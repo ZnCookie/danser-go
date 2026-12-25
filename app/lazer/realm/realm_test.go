@@ -47,6 +47,11 @@ func makeHeader(inner bool, wtype uint8, width uint8, size uint32) []byte {
 	}
 }
 
+// bptreeCompactMeta is the compact-form BPlusTreeInner elem[0]: a tagged
+// elems_per_child value (odd), never a child ref. 2001 == (1000<<1)|1 mirrors the
+// real v24 large skin Files root (0x7d1); the old traversal treated it as child 0x7d1.
+const bptreeCompactMeta uint64 = 2001
+
 func bitsNode(width uint8, elems []uint64) []byte {
 	buf := &bytes.Buffer{}
 	buf.Write(makeHeader(false, wtypeBits, width, uint32(len(elems))))
@@ -1087,15 +1092,25 @@ func TestCollectLeafRefsBPlusTreeTrailingSize(t *testing.T) {
 	leaf0 := appendAt(buf, bitsNode(32, []uint64{10, 20}))
 	leaf1 := appendAt(buf, bitsNode(32, []uint64{30, 40}))
 	leaf2 := appendAt(buf, bitsNode(32, []uint64{50}))
-	// BPlusTree inner nodes store children at 0..len-2 and tagged element count last.
-	inner0 := appendAt(buf, bitsInnerNode32([]uint64{leaf0, leaf1, (4 << 1) | 1}))
-	root := appendAt(buf, bitsInnerNode32([]uint64{inner0, leaf2, (5 << 1) | 1}))
-	tooShort := appendAt(buf, bitsInnerNode32([]uint64{leaf0}))
+
+	// BPlusTreeInner layout: [compactMeta(odd tagged), children..., tagged tree size].
+	// Compact nested tree: inner0 has leaf0,leaf1; root has inner0,leaf2.
+	inner0 := appendAt(buf, bitsInnerNode32([]uint64{bptreeCompactMeta, leaf0, leaf1, (4 << 1) | 1}))
+	root := appendAt(buf, bitsInnerNode32([]uint64{bptreeCompactMeta, inner0, leaf2, (5 << 1) | 1}))
+
+	// Non-compact form: elem[0] is an even m_offsets array ref; it must be skipped.
+	offsetsDummy := appendAt(buf, ignoreNode([]byte{0, 0, 0, 0}))
+	ncInner := appendAt(buf, bitsInnerNode32([]uint64{offsetsDummy, leaf0, leaf1, (2 << 1) | 1}))
+
+	// Malformed inner nodes: fewer than meta + 1 child + tree size (3 elems).
+	tooShort1 := appendAt(buf, bitsInnerNode32([]uint64{leaf0}))
+	tooShort2 := appendAt(buf, bitsInnerNode32([]uint64{bptreeCompactMeta, (0 << 1) | 1}))
+
 	data := buf.Bytes()
 
 	got, err := collectLeafRefs(data, root, 0)
 	if err != nil {
-		t.Fatalf("collectLeafRefs: %v", err)
+		t.Fatalf("collectLeafRefs compact root: %v", err)
 	}
 	want := []uint64{leaf0, leaf1, leaf2}
 	if len(got) != len(want) {
@@ -1107,8 +1122,23 @@ func TestCollectLeafRefsBPlusTreeTrailingSize(t *testing.T) {
 		}
 	}
 
-	if _, err := collectLeafRefs(data, tooShort, 0); err == nil {
-		t.Fatal("expected error for inner node with fewer than 2 elements")
+	ncLeaves, err := collectLeafRefs(data, ncInner, 0)
+	if err != nil {
+		t.Fatalf("collectLeafRefs non-compact inner: %v", err)
+	}
+	if len(ncLeaves) != 2 || ncLeaves[0] != leaf0 || ncLeaves[1] != leaf1 {
+		t.Fatalf("non-compact offsets meta must be skipped, got %v want [%#x %#x]", ncLeaves, leaf0, leaf1)
+	}
+	for _, l := range ncLeaves {
+		if l == offsetsDummy {
+			t.Fatal("m_offsets meta ref (elem[0]) was traversed as a child")
+		}
+	}
+
+	for _, bad := range []uint64{tooShort1, tooShort2} {
+		if _, err := collectLeafRefs(data, bad, 0); err == nil {
+			t.Fatalf("expected error for malformed short inner node at %#x", bad)
+		}
 	}
 }
 
@@ -1319,7 +1349,7 @@ func TestCollectLeafRefsGuards(t *testing.T) {
 		buf := &bytes.Buffer{}
 		buf.Write(make([]byte, fileHeaderSize))
 		leaf := appendAt(buf, bitsNode(32, []uint64{1}))
-		inner := appendAt(buf, bitsInnerNode32([]uint64{leaf, leaf, 5}))
+		inner := appendAt(buf, bitsInnerNode32([]uint64{bptreeCompactMeta, leaf, leaf, 5}))
 		if _, err := collectLeafRefs(buf.Bytes(), inner, 0); err == nil || !strings.Contains(err.Error(), "duplicate node reference") {
 			t.Fatalf("expected duplicate node reference error, got %v", err)
 		}
@@ -1329,11 +1359,58 @@ func TestCollectLeafRefsGuards(t *testing.T) {
 		buf := &bytes.Buffer{}
 		buf.Write(make([]byte, fileHeaderSize))
 		selfRef := uint64(fileHeaderSize)
-		appendAt(buf, bitsInnerNode32([]uint64{selfRef, 3}))
+		// [compactMeta, child=selfRef, tagged tree size]; selfRef sits in child range.
+		appendAt(buf, bitsInnerNode32([]uint64{bptreeCompactMeta, selfRef, 3}))
 		if _, err := collectLeafRefs(buf.Bytes(), selfRef, 0); err == nil || !strings.Contains(err.Error(), "duplicate node reference") {
 			t.Fatalf("expected cycle error, got %v", err)
 		}
 	})
+}
+
+// TestPerRowListBPlusTreeInnerLayout reproduces the real v24 large-list B+ tree
+// (a legacy skin Files column with >1000 ObjKeys): a per-row list root is a
+// BPlusTreeInner whose elem[0] is compact meta (odd tagged; 0x7d1=2001 in the wild),
+// followed by child leaves and a tagged tree size. The old traversal treated
+// elem[0] as the first child and failed with "invalid offset ... 0x7d1".
+func TestPerRowListBPlusTreeInnerLayout(t *testing.T) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+
+	// Two ArrayKeyNonNullable leaves holding 3 + 2 ObjKeys (width 16).
+	keyLeaf0 := appendAt(buf, bitsNode(16, []uint64{572, 573, 574}))
+	keyLeaf1 := appendAt(buf, bitsNode(16, []uint64{575, 576}))
+	// Per-row list BPlusTreeInner: [compactMeta, child0, child1, taggedSize=5].
+	listInner := appendAt(buf, bitsInnerNode32([]uint64{bptreeCompactMeta, keyLeaf0, keyLeaf1, (5 << 1) | 1}))
+
+	// Outer per-row refs leaf for a Link+List column: row0 empty (ref 0),
+	// row1 = listInner, row2 empty (ref 0).
+	outerRefs := appendAt(buf, bitsNode(32, []uint64{0, listInner, 0}))
+	data := buf.Bytes()
+
+	col := Column{Name: "Files", Type: TypeLink, Attr: AttrList}
+	out := make([]Value, 3)
+	for i := range out {
+		out[i] = nullValue()
+	}
+	if err := decodeListColumn(data, outerRefs, col, out, nil); err != nil {
+		t.Fatalf("decodeListColumn: %v", err)
+	}
+	if !out[0].IsNull() {
+		t.Fatalf("row0 should be a null/empty list, got %+v", out[0])
+	}
+	if !out[2].IsNull() {
+		t.Fatalf("row2 should be a null/empty list, got %+v", out[2])
+	}
+	if out[1].Kind != KindList || len(out[1].List) != 5 {
+		t.Fatalf("row1 expected a 5-element list, got %+v", out[1])
+	}
+	wantKeys := []uint64{572, 573, 574, 575, 576}
+	for i, want := range wantKeys {
+		got, ok := out[1].List[i].Link()
+		if !ok || got != want {
+			t.Fatalf("Files[%d] = %d ok=%v, want ObjKey %d", i, got, ok, want)
+		}
+	}
 }
 
 func TestScalarListLeafZeroWidthGuards(t *testing.T) {
@@ -1582,8 +1659,8 @@ func TestUUIDColumnValidation(t *testing.T) {
 		return i == 1
 	})))
 
-	// Multi-leaf B+tree: inner node children leaf1, leaf2; trailing elem is count.
-	bptree := appendAt(buf, bitsInnerNode32([]uint64{leaf1, leaf2, 2}))
+	// Multi-leaf BPlusTreeInner: [compactMeta, leaf1, leaf2, tagged tree size].
+	bptree := appendAt(buf, bitsInnerNode32([]uint64{bptreeCompactMeta, leaf1, leaf2, 5}))
 
 	// Malformed leaves.
 	truncatedShort := appendAt(buf, fixedBytesNode(uuidBlockPayload([][]byte{u1, u2}, nil)[:10]))
@@ -1897,7 +1974,7 @@ func TestListTimestampAndUUID(t *testing.T) {
 		sec2 := appendAt(mb, bitsNode(32, []uint64{0x7fffffff, 200, 300}))
 		nsec2 := appendAt(mb, bitsNode(32, []uint64{20, 30}))
 		leaf2 := appendAt(mb, bitsNode(32, []uint64{sec2, nsec2}))
-		tree := appendAt(mb, bitsInnerNode32([]uint64{leaf1, leaf2, 9}))
+		tree := appendAt(mb, bitsInnerNode32([]uint64{bptreeCompactMeta, leaf1, leaf2, 9}))
 		mdata := mb.Bytes()
 
 		out := make([]Value, 4)
@@ -1993,12 +2070,14 @@ func TestStringColumnStopsAfterOutFull(t *testing.T) {
 	// zero-width bit arrays that would error (and waste work) if decoded.
 	goodLeaf := appendAt(buf, multiplyNode(16, [][]byte{shortSlot(16, "ok")}))
 	const extraLeaves = 300
-	children := make([]uint64, 0, extraLeaves+2)
+	// BPlusTreeInner elems: [compactMeta, goodLeaf, extraLeaves..., tagged tree size].
+	children := make([]uint64, 0, extraLeaves+3)
+	children = append(children, bptreeCompactMeta) // elem[0]: compact meta, skipped
 	children = append(children, goodLeaf)
 	for i := 0; i < extraLeaves; i++ {
 		children = append(children, appendAt(buf, makeHeader(false, wtypeBits, 0, 0xFFFFFF)))
 	}
-	children = append(children, 3) // trailing tagged total element count
+	children = append(children, 3) // last elem: tagged tree size, skipped
 	strRoot := appendAt(buf, bitsInnerNode32(children))
 
 	cluster := appendAt(buf, bitsNode(32, []uint64{3, strRoot})) // 1 row tagged
