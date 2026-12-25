@@ -14,9 +14,21 @@ func isIgnoredLocale(val string) bool {
 	}
 }
 
+func matchSupportedLocale(val string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	switch {
+	case strings.HasPrefix(lower, "zh"):
+		return LangZhCN, true
+	case strings.HasPrefix(lower, "en"):
+		return LangEn, true
+	default:
+		return "", false
+	}
+}
+
 func localeToLanguage(val string) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "zh") {
-		return LangZhCN
+	if lang, ok := matchSupportedLocale(val); ok {
+		return lang
 	}
 	return LangEn
 }
@@ -27,8 +39,8 @@ func detectEnvLanguage() (string, bool) {
 		return localeToLanguage(val), true
 	}
 
-	// 2. LC_ALL overrides LANGUAGE, LC_MESSAGES, and LANG when set to a real locale
-	if val := strings.TrimSpace(os.Getenv("LC_ALL")); !isIgnoredLocale(val) {
+	// 2. LC_ALL overrides LANGUAGE, LC_MESSAGES, and LANG whenever set to any non-empty value
+	if val := strings.TrimSpace(os.Getenv("LC_ALL")); val != "" {
 		return localeToLanguage(val), true
 	}
 
@@ -38,7 +50,9 @@ func detectEnvLanguage() (string, bool) {
 			if isIgnoredLocale(part) {
 				continue
 			}
-			return localeToLanguage(part), true
+			if lang, ok := matchSupportedLocale(part); ok {
+				return lang, true
+			}
 		}
 	}
 

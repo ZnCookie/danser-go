@@ -113,16 +113,28 @@ func TestDetectLocalePrecedence(t *testing.T) {
 		want       string
 	}{
 		{
-			name:  "LC_ALL=C.UTF-8 falls through to LANG=zh_CN.UTF-8",
+			name:  "LC_ALL=C.UTF-8 strictly locks to English over LANG=zh_CN.UTF-8",
 			lcAll: "C.UTF-8",
 			lang:  "zh_CN.UTF-8",
-			want:  LangZhCN,
+			want:  LangEn,
 		},
 		{
-			name:  "LC_ALL=c.utf8 case-insensitive falls through to LANG=zh_CN.UTF-8",
+			name:  "LC_ALL=c.utf8 case-insensitive strictly locks to English over LANG=zh_CN.UTF-8",
 			lcAll: "c.utf8",
 			lang:  "zh_CN.UTF-8",
-			want:  LangZhCN,
+			want:  LangEn,
+		},
+		{
+			name:     "LC_ALL=C strictly locks to English over LANGUAGE=zh_CN",
+			lcAll:    "C",
+			language: "zh_CN",
+			want:     LangEn,
+		},
+		{
+			name:       "LC_ALL=POSIX strictly locks to English over LC_MESSAGES=zh_CN.UTF-8",
+			lcAll:      "POSIX",
+			lcMessages: "zh_CN.UTF-8",
+			want:       LangEn,
 		},
 		{
 			name:       "LANGUAGE overrides LC_MESSAGES",
@@ -136,13 +148,29 @@ func TestDetectLocalePrecedence(t *testing.T) {
 			want:     LangZhCN,
 		},
 		{
-			name:     "LANGUAGE respects first non-empty entry",
+			name:     "LANGUAGE respects first supported entry",
 			language: "en_US:zh_CN",
 			want:     LangEn,
 		},
 		{
 			name:     "LANGUAGE skips C/POSIX/C.UTF-8 entries",
 			language: "C:POSIX:C.UTF-8:zh_CN",
+			want:     LangZhCN,
+		},
+		{
+			name:     "LANGUAGE skips unsupported language ja before zh_CN",
+			language: "ja:zh_CN",
+			want:     LangZhCN,
+		},
+		{
+			name:     "LANGUAGE skips unsupported language ja before en_US",
+			language: "ja:en_US:zh_CN",
+			want:     LangEn,
+		},
+		{
+			name:     "LANGUAGE with only unsupported languages falls through to LANG",
+			language: "ja:fr",
+			lang:     "zh_CN.UTF-8",
 			want:     LangZhCN,
 		},
 		{
@@ -185,22 +213,6 @@ func TestDetectEnvLanguageIgnored(t *testing.T) {
 			danserLang: "auto",
 		},
 		{
-			name:  "LC_ALL=C",
-			lcAll: "C",
-		},
-		{
-			name:  "LC_ALL=POSIX",
-			lcAll: "POSIX",
-		},
-		{
-			name:  "LC_ALL=C.UTF-8",
-			lcAll: "C.UTF-8",
-		},
-		{
-			name:  "LC_ALL=c.utf8",
-			lcAll: "c.utf8",
-		},
-		{
 			name: "LANG=C.UTF-8",
 			lang: "C.UTF-8",
 		},
@@ -217,9 +229,13 @@ func TestDetectEnvLanguageIgnored(t *testing.T) {
 			language: "C:POSIX:C.UTF-8:",
 		},
 		{
+			name:     "LANGUAGE only unsupported entries",
+			language: "ja:fr",
+		},
+		{
 			name:       "all env vars auto or ignored POSIX locales",
 			danserLang: "AUTO",
-			lcAll:      "C",
+			lcAll:      "",
 			lcMessages: "c.utf8",
 			language:   "C:POSIX:C.UTF-8:",
 			lang:       "POSIX",
@@ -236,6 +252,23 @@ func TestDetectEnvLanguageIgnored(t *testing.T) {
 
 			if got, ok := detectEnvLanguage(); ok || got != "" {
 				t.Errorf("detectEnvLanguage() = (%q, %v), want (\"\", false)", got, ok)
+			}
+		})
+	}
+}
+
+func TestDetectEnvLanguageLCAllStrict(t *testing.T) {
+	for _, lcAll := range []string{"C", "POSIX", "C.UTF-8", "c.utf8"} {
+		t.Run(lcAll, func(t *testing.T) {
+			t.Setenv("DANSER_LANG", "")
+			t.Setenv("LC_ALL", lcAll)
+			t.Setenv("LANGUAGE", "zh_CN")
+			t.Setenv("LC_MESSAGES", "zh_CN.UTF-8")
+			t.Setenv("LANG", "zh_CN.UTF-8")
+
+			got, ok := detectEnvLanguage()
+			if !ok || got != LangEn {
+				t.Errorf("detectEnvLanguage() with LC_ALL=%q = (%q, %v), want (%q, true)", lcAll, got, ok, LangEn)
 			}
 		})
 	}
