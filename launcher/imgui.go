@@ -152,13 +152,20 @@ func addFontFromBytes(fontBytes []byte, merge bool) *imgui.Font {
 }
 
 func addFontFromBytesIndex(fontBytes []byte, merge bool, fontNo uint32) *imgui.Font {
+	if len(fontBytes) == 0 || len(fontBytes) > maxCJKFontBytes {
+		return nil
+	}
+
 	ftPtr := C.malloc(C.size_t(len(fontBytes)))
+	if ftPtr == nil {
+		return nil
+	}
 
 	fontPtr := unsafe.Pointer(&fontBytes[0])
 
 	C.memcpy(ftPtr, fontPtr, C.size_t(len(fontBytes)))
 
-	runtime.KeepAlive(fontPtr)
+	runtime.KeepAlive(fontBytes)
 
 	fc := imgui.NewFontConfig()
 	fc.SetMergeMode(merge)
