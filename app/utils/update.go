@@ -178,6 +178,27 @@ const (
 	UpdateAvailable
 )
 
+func classifyUpdate(currentVersion, latestTag, latestURL string) (UpdateStatus, string, error) {
+	githubVersion, err := parseVersion(latestTag)
+	if err != nil {
+		return Failed, "", err
+	}
+
+	exeVersion, err := parseVersion(currentVersion)
+	if err != nil {
+		return Failed, "", err
+	}
+
+	if exeVersion.compare(githubVersion) >= 0 {
+		if exeVersion.isSnapshot {
+			return Snapshot, "https://github.com/ZnCookie/danser-go/releases", nil
+		}
+		return UpToDate, "", nil
+	}
+
+	return UpdateAvailable, latestURL, nil
+}
+
 func CheckForUpdate() (UpdateStatus, string, error) {
 	if build.Stream != "Release" || strings.Contains(build.VERSION, "dev") { // false positive, those are changed during compile
 		return Ignored, "", nil
@@ -190,23 +211,5 @@ func CheckForUpdate() (UpdateStatus, string, error) {
 		return Failed, "", err
 	}
 
-	githubVersion, err := parseVersion(tag)
-	if err != nil {
-		return Failed, "", err
-	}
-
-	exeVersion, err := parseVersion(build.VERSION)
-	if err != nil {
-		return Failed, "", err
-	}
-
-	if exeVersion.compare(githubVersion) >= 0 {
-		if strings.Contains(build.VERSION, "snapshot") {
-			return Snapshot, "https://github.com/ZnCookie/danser-go/releases", nil
-		} else {
-			return UpToDate, "", nil
-		}
-	} else {
-		return UpdateAvailable, url, nil
-	}
+	return classifyUpdate(build.VERSION, tag, url)
 }
