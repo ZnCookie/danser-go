@@ -766,6 +766,7 @@ func (l *launcher) drawMain() {
 		gcontext.StopProgress()
 		l.showProgressBar = false
 		l.recordStatus = ""
+		l.recordDone = false
 		l.recordDoneDuration = ""
 		l.recordProgress = 0
 	}
@@ -1949,6 +1950,7 @@ func (l *launcher) danserCleanup(success bool) {
 			gcontext.StopProgress()
 		})
 		l.recordStatus = ""
+		l.recordDone = false
 		l.recordDoneDuration = ""
 		l.showProgressBar = false
 	}
