@@ -2,8 +2,10 @@ package launcher
 
 import (
 	"encoding/binary"
+	"errors"
 	"math/bits"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -418,6 +420,43 @@ func TestInspectCJKFontHardeningRegressions(t *testing.T) {
 			t.Fatal("expected TrueType font with truncated loca to be rejected")
 		}
 	})
+}
+
+func TestReadBoundedFontFile(t *testing.T) {
+	tmp := t.TempDir()
+
+	if _, err := readBoundedFontFile(filepath.Join(tmp, "missing.ttf")); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+
+	dirPath := filepath.Join(tmp, "subdir")
+	if err := os.Mkdir(dirPath, 0755); err != nil {
+		t.Fatalf("Mkdir failed: %v", err)
+	}
+	if _, err := readBoundedFontFile(dirPath); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("directory: got err=%v, want os.ErrInvalid", err)
+	}
+
+	tooSmall := filepath.Join(tmp, "small.ttf")
+	if err := os.WriteFile(tooSmall, make([]byte, 100), 0644); err != nil {
+		t.Fatalf("WriteFile small failed: %v", err)
+	}
+	if _, err := readBoundedFontFile(tooSmall); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("100-byte file: got err=%v, want os.ErrInvalid", err)
+	}
+
+	validSize := filepath.Join(tmp, "ok.ttf")
+	want := make([]byte, 101)
+	if err := os.WriteFile(validSize, want, 0644); err != nil {
+		t.Fatalf("WriteFile ok failed: %v", err)
+	}
+	got, err := readBoundedFontFile(validSize)
+	if err != nil {
+		t.Fatalf("101-byte file unexpected error: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("101-byte file len=%d, want %d", len(got), len(want))
+	}
 }
 
 func TestParseFontconfigOutput(t *testing.T) {

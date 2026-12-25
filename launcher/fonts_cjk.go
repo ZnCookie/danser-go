@@ -3,6 +3,7 @@ package launcher
 import (
 	stdctx "context"
 	"encoding/binary"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
@@ -57,6 +58,17 @@ func mergeCJKFont() {
 	log.Println("Warning: No CJK font found. Chinese characters may not display properly. You can place a CJK font (e.g. cjk.ttf) in assets/fonts/ or fonts/.")
 }
 
+func readBoundedFontFile(p string) ([]byte, error) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 100 || info.Size() > maxImGuiFontBytes {
+		return nil, os.ErrInvalid
+	}
+	return os.ReadFile(p)
+}
+
 func loadCJKFontBytes() ([]byte, uint32, string) {
 	// 1. Check bundled/local assets/fonts/
 	for _, name := range customCJKFontNames {
@@ -87,18 +99,23 @@ func loadCJKFontBytes() ([]byte, uint32, string) {
 		seenDirs[cleanDir] = struct{}{}
 		for _, name := range customCJKFontNames {
 			p := filepath.Join(dir, name)
-			if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-				if idx, ok := inspectCJKFontWithCoverage(data, -1); ok {
-					return data, idx, p
+			data, err := readBoundedFontFile(p)
+			if err != nil {
+				if errors.Is(err, os.ErrInvalid) {
+					log.Println("Skipping unsupported, corrupted, or non-CJK font:", p)
 				}
-				log.Println("Skipping unsupported, corrupted, or non-CJK font:", p)
+				continue
 			}
+			if idx, ok := inspectCJKFontWithCoverage(data, -1); ok {
+				return data, idx, p
+			}
+			log.Println("Skipping unsupported, corrupted, or non-CJK font:", p)
 		}
 	}
 
 	// 3. Check OS-specific system CJK fonts
 	for _, p := range systemCJKFontPaths() {
-		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+		if data, err := readBoundedFontFile(p); err == nil && len(data) > 0 {
 			if idx, ok := inspectCJKFontWithCoverage(data, -1); ok {
 				return data, idx, p
 			}
@@ -108,7 +125,7 @@ func loadCJKFontBytes() ([]byte, uint32, string) {
 	// 4. On Linux/BSD, fall back to fontconfig (fc-match)
 	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
 		if p, fcIdx := findFontViaFontconfig(); p != "" {
-			if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+			if data, err := readBoundedFontFile(p); err == nil && len(data) > 0 {
 				if idx, ok := inspectCJKFontWithCoverage(data, fcIdx); ok {
 					return data, idx, p
 				}
