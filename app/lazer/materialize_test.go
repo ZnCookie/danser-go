@@ -89,8 +89,9 @@ func TestMaterializeBeatmapSet(t *testing.T) {
 	if marker.Version != cacheMarkerVersion || marker.Kind != "beatmap-set" || marker.Key != set.Hash || marker.SourceHash != set.Hash || marker.FileCount != 3 {
 		t.Fatalf("unexpected marker: %+v", marker)
 	}
-	if strings.Contains(string(mustReadFile(t, filepath.Join(res.Root, cacheMarkerName))), "ZnCookie") {
-		t.Fatal("marker contains personal info")
+	markerText := string(mustReadFile(t, filepath.Join(res.Root, cacheMarkerName)))
+	if strings.Contains(markerText, srcRoot) || strings.Contains(markerText, cacheRoot) {
+		t.Fatalf("marker leaks local path: %s", markerText)
 	}
 
 	// Reuse: identical inputs must not rebuild.
@@ -347,12 +348,97 @@ func TestMaterializeSkin(t *testing.T) {
 	rejected := []Skin{
 		{ID: "partial", Name: "Retro", Kind: SkinLegacyPartial, InstantiationInfo: "osu.Game.Skinning.RetroSkin, osu.Game", FileCount: 1, Files: []FileRef{f1}},
 		{ID: "other", Name: "Argon", Kind: SkinOther, InstantiationInfo: "osu.Game.Skinning.ArgonSkin, osu.Game", FileCount: 1, Files: []FileRef{f1}},
+		{ID: "protected", Name: "Protected", Kind: SkinLegacy, Protected: true, FileCount: 1, Files: []FileRef{f1}},
 		{ID: "empty", Name: "Builtin", Kind: SkinLegacy, FileCount: 0},
 	}
 	for _, sk := range rejected {
 		if _, err := MaterializeSkin(cacheRoot, sk); err == nil {
 			t.Fatalf("expected rejection for skin %q (%s)", sk.Name, sk.Kind)
 		}
+	}
+}
+
+func TestCacheKeyRejectsReservedNamesAndLowercases(t *testing.T) {
+	for _, bad := range []string{"CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9", "bad.name", "bad "} {
+		if _, err := cacheKey("", bad); err == nil {
+			t.Fatalf("cacheKey(%q) unexpectedly succeeded", bad)
+		}
+	}
+	got, err := cacheKey("", "Safe_ID-123")
+	if err != nil || got != "safe_id-123" {
+		t.Fatalf("cacheKey = %q, %v; want safe_id-123", got, err)
+	}
+}
+
+func TestPrepareFilesRejectsFileDirCollisions(t *testing.T) {
+	srcRoot := t.TempDir()
+	f1 := makeSourceFile(t, srcRoot, "SB", "file named SB")
+	f2 := makeSourceFile(t, srcRoot, "sb/bg.png", "nested file")
+
+	if _, err := prepareFiles([]FileRef{f1, f2}); err == nil {
+		t.Fatal("expected collision error for SB followed by sb/bg.png")
+	}
+	if _, err := prepareFiles([]FileRef{f2, f1}); err == nil {
+		t.Fatal("expected collision error for sb/bg.png followed by SB")
+	}
+}
+
+func TestShouldTryHardlinkWindowsReadOnly(t *testing.T) {
+	if shouldTryHardlink("windows", 0o444) {
+		t.Fatal("windows read-only file must fall back to writable copy")
+	}
+	if !shouldTryHardlink("windows", 0o644) {
+		t.Fatal("windows writable file should try hardlink")
+	}
+	if !shouldTryHardlink("linux", 0o444) {
+		t.Fatal("linux read-only file should still allow hardlink")
+	}
+}
+
+func TestValidateCacheDirRejectsSymlinks(t *testing.T) {
+	srcRoot := t.TempDir()
+	cacheRoot := t.TempDir()
+	f := makeSourceFile(t, srcRoot, "SB/bg.png", "bg bytes")
+	set := testSet([]FileRef{f})
+	res, err := MaterializeBeatmapSet(cacheRoot, set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := cacheMarker{
+		Version:    cacheMarkerVersion,
+		Kind:       "beatmap-set",
+		Key:        res.Key,
+		SourceHash: strings.ToLower(set.Hash),
+		FileCount:  1,
+		ListHash:   listDigest([]FileRef{f}),
+	}
+
+	// Replace subdirectory SB with a symlink to a directory containing bg.png.
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "bg.png"), []byte("bg bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sbDir := filepath.Join(res.Root, "SB")
+	if err := os.RemoveAll(sbDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, sbDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if ok, err := validateCacheDir(res.Root, []FileRef{f}, want); err == nil || ok {
+		t.Fatalf("expected validateCacheDir to reject symlinked subdir, got ok=%v err=%v", ok, err)
+	}
+
+	// Replace target directory itself with a symlink.
+	realTarget := res.Root + ".real"
+	if err := os.Rename(res.Root, realTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realTarget, res.Root); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := validateCacheDir(res.Root, []FileRef{f}, want); err == nil || ok {
+		t.Fatalf("expected validateCacheDir to reject symlinked target, got ok=%v err=%v", ok, err)
 	}
 }
 

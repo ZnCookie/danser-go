@@ -120,7 +120,8 @@ func loadBeatmapWithCache(cacheRoot string, bm Beatmap, matCache map[string]Mate
 	}
 	found := false
 	for _, f := range mat.Files {
-		if f == osuRel {
+		if strings.EqualFold(f, osuRel) {
+			osuRel = f
 			found = true
 			break
 		}
@@ -137,6 +138,9 @@ func loadBeatmapWithCache(cacheRoot string, bm Beatmap, matCache map[string]Mate
 
 	if err := parseMaterialized(bMap); err != nil {
 		return nil, fmt.Errorf("parse %q: %w", osuRel, err)
+	}
+	if bMap.Mode != 0 {
+		return nil, fmt.Errorf("beatmap %q has mode %d; only osu!standard (mode 0) is supported", osuRel, bMap.Mode)
 	}
 
 	applyLazerBeatmapMetadata(bMap, bm)
@@ -181,6 +185,9 @@ func LoadBeatmapSummary(cacheRoot string, bm Beatmap) (*beatmap.BeatMap, error) 
 	bMap := newLazerBeatMap(filepath.Join(absRoot, beatmapSetsDirName), setKey, osuRel, bm)
 	if err := parseBeatmapFromPath(bMap, bm.OSU.Path); err != nil {
 		return nil, fmt.Errorf("parse %q: %w", osuRel, err)
+	}
+	if bMap.Mode != 0 {
+		return nil, fmt.Errorf("beatmap %q has mode %d; only osu!standard (mode 0) is supported", osuRel, bMap.Mode)
 	}
 
 	applyLazerBeatmapMetadata(bMap, bm)
@@ -237,10 +244,10 @@ func applyLazerBeatmapMetadata(bMap *beatmap.BeatMap, bm Beatmap) {
 	if bm.SetOnlineID > 0 {
 		bMap.SetID = bm.SetOnlineID
 	}
-	if bMap.Audio == "" && bm.Audio.Filename != "" {
+	if bm.Audio.Filename != "" && (bMap.Audio == "" || strings.EqualFold(normalizeRelPath(bMap.Audio), bm.Audio.Filename)) {
 		bMap.Audio = bm.Audio.Filename
 	}
-	if bMap.Bg == "" && bm.Background.Filename != "" {
+	if bm.Background.Filename != "" && (bMap.Bg == "" || strings.EqualFold(normalizeRelPath(bMap.Bg), bm.Background.Filename)) {
 		bMap.Bg = bm.Background.Filename
 	}
 }

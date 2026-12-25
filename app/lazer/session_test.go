@@ -1,9 +1,11 @@
 package lazer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -96,7 +98,7 @@ func TestSessionCacheConcurrentSessions(t *testing.T) {
 
 func TestNewSessionCacheAt(t *testing.T) {
 	dataDir := t.TempDir()
-	explicitDir := filepath.Join(CacheRoot(dataDir), "custom-session")
+	explicitDir := filepath.Join(CacheRoot(dataDir), "session-custom")
 	s := NewSessionCacheAt(dataDir, explicitDir)
 	if s.Root() != explicitDir {
 		t.Fatalf("Root() = %q, want %q", s.Root(), explicitDir)
@@ -112,5 +114,140 @@ func TestNewSessionCacheAt(t *testing.T) {
 	}
 	if _, err := os.Stat(CacheRoot(dataDir)); !os.IsNotExist(err) {
 		t.Fatalf("empty lazer-cache dir still exists: err=%v", err)
+	}
+}
+
+func TestValidateSessionCacheDirAndFallback(t *testing.T) {
+	dataDir := t.TempDir()
+	cacheRoot := CacheRoot(dataDir)
+	validDir := filepath.Join(cacheRoot, "session-12345-deadbeef")
+
+	got, err := ValidateSessionCacheDir(dataDir, validDir)
+	if err != nil {
+		t.Fatalf("expected valid dir %q, got err=%v", validDir, err)
+	}
+	if got != validDir {
+		t.Fatalf("ValidateSessionCacheDir = %q, want %q", got, validDir)
+	}
+
+	// Create an innocent directory outside lazer-cache to ensure fallback never deletes it.
+	innocentDir := filepath.Join(t.TempDir(), "keep-me")
+	if err := os.MkdirAll(innocentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	innocentFile := filepath.Join(innocentDir, "important.txt")
+	if err := os.WriteFile(innocentFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		dir  string
+	}{
+		{"empty", ""},
+		{"whitespace", "   "},
+		{"fs root", string(filepath.Separator)},
+		{"dataDir", dataDir},
+		{"cacheRoot", cacheRoot},
+		{"wrong prefix", filepath.Join(cacheRoot, "custom-session")},
+		{"bare prefix", filepath.Join(cacheRoot, "session-")},
+		{"nested child", filepath.Join(cacheRoot, "session-a", "session-b")},
+		{"outside cacheRoot", innocentDir},
+		{"trailing dot", filepath.Join(cacheRoot, "session-abc.")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateSessionCacheDir(dataDir, tc.dir); err == nil {
+				t.Fatalf("ValidateSessionCacheDir(%q) unexpectedly succeeded", tc.dir)
+			}
+			s := NewSessionCacheAt(dataDir, tc.dir)
+			t.Cleanup(func() { _ = s.Cleanup() })
+			if s.Root() == tc.dir || filepath.Dir(s.Root()) != cacheRoot || !strings.HasPrefix(filepath.Base(s.Root()), "session-") {
+				t.Fatalf("NewSessionCacheAt(%q) did not fall back safely: got %q", tc.dir, s.Root())
+			}
+		})
+	}
+
+	t.Run("symlink session", func(t *testing.T) {
+		targetOutside := t.TempDir()
+		if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symlinkSession := filepath.Join(cacheRoot, "session-symlink")
+		if err := os.Symlink(targetOutside, symlinkSession); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(symlinkSession) })
+
+		if _, err := ValidateSessionCacheDir(dataDir, symlinkSession); err == nil {
+			t.Fatalf("ValidateSessionCacheDir(%q) unexpectedly succeeded", symlinkSession)
+		}
+		s := NewSessionCacheAt(dataDir, symlinkSession)
+		if s.Root() == symlinkSession || filepath.Dir(s.Root()) != cacheRoot || !strings.HasPrefix(filepath.Base(s.Root()), "session-") {
+			t.Fatalf("NewSessionCacheAt(%q) did not fall back safely: got %q", symlinkSession, s.Root())
+		}
+		_ = s.Cleanup()
+		if _, err := os.Stat(targetOutside); err != nil {
+			t.Fatalf("symlink target removed: %v", err)
+		}
+	})
+
+	// Verify cleanup of fallback sessions left innocent directory intact.
+	if _, err := os.Stat(innocentFile); err != nil {
+		t.Fatalf("innocent file removed: %v", err)
+	}
+}
+
+func TestSessionCacheCleanupRaceWithMaterialize(t *testing.T) {
+	srcRoot := t.TempDir()
+	f := makeSourceFile(t, srcRoot, "song.osu", "osu race content")
+	set := testSet([]FileRef{f})
+
+	for iter := 0; iter < 20; iter++ {
+		dataDir := t.TempDir()
+		s := NewSessionCache(dataDir)
+		root := s.Root()
+
+		var wg sync.WaitGroup
+		const workers = 6
+		start := make(chan struct{})
+		errs := make(chan error, workers+1)
+
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := MaterializeBeatmapSet(root, set)
+				if err != nil && !errors.Is(err, ErrSessionClosed) {
+					errs <- err
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := s.Cleanup(); err != nil {
+				errs <- err
+			}
+		}()
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			t.Fatalf("iter %d unexpected error: %v", iter, err)
+		}
+		if _, err := os.Stat(root); !os.IsNotExist(err) {
+			t.Fatalf("iter %d: session root %q still exists after concurrent Cleanup (err=%v)", iter, root, err)
+		}
+		// Materializing strictly after Cleanup must fail with ErrSessionClosed and not recreate root.
+		if _, err := MaterializeBeatmapSet(root, set); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("iter %d: post-Cleanup MaterializeBeatmapSet err = %v, want ErrSessionClosed", iter, err)
+		}
+		if _, err := os.Stat(root); !os.IsNotExist(err) {
+			t.Fatalf("iter %d: post-Cleanup MaterializeBeatmapSet recreated %q", iter, root)
+		}
 	}
 }

@@ -33,11 +33,33 @@ func TestSafeFileName(t *testing.T) {
 			t.Fatalf("SafeFileName(%q) = %q, %v", name, got, err)
 		}
 	}
-	bad := []string{"", ".", "..", "../escape.mp3", "SB/../../x", "/abs.mp3", "C:/x.mp3", "foo.osu:bar", "SB/a:stream", ":hidden", "a\\b", "a\x00b", string([]byte{0xff, 0xfe})}
+	bad := []string{
+		"", ".", "..", "../escape.mp3", "SB/../../x", "/abs.mp3", "C:/x.mp3",
+		"foo.osu:bar", "SB/a:stream", ":hidden", "a\\b", "a\x00b",
+		string([]byte{0xff, 0xfe}),
+		"CON", "NUL.png", "SB/AUX.wav", "com1", "LPT9.osu",
+		".lazer-cache.json.", "song.osu.", "song.osu ",
+		"bad<name.png", "bad>name.png", `bad"name.png`, "bad|name.png", "bad?name.png", "bad*name.png",
+		"bad\x01name.png",
+	}
 	for _, name := range bad {
 		if _, err := SafeFileName(name); err == nil {
 			t.Fatalf("SafeFileName(%q) accepted unsafe name", name)
 		}
+	}
+}
+
+func TestFindByHashAndExtEmptyHash(t *testing.T) {
+	files := []FileRef{{Filename: "empty.osu", Hash: ""}}
+	if _, ok := findByHashAndExt(files, "", ".osu"); ok {
+		t.Fatal("findByHashAndExt must reject empty hash")
+	}
+}
+
+func TestFindByNameNormalization(t *testing.T) {
+	files := []FileRef{{Filename: "SB/bg.png", Hash: strings.Repeat("a", 64)}}
+	if got, ok := findByName(files, ` ./SB\BG.PNG `); !ok || got.Filename != "SB/bg.png" {
+		t.Fatalf("findByName failed to normalize path: got=%+v ok=%v", got, ok)
 	}
 }
 
@@ -56,6 +78,10 @@ func TestFilePath(t *testing.T) {
 	if _, err := s.FilePath("../" + strings.Repeat("a", 61)); err == nil {
 		t.Fatal("path traversal hash accepted")
 	}
+	emptyStore := &Store{}
+	if _, err := emptyStore.FilePath(hash); err == nil {
+		t.Fatal("empty FilesDir accepted")
+	}
 }
 
 func TestClassifySkin(t *testing.T) {
@@ -69,6 +95,9 @@ func TestClassifySkin(t *testing.T) {
 		{"osu.Game.Skinning.RetroSkin, osu.Game", SkinLegacyPartial},
 		{"osu.Game.Skinning.ArgonSkin, osu.Game", SkinOther},
 		{"osu.Game.Skinning.TrianglesSkin, osu.Game", SkinOther},
+		{"osu.Game.Skinning.NotALegacySkinFactory, osu.Game", SkinOther},
+		{"Custom.Namespace.LegacySkin, CustomAssembly", SkinLegacy},
+		{"osu.Game.Skinning.ArgonSkin, LegacySkinAssembly", SkinOther},
 	}
 	for _, tc := range cases {
 		got := ClassifySkin(tc.info)
@@ -239,6 +268,9 @@ func newSyntheticRealmBuilder() *syntheticRealmBuilder {
 }
 
 func (b *syntheticRealmBuilder) node(inner bool, wtype, width uint8, size uint32, payload []byte) uint64 {
+	for b.buf.Len()&7 != 0 {
+		b.buf.WriteByte(0)
+	}
 	off := uint64(b.buf.Len())
 	var widthEnc uint8
 	for enc := uint8(0); enc <= 7; enc++ {
@@ -558,5 +590,133 @@ func TestScoresWithOptions(t *testing.T) {
 	}
 	if len(parsed) != 1 || parsed[0].ReplayParseError == "" {
 		t.Fatalf("expected ReplayParseError for corrupt .osr, got %+v", parsed)
+	}
+}
+
+func TestSkinsWithOptionsFindSkinAndStats(t *testing.T) {
+	filesDir := t.TempDir()
+	ini := makeSourceFile(t, filesDir, "skin.ini", "[General]")
+	arg := makeSourceFile(t, filesDir, "argon.json", "{}")
+
+	b := newSyntheticRealmBuilder()
+	b.addTable("class_Ruleset", 2, []synthCol{
+		{name: "ShortName", typ: realm.TypeString, leafRef: b.stringRefs([]string{"osu", "taiko"})},
+	})
+	b.addTable("class_File", 2, []synthCol{
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{ini.Hash, arg.Hash})},
+	})
+	b.addTable("class_RealmNamedFileUsage", 2, []synthCol{
+		{name: "Filename", typ: realm.TypeString, leafRef: b.stringRefs([]string{"skin.ini", "argon.json"})},
+		{name: "File", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 2})},
+	})
+	skin0Files := b.bits(16, []uint64{0})
+	skin1Files := b.bits(16, []uint64{1})
+	b.addTable("class_Skin", 2, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"skin-legacy", "skin-argon"})},
+		{name: "Name", typ: realm.TypeString, leafRef: b.stringRefs([]string{"My Legacy", "Argon"})},
+		{name: "Creator", typ: realm.TypeString, leafRef: b.stringRefs([]string{"User", "ppy"})},
+		{name: "InstantiationInfo", typ: realm.TypeString, leafRef: b.stringRefs([]string{"osu.Game.Skinning.LegacySkin, osu.Game", "osu.Game.Skinning.ArgonSkin, osu.Game"})},
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{ini.Hash, arg.Hash})},
+		{name: "Protected", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 1})},
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 0})},
+		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{skin0Files, skin1Files})},
+	})
+	b.addTable("class_Beatmap", 1, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"bm-1"})},
+		{name: "OnlineID", typ: realm.TypeInt, attr: realm.AttrNullable, leafRef: b.bits(32, []uint64{0})},
+		{name: "Hidden", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0})},
+		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1})},
+	})
+	set0BMs := b.bits(16, []uint64{0})
+	set1BMs := b.bits(16, []uint64{})
+	b.addTable("class_BeatmapSet", 2, []synthCol{
+		{name: "ID", typ: realm.TypeString, leafRef: b.stringRefs([]string{"set-1", "set-2"})},
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{sha256HexOf("hash-a"), sha256HexOf("hash-b")})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{10, 20})},
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 0})},
+		{name: "Beatmaps", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{set0BMs, set1BMs})},
+		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{b.bits(16, []uint64{}), b.bits(16, []uint64{})})},
+	})
+	b.addTable("class_BeatmapMetadata", 0, []synthCol{
+		{name: "Title", typ: realm.TypeString, leafRef: b.stringRefs(nil)},
+	})
+	b.addTable("class_Score", 0, []synthCol{
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, nil)},
+	})
+
+	store := openSyntheticStore(t, filesDir, b)
+
+	// SkinsWithOptions(false, false, false) skips usageList entirely.
+	noFiles, err := store.SkinsWithOptions(false, false, false)
+	if err != nil {
+		t.Fatalf("SkinsWithOptions: %v", err)
+	}
+	if len(noFiles) != 2 || len(noFiles[0].Files) != 0 || len(noFiles[1].Files) != 0 {
+		t.Fatalf("expected no resolved files, got %+v", noFiles)
+	}
+	if noFiles[0].FileCount != 1 || noFiles[1].FileCount != 1 {
+		t.Fatalf("expected FileCount=1 from list length, got %+v", noFiles)
+	}
+
+	// Skins(false) skips usageList for protected/SkinOther skins.
+	resolved, err := store.Skins(false)
+	if err != nil {
+		t.Fatalf("Skins(false): %v", err)
+	}
+	if len(resolved[0].Files) != 1 || !resolved[0].SkinINI.Exists {
+		t.Fatalf("expected legacy skin files resolved, got %+v", resolved[0])
+	}
+	if len(resolved[1].Files) != 0 {
+		t.Fatalf("expected protected/Argon skin to skip usageList, got %+v", resolved[1])
+	}
+
+	// FindSkin resolves the requested skin only.
+	sk, err := store.FindSkin("SKIN-LEGACY", false)
+	if err != nil || sk == nil || sk.ID != "skin-legacy" || len(sk.Files) != 1 {
+		t.Fatalf("FindSkin: %+v err=%v", sk, err)
+	}
+	if got, err := store.FindSkin("missing", false); err != nil || got != nil {
+		t.Fatalf("expected nil for missing skin, got %+v err=%v", got, err)
+	}
+
+	// Stats computes counts in a single pass.
+	stats, err := store.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if stats.BeatmapSetsAll != 2 || stats.BeatmapSets != 1 || stats.Beatmaps != 1 || stats.Skins != 2 || stats.Scores != 0 {
+		t.Fatalf("unexpected Stats: %+v", stats)
+	}
+
+	// FindBeatmapSet prefers setID match over setHash match.
+	byIDOverHash, err := store.FindBeatmapSet("set-2", sha256HexOf("hash-a"))
+	if err != nil || byIDOverHash == nil || byIDOverHash.ID != "set-2" {
+		t.Fatalf("FindBeatmapSet should prefer ID over Hash: got %+v err=%v", byIDOverHash, err)
+	}
+	withOsu, err := store.FindBeatmapSet("set-1", "")
+	if err != nil || withOsu == nil || !withOsu.HasOsuBeatmap || withOsu.OsuBeatmapCount != 1 {
+		t.Fatalf("FindBeatmapSet should populate osu counts: got %+v err=%v", withOsu, err)
+	}
+
+	// FindBeatmap with onlineID == 0 must not match rows with NULL/0 OnlineID.
+	if got, err := store.FindBeatmap(true, "", 0); err != nil || got != nil {
+		t.Fatalf("FindBeatmap(onlineID=0) matched %+v err=%v", got, err)
+	}
+}
+
+func TestParseReplayInfoOversized(t *testing.T) {
+	dir := t.TempDir()
+	huge := filepath.Join(dir, "huge.osr")
+	f, err := os.Create(huge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxReplayFileSize + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := ParseReplayInfo(huge); err == nil {
+		t.Fatal("expected error for oversized replay file")
 	}
 }

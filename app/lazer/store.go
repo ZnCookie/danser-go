@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/wieku/danser-go/app/lazer/realm"
@@ -17,6 +18,9 @@ type Store struct {
 	FilesDir  string
 	db        *realm.File
 	parsedAt  time.Duration
+
+	rulesetMu sync.RWMutex
+	rulesets  map[uint64]string
 }
 
 // Open opens client.realm at realmPath read-only. If filesDir is empty it is
@@ -53,6 +57,7 @@ func Open(realmPath, filesDir string) (*Store, error) {
 		FilesDir:  absFiles,
 		db:        db,
 		parsedAt:  time.Since(start),
+		rulesets:  make(map[uint64]string),
 	}, nil
 }
 
@@ -74,38 +79,119 @@ type Stats struct {
 	NamedFiles     int
 }
 
-// Stats computes object counts in the opened store.
+// Stats computes non-deleted object counts in a single pass per table without
+// resolving or statting files on disk.
 func (s *Store) Stats() (Stats, error) {
-	allSets, err := s.BeatmapSets(false)
+	return s.StatsWithOptions(false)
+}
+
+// StatsWithOptions computes object counts in a single pass per table without
+// resolving or statting files on disk.
+func (s *Store) StatsWithOptions(includeDeleted bool) (Stats, error) {
+	setsT, err := s.table("class_BeatmapSet")
 	if err != nil {
 		return Stats{}, err
 	}
-	sets, err := s.OsuBeatmapSets(false)
+	beatmapsT := s.db.Table("class_Beatmap")
+
+	var stats Stats
+	stats.Tables = len(s.db.Tables())
+	for i := 0; i < setsT.RowCount(); i++ {
+		r, err := setsT.Row(i)
+		if err != nil {
+			return Stats{}, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
+		}
+		deleted, err := r.Bool("DeletePending")
+		if err != nil {
+			return Stats{}, fmt.Errorf("BeatmapSet[%d] DeletePending: %w", i, err)
+		}
+		if deleted && !includeDeleted {
+			continue
+		}
+		stats.BeatmapSetsAll++
+		bmRefs, err := beatmapSetRefs(r)
+		if err != nil {
+			return Stats{}, fmt.Errorf("BeatmapSet[%d] Beatmaps: %w", i, err)
+		}
+		osuCount := 0
+		if beatmapsT != nil {
+			for _, bmRef := range bmRefs {
+				br, err := beatmapsT.RowByKey(bmRef)
+				if err != nil {
+					return Stats{}, fmt.Errorf("BeatmapSet[%d] Beatmap key %d: %w", i, bmRef, err)
+				}
+				if s.isOsuBeatmap(br, includeDeleted) {
+					osuCount++
+				}
+			}
+		}
+		if osuCount > 0 {
+			stats.BeatmapSets++
+			stats.Beatmaps += osuCount
+		}
+	}
+
+	skins, err := s.countSkins(includeDeleted)
 	if err != nil {
 		return Stats{}, err
 	}
-	maps, err := s.Beatmaps(true, false)
+	scores, err := s.countScores(includeDeleted)
 	if err != nil {
 		return Stats{}, err
 	}
-	skins, err := s.Skins(false)
+	stats.Skins = skins
+	stats.Scores = scores
+	stats.Files = s.countTable("class_File")
+	stats.NamedFiles = s.countTable("class_RealmNamedFileUsage")
+	return stats, nil
+}
+
+// countSkins counts Skin rows without resolving file usages or statting files.
+func (s *Store) countSkins(includeDeleted bool) (int, error) {
+	t, err := s.table("class_Skin")
 	if err != nil {
-		return Stats{}, err
+		return 0, err
 	}
-	scores, err := s.countScores(false)
-	if err != nil {
-		return Stats{}, err
+	count := 0
+	for i := 0; i < t.RowCount(); i++ {
+		r, err := t.Row(i)
+		if err != nil {
+			return 0, fmt.Errorf("Skin[%d]: %w", i, err)
+		}
+		deleted, err := r.Bool("DeletePending")
+		if err != nil {
+			return 0, fmt.Errorf("Skin[%d] DeletePending: %w", i, err)
+		}
+		if !deleted || includeDeleted {
+			count++
+		}
 	}
-	return Stats{
-		Tables:         len(s.db.Tables()),
-		BeatmapSetsAll: len(allSets),
-		BeatmapSets:    len(sets),
-		Beatmaps:       len(maps),
-		Skins:          len(skins),
-		Scores:         scores,
-		Files:          s.countTable("class_File"),
-		NamedFiles:     s.countTable("class_RealmNamedFileUsage"),
-	}, nil
+	return count, nil
+}
+
+func (s *Store) rulesetShortNameByRef(ref uint64) string {
+	if s.rulesets != nil {
+		s.rulesetMu.RLock()
+		name, ok := s.rulesets[ref]
+		s.rulesetMu.RUnlock()
+		if ok {
+			return name
+		}
+	}
+	rulesetsT := s.db.Table("class_Ruleset")
+	if rulesetsT == nil {
+		return ""
+	}
+	var name string
+	if rr, err := rulesetsT.RowByKey(ref); err == nil {
+		name, _ = rr.String("ShortName")
+	}
+	if s.rulesets != nil {
+		s.rulesetMu.Lock()
+		s.rulesets[ref] = name
+		s.rulesetMu.Unlock()
+	}
+	return name
 }
 
 // countScores counts Score rows without resolving links or parsing .osr files.

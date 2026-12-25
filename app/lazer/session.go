@@ -3,9 +3,13 @@ package lazer
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,20 +19,210 @@ import (
 // directory from the launcher to a spawned danser-cli process.
 const EnvSessionCacheDir = "DANSER_LAZER_CACHE_DIR"
 
+// ErrSessionClosed is returned when attempting to materialize files into a
+// SessionCache whose Cleanup has started or completed.
+var ErrSessionClosed = errors.New("lazer session cache is closed")
+
+const maxClosedSessionRoots = 1024
+
+var (
+	sessionRegistryMu sync.Mutex
+	sessionRegistry   = make(map[string][]*SessionCache)
+	closedRootSet     = make(map[string]struct{})
+	closedRootRing    []string
+)
+
 // SessionCache owns a temporary session-scoped directory under
 // <dataDir>/lazer-cache for on-demand materialized beatmap sets and skins.
 // No directories are created until a caller materializes content into Root().
 type SessionCache struct {
-	mu         sync.Mutex
+	opMu       sync.RWMutex
 	parentRoot string
 	root       string
+	closed     bool
 	cleaned    bool
+}
+
+func normalizeDirPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(trimmed)
+}
+
+func sessionRegistryKey(p string) string {
+	norm := normalizeDirPath(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(norm)
+	}
+	return norm
+}
+
+func registerSession(s *SessionCache) {
+	if s == nil || s.root == "" {
+		return
+	}
+	key := sessionRegistryKey(s.root)
+	sessionRegistryMu.Lock()
+	if _, exists := closedRootSet[key]; exists {
+		delete(closedRootSet, key)
+		closedRootRing = slices.DeleteFunc(closedRootRing, func(k string) bool {
+			return k == key
+		})
+	}
+	sessionRegistry[key] = append(sessionRegistry[key], s)
+	sessionRegistryMu.Unlock()
+}
+
+func unregisterSessionLocked(s *SessionCache, markClosed bool) {
+	if s == nil || s.root == "" {
+		return
+	}
+	key := sessionRegistryKey(s.root)
+	sessionRegistryMu.Lock()
+	defer sessionRegistryMu.Unlock()
+	entries := sessionRegistry[key]
+	if len(entries) > 0 {
+		out := entries[:0]
+		for _, e := range entries {
+			if e != s {
+				out = append(out, e)
+			}
+		}
+		if len(out) == 0 {
+			delete(sessionRegistry, key)
+		} else {
+			sessionRegistry[key] = out
+		}
+	}
+	if markClosed && len(sessionRegistry[key]) == 0 {
+		if _, exists := closedRootSet[key]; !exists {
+			if len(closedRootRing) >= maxClosedSessionRoots {
+				oldest := closedRootRing[0]
+				closedRootRing = closedRootRing[1:]
+				delete(closedRootSet, oldest)
+			}
+			closedRootRing = append(closedRootRing, key)
+			closedRootSet[key] = struct{}{}
+		}
+	}
+}
+
+// beginSessionOp acquires a read-lock on every registered SessionCache matching
+// absRoot, returning ErrSessionClosed if any matching session is closed or was
+// recently cleaned up. Callers must invoke the returned release function.
+func beginSessionOp(absRoot string) (func(), error) {
+	key := sessionRegistryKey(absRoot)
+	sessionRegistryMu.Lock()
+	entries := sessionRegistry[key]
+	var snapshot []*SessionCache
+	if len(entries) > 0 {
+		snapshot = append([]*SessionCache(nil), entries...)
+	} else if _, isClosed := closedRootSet[key]; isClosed {
+		sessionRegistryMu.Unlock()
+		return nil, ErrSessionClosed
+	}
+	sessionRegistryMu.Unlock()
+
+	if len(snapshot) == 0 {
+		return func() {}, nil
+	}
+	acquired := make([]*SessionCache, 0, len(snapshot))
+	for _, s := range snapshot {
+		s.opMu.RLock()
+		if s.closed {
+			s.opMu.RUnlock()
+			for i := len(acquired) - 1; i >= 0; i-- {
+				acquired[i].opMu.RUnlock()
+			}
+			return nil, ErrSessionClosed
+		}
+		acquired = append(acquired, s)
+	}
+	return func() {
+		for i := len(acquired) - 1; i >= 0; i-- {
+			acquired[i].opMu.RUnlock()
+		}
+	}, nil
+}
+
+// ValidateSessionCacheDir checks that sessionDir is a safe, direct child of
+// <dataDir>/lazer-cache whose base name starts with "session-" and passes
+// ValidateSafeSegment. If sessionDir (or its parent lazer-cache directory)
+// already exists on disk, it must be a real directory and not a symlink.
+// It returns the normalized absolute session directory path on success.
+func ValidateSessionCacheDir(dataDir, sessionDir string) (string, error) {
+	trimmedData := strings.TrimSpace(dataDir)
+	trimmedSession := strings.TrimSpace(sessionDir)
+	if trimmedData == "" {
+		return "", errors.New("data directory is empty")
+	}
+	if trimmedSession == "" {
+		return "", errors.New("session cache directory is empty")
+	}
+	absParent, err := filepath.Abs(CacheRoot(trimmedData))
+	if err != nil {
+		return "", fmt.Errorf("resolve cache root: %w", err)
+	}
+	absParent = filepath.Clean(absParent)
+	if filepath.Dir(absParent) == absParent {
+		return "", fmt.Errorf("cache root %q is a filesystem root", absParent)
+	}
+	absSession, err := filepath.Abs(trimmedSession)
+	if err != nil {
+		return "", fmt.Errorf("resolve session cache dir: %w", err)
+	}
+	absSession = filepath.Clean(absSession)
+	if filepath.Dir(absSession) == absSession {
+		return "", fmt.Errorf("session cache dir %q is a filesystem root", absSession)
+	}
+	samePath := absSession == absParent
+	if runtime.GOOS == "windows" {
+		samePath = strings.EqualFold(absSession, absParent)
+	}
+	if samePath {
+		return "", fmt.Errorf("session cache dir %q must not equal cache root %q", absSession, absParent)
+	}
+	sessionParent := filepath.Dir(absSession)
+	parentMatch := sessionParent == absParent
+	if runtime.GOOS == "windows" {
+		parentMatch = strings.EqualFold(sessionParent, absParent)
+	}
+	if !parentMatch {
+		return "", fmt.Errorf("session cache dir %q must be a direct child of %q", absSession, absParent)
+	}
+	base := filepath.Base(absSession)
+	if !strings.HasPrefix(base, "session-") || len(base) <= len("session-") {
+		return "", fmt.Errorf("session cache dir name %q must start with %q", base, "session-")
+	}
+	if err := ValidateSafeSegment(base); err != nil {
+		return "", fmt.Errorf("unsafe session cache dir name %q: %w", base, err)
+	}
+	if pinfo, err := os.Lstat(absParent); err == nil {
+		if pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
+			return "", fmt.Errorf("cache root %q is not a real directory", absParent)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat cache root %q: %w", absParent, err)
+	}
+	if info, err := os.Lstat(absSession); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", fmt.Errorf("session cache dir %q is not a real directory", absSession)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat session cache dir %q: %w", absSession, err)
+	}
+	return absSession, nil
 }
 
 // NewSessionCache creates a lazy session cache at
 // <dataDir>/lazer-cache/session-<pid>-<8hex>.
 func NewSessionCache(dataDir string) *SessionCache {
-	parent := CacheRoot(dataDir)
+	parent := normalizeDirPath(CacheRoot(dataDir))
 	var b [4]byte
 	var suffix string
 	if _, err := rand.Read(b[:]); err == nil {
@@ -36,26 +230,31 @@ func NewSessionCache(dataDir string) *SessionCache {
 	} else {
 		suffix = fmt.Sprintf("%08x", uint32(time.Now().UnixNano()))
 	}
-	return &SessionCache{
+	s := &SessionCache{
 		parentRoot: parent,
 		root:       filepath.Join(parent, fmt.Sprintf("session-%d-%s", os.Getpid(), suffix)),
 	}
+	registerSession(s)
+	return s
 }
 
 // NewSessionCacheAt creates a lazy session cache rooted at an explicit
 // sessionDir while still tracking CacheRoot(dataDir) as the parent directory
-// to remove when empty during Cleanup.
+// to remove when empty during Cleanup. If sessionDir fails
+// ValidateSessionCacheDir, a warning is logged and it falls back to
+// NewSessionCache(dataDir) so Cleanup can never remove an arbitrary directory.
 func NewSessionCacheAt(dataDir, sessionDir string) *SessionCache {
-	root := strings.TrimSpace(sessionDir)
-	if root != "" {
-		if abs, err := filepath.Abs(root); err == nil {
-			root = abs
-		}
+	validRoot, err := ValidateSessionCacheDir(dataDir, sessionDir)
+	if err != nil {
+		log.Printf("WARNING: ignoring invalid lazer session cache dir %q (data dir %q): %v; falling back to a new session cache", sessionDir, dataDir, err)
+		return NewSessionCache(dataDir)
 	}
-	return &SessionCache{
-		parentRoot: CacheRoot(dataDir),
-		root:       root,
+	s := &SessionCache{
+		parentRoot: normalizeDirPath(CacheRoot(dataDir)),
+		root:       validRoot,
 	}
+	registerSession(s)
+	return s
 }
 
 // Root returns the session cache directory path.
@@ -74,28 +273,33 @@ func (s *SessionCache) SkinsDir() string {
 	return filepath.Join(s.root, skinsDirName)
 }
 
-// Cleanup removes the session directory and attempts a non-recursive remove of
-// the parent lazer-cache directory so it disappears once the last session exits.
+// Cleanup waits for any in-flight materializations into this session, marks
+// the session closed so future materializations return ErrSessionClosed,
+// removes the session directory, and attempts a non-recursive remove of the
+// parent lazer-cache directory so it disappears once the last session exits.
 // It is thread-safe and idempotent.
 func (s *SessionCache) Cleanup() error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.closed = true
 	if s.cleaned {
+		unregisterSessionLocked(s, true)
 		return nil
 	}
 	var err error
 	if s.root != "" {
 		err = os.RemoveAll(s.root)
 	}
-	if err == nil {
-		s.cleaned = true
-	}
 	if s.parentRoot != "" {
 		// Non-recursive remove leaves lazer-cache intact while other sessions exist.
 		_ = os.Remove(s.parentRoot)
+	}
+	if err == nil {
+		s.cleaned = true
+		unregisterSessionLocked(s, true)
 	}
 	return err
 }

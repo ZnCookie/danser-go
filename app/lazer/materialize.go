@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -93,7 +94,7 @@ type cacheMarker struct {
 }
 
 // cacheKey validates a cache key: a lowercase SHA256 hash is preferred,
-// otherwise a safe single path segment (e.g. a UUID) is accepted.
+// otherwise a lowercased safe single path segment (e.g. a UUID) is accepted.
 func cacheKey(hash, id string) (string, error) {
 	if hash != "" {
 		if err := ValidateSHA256(hash); err == nil {
@@ -105,14 +106,15 @@ func cacheKey(hash, id string) (string, error) {
 	if id == "" {
 		return "", errors.New("both hash and ID are empty; cannot derive cache key")
 	}
+	id = strings.ToLower(id)
 	if strings.ContainsAny(id, "/\\") || len(id) > 128 {
 		return "", fmt.Errorf("unsafe cache ID %q", id)
 	}
-	if _, err := SafeFileName(id); err != nil {
+	if err := ValidateSafeSegment(id); err != nil {
 		return "", fmt.Errorf("unsafe cache ID %q: %w", id, err)
 	}
 	for _, r := range id {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
 			return "", fmt.Errorf("unsafe cache ID %q", id)
 		}
 	}
@@ -141,10 +143,13 @@ func listDigest(files []FileRef) string {
 }
 
 // prepareFiles validates all relative filenames and source paths, deduplicating
-// case-insensitively by filename while rejecting conflicting duplicates and
-// entries reserved for cache metadata.
+// case-insensitively by filename while rejecting conflicting duplicates,
+// case-insensitive file-vs-directory collisions, and entries reserved for
+// cache metadata.
 func prepareFiles(files []FileRef) ([]FileRef, error) {
 	seen := make(map[string]string, len(files))
+	filePaths := make(map[string]string, len(files))
+	dirPaths := make(map[string]string)
 	out := make([]FileRef, 0, len(files))
 	for i, f := range files {
 		if _, err := SafeFileName(f.Filename); err != nil {
@@ -168,6 +173,25 @@ func prepareFiles(files []FileRef) ([]FileRef, error) {
 		}
 		normName := strings.ToLower(f.Filename)
 		normHash := strings.ToLower(f.Hash)
+		if conflict, ok := dirPaths[normName]; ok {
+			return nil, fmt.Errorf("file[%d] %q conflicts with directory prefix of %q", i, f.Filename, conflict)
+		}
+		if slash := strings.IndexByte(normName, '/'); slash >= 0 {
+			for pos := slash; pos >= 0; {
+				prefix := normName[:pos]
+				if conflict, ok := filePaths[prefix]; ok {
+					return nil, fmt.Errorf("file[%d] %q conflicts with file %q", i, f.Filename, conflict)
+				}
+				if _, exists := dirPaths[prefix]; !exists {
+					dirPaths[prefix] = f.Filename
+				}
+				next := strings.IndexByte(normName[pos+1:], '/')
+				if next < 0 {
+					break
+				}
+				pos += 1 + next
+			}
+		}
 		if prev, ok := seen[normName]; ok {
 			if prev != normHash {
 				return nil, fmt.Errorf("conflicting duplicate filename %q", f.Filename)
@@ -175,6 +199,7 @@ func prepareFiles(files []FileRef) ([]FileRef, error) {
 			continue
 		}
 		seen[normName] = normHash
+		filePaths[normName] = f.Filename
 		ref := f
 		ref.Hash = normHash
 		ref.Exists = true
@@ -216,6 +241,9 @@ func MaterializeSkin(cacheRoot string, skin Skin) (MaterializedCache, error) {
 	default:
 		return MaterializedCache{}, fmt.Errorf("skin %q has unknown classification %q", skin.Name, skin.Kind)
 	}
+	if skin.Protected {
+		return MaterializedCache{}, fmt.Errorf("skin %q is protected (built-in) and cannot be materialized", skin.Name)
+	}
 	if skin.FileCount > 0 && skin.FileCount != len(skin.Files) {
 		return MaterializedCache{}, fmt.Errorf("skin %q file count mismatch (%d vs %d)", skin.Name, skin.FileCount, len(skin.Files))
 	}
@@ -251,6 +279,13 @@ func materialize(cacheRoot, subDir, kind, key, sourceHash string, files []FileRe
 	if err != nil {
 		return MaterializedCache{}, err
 	}
+	absRoot = filepath.Clean(absRoot)
+	releaseOp, err := beginSessionOp(absRoot)
+	if err != nil {
+		return MaterializedCache{}, err
+	}
+	defer releaseOp()
+
 	parent := filepath.Join(absRoot, subDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return MaterializedCache{}, fmt.Errorf("create cache parent %q: %w", parent, err)
@@ -336,21 +371,38 @@ func materialize(cacheRoot, subDir, kind, key, sourceHash string, files []FileRe
 	}, nil
 }
 
+func shouldTryHardlink(goos string, mode os.FileMode) bool {
+	// On Windows, hardlinking a read-only source file makes cleanup's
+	// os.RemoveAll fail with ACCESS_DENIED unless attributes are mutated
+	// (which would also alter osu!lazer's files/). Fall back to a writable copy.
+	if goos == "windows" && mode&0o200 == 0 {
+		return false
+	}
+	return true
+}
+
 func linkOrCopy(src, dst string) error {
 	info, err := os.Lstat(src)
 	if err != nil {
 		return err
 	}
-	if err := linkFile(src, dst); err == nil {
-		return nil
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("source %q is not a regular file", src)
 	}
-	// Cross-device or permission failure: fall back to an exclusive copy.
+	if shouldTryHardlink(runtime.GOOS, info.Mode()) {
+		if err := linkFile(src, dst); err == nil {
+			return nil
+		}
+	}
+	// Cross-device, read-only Windows source, or permission failure: fall back
+	// to an exclusive writable copy without calling os.Chmod (which can fail on
+	// FAT32/exFAT/NTFS/SMB mounts).
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
@@ -360,10 +412,6 @@ func linkOrCopy(src, dst string) error {
 		return err
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(dst)
-		return err
-	}
-	if err := os.Chmod(dst, info.Mode().Perm()); err != nil {
 		_ = os.Remove(dst)
 		return err
 	}
@@ -419,22 +467,41 @@ func readMarker(path string) (cacheMarker, error) {
 }
 
 func validateCacheDir(target string, files []FileRef, want cacheMarker) (bool, error) {
-	info, err := os.Stat(target)
+	info, err := os.Lstat(target)
 	if err != nil {
 		return false, err
 	}
-	if !info.IsDir() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return false, fmt.Errorf("cache target %q is not a directory", target)
 	}
-	got, err := readMarker(filepath.Join(target, cacheMarkerName))
+	markerPath := filepath.Join(target, cacheMarkerName)
+	markerInfo, err := os.Lstat(markerPath)
+	if err != nil || !markerInfo.Mode().IsRegular() {
+		return false, fmt.Errorf("cache marker %q missing or not a regular file", cacheMarkerName)
+	}
+	got, err := readMarker(markerPath)
 	if err != nil {
 		return false, err
 	}
 	if got != want {
 		return false, fmt.Errorf("cache marker mismatch")
 	}
+	checkedDirs := make(map[string]struct{})
 	for _, f := range files {
-		p := filepath.Join(target, filepath.FromSlash(f.Filename))
+		parts := strings.Split(f.Filename, "/")
+		cur := target
+		for _, seg := range parts[:len(parts)-1] {
+			cur = filepath.Join(cur, seg)
+			if _, ok := checkedDirs[cur]; ok {
+				continue
+			}
+			dinfo, err := os.Lstat(cur)
+			if err != nil || dinfo.Mode()&os.ModeSymlink != 0 || !dinfo.IsDir() {
+				return false, fmt.Errorf("cached directory for %q missing or symlinked", f.Filename)
+			}
+			checkedDirs[cur] = struct{}{}
+		}
+		p := filepath.Join(cur, parts[len(parts)-1])
 		st, err := os.Lstat(p)
 		if err != nil || !st.Mode().IsRegular() {
 			return false, fmt.Errorf("cached file %q missing", f.Filename)
@@ -458,7 +525,6 @@ func commitDir(tmp, target string) error {
 		}
 		backup = b
 		if err := os.Rename(target, backup); err != nil {
-			_ = os.RemoveAll(backup)
 			if errors.Is(err, os.ErrNotExist) {
 				// Another process already moved target aside; continue to commit tmp.
 				backup = ""

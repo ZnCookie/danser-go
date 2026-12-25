@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -298,6 +299,66 @@ func TestLoadBeatmapErrors(t *testing.T) {
 			t.Fatal("expected error for malformed .osu")
 		}
 	})
+	t.Run("non-osu mode in osu file", func(t *testing.T) {
+		for _, mode := range []string{"1", "2", "3"} {
+			srcRoot := t.TempDir()
+			content := strings.Replace(syntheticOSU, "Mode: 0", "Mode: "+mode, 1)
+			f := makeSourceFile(t, srcRoot, "mode.osu", content)
+			bad := bm
+			bad.SetFiles = []FileRef{f}
+			bad.OSU = f
+			bad.Audio = FileRef{}
+			bad.Background = FileRef{}
+			bad.Hash = f.Hash
+			if _, err := LoadBeatmap(cacheRoot, bad); err == nil {
+				t.Fatalf("LoadBeatmap accepted Mode: %s", mode)
+			}
+			if _, err := LoadBeatmapSummary(cacheRoot, bad); err == nil {
+				t.Fatalf("LoadBeatmapSummary accepted Mode: %s", mode)
+			}
+		}
+	})
+}
+
+func TestLoadBeatmapCaseVariantOSUAndBackslashPaths(t *testing.T) {
+	srcRoot := t.TempDir()
+	cacheRoot := t.TempDir()
+	osuContent := strings.Replace(syntheticOSU, `"bg.jpg"`, `"SB\BG.JPG"`, 1)
+	osuContent = strings.Replace(osuContent, "AudioFilename: audio.mp3", "AudioFilename: Audio\\Song.mp3", 1)
+
+	osuCanon := makeSourceFile(t, srcRoot, "song.osu", osuContent)
+	audioCanon := makeSourceFile(t, srcRoot, "audio/song.mp3", "audio bytes")
+	bgCanon := makeSourceFile(t, srcRoot, "SB/bg.jpg", "bg bytes")
+
+	// Request Song.osu while the materialized set keeps canonical song.osu.
+	osuVariant := osuCanon
+	osuVariant.Filename = "Song.osu"
+
+	bm := Beatmap{
+		SetID:          "set-case",
+		SetHash:        sha256HexOf("set-case"),
+		SetFiles:       []FileRef{osuCanon, audioCanon, bgCanon},
+		RulesetShort:   "osu",
+		DifficultyName: "Hard",
+		AudioFile:      "Audio\\Song.mp3",
+		BackgroundFile: "SB\\BG.JPG",
+		OSU:            osuVariant,
+		Audio:          audioCanon,
+		Background:     bgCanon,
+	}
+	loaded, err := LoadBeatmap(cacheRoot, bm)
+	if err != nil {
+		t.Fatalf("LoadBeatmap failed on case-variant .osu: %v", err)
+	}
+	if loaded.File != "song.osu" {
+		t.Fatalf("loaded.File = %q, want canonical %q", loaded.File, "song.osu")
+	}
+	if loaded.Audio != "audio/song.mp3" {
+		t.Fatalf("loaded.Audio = %q, want %q", loaded.Audio, "audio/song.mp3")
+	}
+	if loaded.Bg != "SB/bg.jpg" {
+		t.Fatalf("loaded.Bg = %q, want %q", loaded.Bg, "SB/bg.jpg")
+	}
 }
 
 // TestLoadBeatmapRealDataIntegration is skipped unless DANSER_LAZER_REALM is set.

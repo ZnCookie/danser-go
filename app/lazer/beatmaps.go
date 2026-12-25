@@ -133,16 +133,7 @@ func (s *Store) rulesetShortName(row realm.Row) string {
 	if err != nil {
 		return ""
 	}
-	rulesetsT := s.db.Table("class_Ruleset")
-	if rulesetsT == nil {
-		return ""
-	}
-	rr, err := rulesetsT.RowByKey(ref)
-	if err != nil {
-		return ""
-	}
-	name, _ := rr.String("ShortName")
-	return name
+	return s.rulesetShortNameByRef(ref)
 }
 
 func (s *Store) isOsuBeatmap(row realm.Row, includeDeleted bool) bool {
@@ -211,8 +202,84 @@ func (s *Store) buildBeatmap(setRow realm.Row, r realm.Row, metadataT *realm.Tab
 	return bm
 }
 
+type fileIndex struct {
+	byExactName map[string]FileRef
+	byLowerName map[string]FileRef
+	byLowerHash map[string]FileRef // prefers .osu filenames
+	isOSUHash   map[string]bool
+}
+
+func buildFileIndex(files []FileRef) *fileIndex {
+	idx := &fileIndex{
+		byExactName: make(map[string]FileRef, len(files)),
+		byLowerName: make(map[string]FileRef, len(files)),
+		byLowerHash: make(map[string]FileRef, len(files)),
+		isOSUHash:   make(map[string]bool),
+	}
+	for _, f := range files {
+		if _, exists := idx.byExactName[f.Filename]; !exists {
+			idx.byExactName[f.Filename] = f
+		}
+		lowerName := strings.ToLower(normalizeRelPath(f.Filename))
+		if _, exists := idx.byLowerName[lowerName]; !exists {
+			idx.byLowerName[lowerName] = f
+		}
+		if f.Hash != "" {
+			lowerHash := strings.ToLower(f.Hash)
+			isOSU := len(f.Filename) >= 4 && strings.EqualFold(f.Filename[len(f.Filename)-4:], ".osu")
+			if _, exists := idx.byLowerHash[lowerHash]; !exists || (isOSU && !idx.isOSUHash[lowerHash]) {
+				idx.byLowerHash[lowerHash] = f
+				idx.isOSUHash[lowerHash] = isOSU
+			}
+		}
+	}
+	return idx
+}
+
+func (idx *fileIndex) findByName(name string) (FileRef, bool) {
+	norm := normalizeRelPath(name)
+	if norm == "" {
+		return FileRef{}, false
+	}
+	if f, ok := idx.byExactName[norm]; ok {
+		return f, true
+	}
+	if f, ok := idx.byLowerName[strings.ToLower(norm)]; ok {
+		return f, true
+	}
+	return FileRef{}, false
+}
+
+func (idx *fileIndex) findByHash(hash string) (FileRef, bool) {
+	if hash == "" {
+		return FileRef{}, false
+	}
+	f, ok := idx.byLowerHash[strings.ToLower(hash)]
+	return f, ok
+}
+
 func attachBeatmapFiles(bm *Beatmap, files []FileRef) {
+	attachBeatmapFilesIndexed(bm, files, nil)
+}
+
+func attachBeatmapFilesIndexed(bm *Beatmap, files []FileRef, idx *fileIndex) {
 	bm.SetFiles = files
+	if idx != nil {
+		if osu, ok := idx.findByHash(bm.Hash); ok {
+			bm.OSU = osu
+		}
+		if bm.AudioFile != "" {
+			if audio, ok := idx.findByName(bm.AudioFile); ok {
+				bm.Audio = audio
+			}
+		}
+		if bm.BackgroundFile != "" {
+			if bg, ok := idx.findByName(bm.BackgroundFile); ok {
+				bm.Background = bg
+			}
+		}
+		return
+	}
 	// BeatmapInfo.Hash is the SHA256 of the .osu content; match it
 	// against the set's File.Hash entries (preferring .osu filenames).
 	if osu, ok := findByHashAndExt(files, bm.Hash, ".osu"); ok {
@@ -314,21 +381,59 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 		}
 
 		var files []FileRef
-		if resolveFiles {
+		var idx *fileIndex
+		if resolveFiles && keepSetFiles {
 			files, err = s.usageListWithStat(setRow, "Files", statFiles)
 			if err != nil {
 				return nil, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
 			}
+			if len(matched) > 1 {
+				idx = buildFileIndex(files)
+			}
+			for _, m := range matched {
+				bm := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+				attachBeatmapFilesIndexed(&bm, files, idx)
+				result = append(result, bm)
+			}
+			continue
+		}
+
+		if resolveFiles && !keepSetFiles {
+			// Summary path: build beatmap metadata first so we only resolve
+			// needed .osu hashes and AudioFile/BackgroundFile entries.
+			built := make([]Beatmap, len(matched))
+			neededNames := make(map[string]struct{}, len(matched)*2)
+			neededHashes := make(map[string]struct{}, len(matched))
+			for j, m := range matched {
+				bm := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
+				built[j] = bm
+				if bm.Hash != "" {
+					neededHashes[strings.ToLower(bm.Hash)] = struct{}{}
+				}
+				if bm.AudioFile != "" {
+					neededNames[strings.ToLower(normalizeRelPath(bm.AudioFile))] = struct{}{}
+				}
+				if bm.BackgroundFile != "" {
+					neededNames[strings.ToLower(normalizeRelPath(bm.BackgroundFile))] = struct{}{}
+				}
+			}
+			files, err = s.usageListFiltered(setRow, "Files", neededNames, neededHashes, statFiles)
+			if err != nil {
+				return nil, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
+			}
+			if len(built) > 1 {
+				idx = buildFileIndex(files)
+			}
+			for j := range built {
+				attachBeatmapFilesIndexed(&built[j], files, idx)
+				built[j].SetFiles = nil
+				result = append(result, built[j])
+			}
+			continue
 		}
 
 		for _, m := range matched {
 			bm := s.buildBeatmap(setRow, m.row, metadataT, m.hidden, m.ruleShort)
-			if resolveFiles {
-				attachBeatmapFiles(&bm, files)
-				if !keepSetFiles {
-					bm.SetFiles = nil
-				}
-			}
 			result = append(result, bm)
 		}
 	}
@@ -337,8 +442,9 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 
 // FindBeatmapSet finds the first non-deleted BeatmapSet matching setID (when
 // non-empty, case-insensitive) or setHash (when non-empty, case-insensitive),
-// resolving Files (with os.Stat) only for that single set. It returns (nil, nil)
-// when no matching set is found.
+// preferring an exact setID match over a setHash match. It resolves Files
+// (with os.Lstat) only for that single set and populates osu!standard counts.
+// It returns (nil, nil) when no matching set is found.
 func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 	setID = strings.TrimSpace(setID)
 	setHash = strings.TrimSpace(setHash)
@@ -349,6 +455,10 @@ func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 	if err != nil {
 		return nil, err
 	}
+	var (
+		matchedIdx = -1
+		matchedRow realm.Row
+	)
 	for i := 0; i < setsT.RowCount(); i++ {
 		setRow, err := setsT.Row(i)
 		if err != nil {
@@ -362,40 +472,64 @@ func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 			continue
 		}
 		id, _ := setRow.String("ID")
-		hash, _ := setRow.String("Hash")
-		matchID := setID != "" && strings.EqualFold(id, setID)
-		matchHash := setHash != "" && strings.EqualFold(hash, setHash)
-		if !matchID && !matchHash {
-			continue
+		if setID != "" && strings.EqualFold(id, setID) {
+			matchedIdx = i
+			matchedRow = setRow
+			break
 		}
-		onlineID, _ := setRow.Int64("OnlineID")
-		added, _, _ := setRow.Timestamp("DateAdded")
-		bmRefs, err := beatmapSetRefs(setRow)
-		if err != nil {
-			return nil, fmt.Errorf("BeatmapSet[%d] Beatmaps: %w", i, err)
+		if matchedIdx < 0 && setHash != "" {
+			hash, _ := setRow.String("Hash")
+			if strings.EqualFold(hash, setHash) {
+				matchedIdx = i
+				matchedRow = setRow
+			}
 		}
-		files, err := s.usageList(setRow, "Files")
-		if err != nil {
-			return nil, fmt.Errorf("BeatmapSet[%d]: %w", i, err)
-		}
-		return &BeatmapSet{
-			ID:          id,
-			OnlineID:    onlineID,
-			Hash:        hash,
-			DateAdded:   added,
-			BeatmapRefs: bmRefs,
-			Files:       files,
-		}, nil
 	}
-	return nil, nil
+	if matchedIdx < 0 {
+		return nil, nil
+	}
+	id, _ := matchedRow.String("ID")
+	hash, _ := matchedRow.String("Hash")
+	onlineID, _ := matchedRow.Int64("OnlineID")
+	added, _, _ := matchedRow.Timestamp("DateAdded")
+	bmRefs, err := beatmapSetRefs(matchedRow)
+	if err != nil {
+		return nil, fmt.Errorf("BeatmapSet[%d] Beatmaps: %w", matchedIdx, err)
+	}
+	files, err := s.usageList(matchedRow, "Files")
+	if err != nil {
+		return nil, fmt.Errorf("BeatmapSet[%d]: %w", matchedIdx, err)
+	}
+	osuCount := 0
+	if beatmapsT := s.db.Table("class_Beatmap"); beatmapsT != nil {
+		for _, bmRef := range bmRefs {
+			br, err := beatmapsT.RowByKey(bmRef)
+			if err != nil {
+				return nil, fmt.Errorf("BeatmapSet[%d] Beatmap key %d: %w", matchedIdx, bmRef, err)
+			}
+			if s.isOsuBeatmap(br, false) {
+				osuCount++
+			}
+		}
+	}
+	return &BeatmapSet{
+		ID:              id,
+		OnlineID:        onlineID,
+		Hash:            hash,
+		DateAdded:       added,
+		BeatmapRefs:     bmRefs,
+		HasOsuBeatmap:   osuCount > 0,
+		OsuBeatmapCount: osuCount,
+		Files:           files,
+	}, nil
 }
 
 // FindBeatmap searches non-deleted beatmap sets for the first non-hidden
-// beatmap matching onlineID (when onlineID >= 0) or md5 (otherwise,
+// beatmap matching onlineID (when onlineID > 0) or md5 (otherwise,
 // case-insensitive). File references are resolved only for the matched set.
 // It returns (nil, nil) when no matching beatmap is found.
 func (s *Store) FindBeatmap(osuOnly bool, md5 string, onlineID int64) (*Beatmap, error) {
-	if onlineID < 0 && md5 == "" {
+	if onlineID <= 0 && md5 == "" {
 		return nil, nil
 	}
 	setsT, err := s.table("class_BeatmapSet")
@@ -443,14 +577,14 @@ func (s *Store) FindBeatmap(osuOnly bool, md5 string, onlineID int64) (*Beatmap,
 				continue
 			}
 
-			if onlineID >= 0 {
-				bmOnlineID, _ := r.Int64("OnlineID")
-				if bmOnlineID != onlineID {
+			if onlineID > 0 {
+				bmOnlineID, err := r.Int64("OnlineID")
+				if err != nil || bmOnlineID != onlineID {
 					continue
 				}
 			} else {
-				bmMD5, _ := r.String("MD5Hash")
-				if !strings.EqualFold(bmMD5, md5) {
+				bmMD5, err := r.String("MD5Hash")
+				if err != nil || !strings.EqualFold(bmMD5, md5) {
 					continue
 				}
 			}

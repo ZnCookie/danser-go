@@ -30,9 +30,47 @@ func ValidateSHA256(hash string) error {
 	return nil
 }
 
+func isWindowsReservedName(seg string) bool {
+	stem, _, _ := strings.Cut(seg, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+// ValidateSafeSegment validates a single path segment for cross-platform safety
+// (including Windows reserved device names, illegal characters, ASCII control
+// bytes, and trailing dots/spaces).
+func ValidateSafeSegment(seg string) error {
+	if seg == "" || seg == "." || seg == ".." || !utf8.ValidString(seg) {
+		return fmt.Errorf("unsafe path segment %q", seg)
+	}
+	if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+		return fmt.Errorf("unsafe path segment %q: trailing dot or space", seg)
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c < 0x20 {
+			return fmt.Errorf("unsafe path segment %q: control byte", seg)
+		}
+		switch c {
+		case '<', '>', '"', '|', '?', '*', ':', '\\', '/':
+			return fmt.Errorf("unsafe path segment %q: illegal character %q", seg, c)
+		}
+	}
+	if isWindowsReservedName(seg) {
+		return fmt.Errorf("unsafe path segment %q: reserved Windows device name", seg)
+	}
+	return nil
+}
+
 // SafeFileName validates a relative archive filename (which may contain '/'
 // segments such as "SB/background.png") and rejects anything that could
-// escape the files directory.
+// escape the files directory or violate Windows/POSIX naming rules.
 func SafeFileName(name string) (string, error) {
 	if name == "" || !utf8.ValidString(name) {
 		return "", fmt.Errorf("invalid filename %q", name)
@@ -42,15 +80,26 @@ func SafeFileName(name string) (string, error) {
 		return "", fmt.Errorf("unsafe filename %q", name)
 	}
 	for _, seg := range strings.Split(name, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return "", fmt.Errorf("unsafe filename %q", name)
+		if err := ValidateSafeSegment(seg); err != nil {
+			return "", fmt.Errorf("unsafe filename %q: %w", name, err)
 		}
 	}
 	return name, nil
 }
 
+func normalizeRelPath(name string) string {
+	n := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	for strings.HasPrefix(n, "./") {
+		n = strings.TrimPrefix(n, "./")
+	}
+	return n
+}
+
 // FilePath maps a SHA256 hash to <filesDir>/<h[0]>/<h[0:2]>/<h>.
 func (s *Store) FilePath(hash string) (string, error) {
+	if strings.TrimSpace(s.FilesDir) == "" {
+		return "", fmt.Errorf("files directory is empty")
+	}
 	lower := strings.ToLower(hash)
 	if err := ValidateSHA256(lower); err != nil {
 		return "", err
@@ -65,7 +114,7 @@ func (s *Store) FilePath(hash string) (string, error) {
 }
 
 // resolveUsage resolves a class_RealmNamedFileUsage row into a FileRef.
-// When statFiles is false, os.Stat is skipped and Exists is left false.
+// When statFiles is false, os.Lstat is skipped and Exists is left false.
 func (s *Store) resolveUsage(row realm.Row, statFiles bool) (FileRef, error) {
 	name, err := row.String("Filename")
 	if err != nil {
@@ -93,8 +142,8 @@ func (s *Store) resolveUsage(row realm.Row, statFiles bool) (FileRef, error) {
 	}
 	exists := false
 	if statFiles {
-		_, statErr := os.Stat(p)
-		exists = statErr == nil
+		st, statErr := os.Lstat(p)
+		exists = statErr == nil && st.Mode().IsRegular()
 	}
 	return FileRef{Filename: name, Hash: strings.ToLower(hash), Path: p, Exists: exists}, nil
 }
@@ -118,25 +167,91 @@ func (s *Store) usageListWithStat(row realm.Row, col string, statFiles bool) ([]
 		}
 		usageRow, err := s.row("class_RealmNamedFileUsage", idx)
 		if err != nil {
-			return refs, fmt.Errorf("%s usage[%d]: %w", col, idx, err)
+			continue
 		}
 		fr, err := s.resolveUsage(usageRow, statFiles)
-		if err != nil {
-			return refs, fmt.Errorf("%s usage[%d]: %w", col, idx, err)
+		if err != nil || fr.Path == "" {
+			continue
 		}
 		refs = append(refs, fr)
 	}
 	return refs, nil
 }
 
+// usageListFiltered resolves only usages whose normalized lowercase filename is
+// in neededNames or whose .osu content hash is in neededHashes, avoiding
+// SHA256/FilePath/SafeFileName work on irrelevant storyboard or hitsound assets.
+func (s *Store) usageListFiltered(row realm.Row, col string, neededNames, neededHashes map[string]struct{}, statFiles bool) ([]FileRef, error) {
+	items, err := row.List(col)
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]FileRef, 0, len(neededNames)+len(neededHashes))
+	for _, item := range items {
+		idx, ok := item.Link()
+		if !ok || idx == ^uint64(0) {
+			continue
+		}
+		usageRow, err := s.row("class_RealmNamedFileUsage", idx)
+		if err != nil {
+			continue
+		}
+		name, err := usageRow.String("Filename")
+		if err != nil {
+			continue
+		}
+		_, nameWanted := neededNames[strings.ToLower(normalizeRelPath(name))]
+		isOSU := strings.EqualFold(filepath.Ext(name), ".osu")
+		if !nameWanted && !isOSU {
+			continue
+		}
+		if _, err := SafeFileName(name); err != nil {
+			continue
+		}
+		fileRef, err := usageRow.Link("File")
+		if err != nil {
+			continue
+		}
+		fileRow, err := s.row("class_File", fileRef)
+		if err != nil {
+			continue
+		}
+		hash, err := fileRow.String("Hash")
+		if err != nil {
+			continue
+		}
+		lowerHash := strings.ToLower(hash)
+		if !nameWanted {
+			if _, hashWanted := neededHashes[lowerHash]; !hashWanted {
+				continue
+			}
+		}
+		p, err := s.FilePath(lowerHash)
+		if err != nil {
+			continue
+		}
+		exists := false
+		if statFiles {
+			st, statErr := os.Lstat(p)
+			exists = statErr == nil && st.Mode().IsRegular()
+		}
+		refs = append(refs, FileRef{Filename: name, Hash: lowerHash, Path: p, Exists: exists})
+	}
+	return refs, nil
+}
+
 func findByName(files []FileRef, name string) (FileRef, bool) {
+	norm := normalizeRelPath(name)
+	if norm == "" {
+		return FileRef{}, false
+	}
 	for _, f := range files {
-		if f.Filename == name {
+		if f.Filename == norm {
 			return f, true
 		}
 	}
 	for _, f := range files {
-		if strings.EqualFold(f.Filename, name) {
+		if strings.EqualFold(f.Filename, norm) {
 			return f, true
 		}
 	}
@@ -144,6 +259,9 @@ func findByName(files []FileRef, name string) (FileRef, bool) {
 }
 
 func findByHashAndExt(files []FileRef, hash, ext string) (FileRef, bool) {
+	if hash == "" {
+		return FileRef{}, false
+	}
 	lower := strings.ToLower(hash)
 	for _, f := range files {
 		if strings.EqualFold(f.Hash, lower) && strings.EqualFold(filepath.Ext(f.Filename), ext) {
