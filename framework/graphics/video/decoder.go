@@ -17,6 +17,9 @@ import (
 
 const BufferSize = 3
 
+// prepareFFmpegCmd builds the ffmpeg child process; variable for unit test seams.
+var prepareFFmpegCmd = platform.PrepareFFMpeg
+
 type Frame []byte
 
 type VideoDecoder struct {
@@ -28,6 +31,7 @@ type VideoDecoder struct {
 	readyQueue    chan Frame
 
 	mu         sync.Mutex
+	startMu    sync.Mutex // serializes Stop-wait-and-restart sequences in StartFFmpeg
 	stopCh     chan struct{}
 	eofCh      chan struct{}
 	readerDone chan struct{}
@@ -119,28 +123,34 @@ func waitReaderDone(done chan struct{}, timeout time.Duration) bool {
 func (dec *VideoDecoder) beginStopLocked() chan struct{} {
 	dec.finished.Store(true)
 
-	if dec.stopCh == nil {
-		return dec.readerDone
+	// Keep dec.readerDone set until StartFFmpeg replaces it for a new session:
+	// the reader closes it only after cmd.Wait() finishes, so later Stop/Dispose
+	// calls can keep waiting on it while the old reader is still running.
+	if dec.stopCh != nil {
+		close(dec.stopCh)
+		dec.stopCh = nil
+		dec.running = false
+
+		cmd := dec.command
+		dec.command = nil
+		dec.pipe = nil
+
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 	}
 
-	close(dec.stopCh)
-	dec.stopCh = nil
-	dec.running = false
-
-	cmd := dec.command
-	done := dec.readerDone
-	dec.command = nil
-	dec.pipe = nil
-	dec.readerDone = nil
-
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-
-	return done
+	return dec.readerDone
 }
 
 func (dec *VideoDecoder) StartFFmpeg(millis int64) {
+	// Serialize restart sequences without holding dec.mu while waiting for the
+	// previous reader to exit. This prevents two concurrent StartFFmpeg calls
+	// from spawning overlapping ffmpeg processes and prevents an old reader's
+	// defer from setting dec.finished after a new session starts.
+	dec.startMu.Lock()
+	defer dec.startMu.Unlock()
+
 	dec.mu.Lock()
 	if dec.disposed {
 		dec.mu.Unlock()
@@ -185,7 +195,7 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 
 	args = append(args, "-")
 
-	cmd, err := platform.PrepareFFMpeg("ffmpeg", args...)
+	cmd, err := prepareFFmpegCmd("ffmpeg", args...)
 	if err != nil {
 		log.Println(err)
 		panic(fmt.Sprintf("Failed to prepare ffmpeg decoder. Error: %s", err))

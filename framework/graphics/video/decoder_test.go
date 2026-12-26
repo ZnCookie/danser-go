@@ -1,8 +1,13 @@
 package video
 
 import (
+	"os"
+	"os/exec"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/wieku/danser-go/framework/util/pixconv"
 )
 
 func TestVideoDecoderDisposeUnblocksGetFrameAndPreventsRestart(t *testing.T) {
@@ -99,6 +104,56 @@ func TestVideoDecoderEOFAndDisposeTimeout(t *testing.T) {
 	})
 }
 
+func TestVideoDecoderRepeatedStopWhileReaderAliveReturnsFalse(t *testing.T) {
+	readerDone := make(chan struct{})
+	dec := &VideoDecoder{
+		Metadata:      &Metadata{Width: 2, Height: 2, FPS: 30},
+		decodingQueue: make(chan Frame, BufferSize),
+		readyQueue:    make(chan Frame, BufferSize),
+		stopCh:        make(chan struct{}),
+		eofCh:         make(chan struct{}),
+		readerDone:    readerDone,
+		running:       true,
+	}
+
+	if ok := dec.DisposeWithTimeout(20 * time.Millisecond); ok {
+		t.Fatal("first DisposeWithTimeout returned true while reader still running")
+	}
+	if ok := dec.StopWithTimeout(20 * time.Millisecond); ok {
+		t.Fatal("second StopWithTimeout lost readerDone and reported false-positive success")
+	}
+
+	// Concurrent retries must also keep observing the still-running reader.
+	results := make(chan bool, 8)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- dec.DisposeWithTimeout(20 * time.Millisecond)
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for ok := range results {
+		if ok {
+			t.Fatal("concurrent DisposeWithTimeout returned true before readerDone closed")
+		}
+	}
+
+	dec.mu.Lock()
+	retained := dec.readerDone == readerDone
+	dec.mu.Unlock()
+	if !retained {
+		t.Fatal("readerDone reference was cleared before reader exited")
+	}
+
+	close(readerDone)
+	if ok := dec.StopWithTimeout(time.Second); !ok {
+		t.Fatal("StopWithTimeout returned false after readerDone closed")
+	}
+}
+
 func TestVideoDecoderStopAndDisposeWithTimeoutResults(t *testing.T) {
 	if !waitReaderDone(nil, 10*time.Millisecond) {
 		t.Error("waitReaderDone(nil, ...) = false, want true")
@@ -127,4 +182,75 @@ func TestVideoDecoderStopAndDisposeWithTimeoutResults(t *testing.T) {
 	if !(&Video{}).DisposeWithTimeout(10 * time.Millisecond) {
 		t.Error("Video without decoder DisposeWithTimeout = false, want true")
 	}
+}
+
+func TestVideoDecoderRealChildLifecycleAndRestartSerialization(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real child process test in short mode")
+	}
+	origPrep := prepareFFmpegCmd
+	t.Setenv("DANSER_DECODER_TEST_CHILD", "1")
+	prepareFFmpegCmd = func(name string, args ...string) (*exec.Cmd, error) {
+		return exec.Command(os.Args[0], "-test.run=^TestVideoDecoderStubFFmpegChild$"), nil
+	}
+	t.Cleanup(func() { prepareFFmpegCmd = origPrep })
+
+	dec := &VideoDecoder{
+		Metadata: &Metadata{Width: 2, Height: 2, FPS: 30, PixFmt: "rgb24"},
+		filePath: "fake.mp4",
+		format:   pixconv.RGB,
+	}
+
+	dec.StartFFmpeg(0)
+	dec.mu.Lock()
+	firstCmd, firstDone := dec.command, dec.readerDone
+	dec.mu.Unlock()
+	if firstCmd == nil || firstDone == nil {
+		t.Fatal("StartFFmpeg did not start a child command with readerDone")
+	}
+
+	// A second StartFFmpeg must not return before the first reader and its
+	// process have exited (so old reader defers cannot touch new session state).
+	dec.StartFFmpeg(100)
+	select {
+	case <-firstDone:
+	default:
+		t.Fatal("second StartFFmpeg returned before first readerDone closed")
+	}
+	dec.mu.Lock()
+	secondCmd, secondDone := dec.command, dec.readerDone
+	dec.mu.Unlock()
+	if secondCmd == nil || secondDone == nil || secondCmd == firstCmd {
+		t.Fatal("second StartFFmpeg did not install a fresh child command")
+	}
+
+	if ok := dec.DisposeWithTimeout(2 * time.Second); !ok {
+		t.Fatal("DisposeWithTimeout = false after killing real child process")
+	}
+	select {
+	case <-secondDone:
+	default:
+		t.Fatal("DisposeWithTimeout returned true but second readerDone not closed")
+	}
+	if !dec.HasFinished() {
+		t.Fatal("HasFinished() = false after DisposeWithTimeout")
+	}
+
+	dec.StartFFmpeg(0)
+	dec.mu.Lock()
+	cmdAfterDispose := dec.command
+	dec.mu.Unlock()
+	if cmdAfterDispose != nil {
+		t.Fatal("StartFFmpeg respawned a process after Dispose")
+	}
+}
+
+func TestVideoDecoderStubFFmpegChild(t *testing.T) {
+	if os.Getenv("DANSER_DECODER_TEST_CHILD") != "1" {
+		return
+	}
+	// Block without writing stdout until killed; parent closing/killing pipe
+	// unblocks the reader's io.ReadFull and cmd.Wait reaps this child.
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
 }
