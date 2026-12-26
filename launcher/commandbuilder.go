@@ -122,13 +122,11 @@ func (b *builder) setReplay(replay *rplpa.Replay) {
 	b.baseDiff.ScoreVersion = replay.OsuVersion
 	b.diff.ScoreVersion = replay.OsuVersion
 
-	if replay.ScoreInfo != nil && replay.ScoreInfo.Mods != nil && len(replay.ScoreInfo.Mods) > 0 {
-		modsNew := make([]rplpa.ModInfo, 0, len(replay.ScoreInfo.Mods))
-
-		for _, mod := range replay.ScoreInfo.Mods {
-			modsNew = append(modsNew, *mod)
-		}
-
+	var replayModInfos []*rplpa.ModInfo
+	if replay.ScoreInfo != nil {
+		replayModInfos = replay.ScoreInfo.Mods
+	}
+	if modsNew := difficulty.NonNilModInfos(replayModInfos); len(modsNew) > 0 {
 		b.sourceDiff.SetMods2(modsNew)
 		b.baseDiff.SetMods(b.sourceDiff.Mods)
 		b.diff.SetMods2(modsNew)

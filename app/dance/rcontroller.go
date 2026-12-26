@@ -127,16 +127,11 @@ func (controller *ReplayController) SetBeatMap(beatMap *beatmap.BeatMap) {
 		control.diff = beatMap.Diff.Clone()
 		control.diff.SetMods(difficulty.None)
 
-		if replay.ScoreInfo != nil && replay.ScoreInfo.Mods != nil && len(replay.ScoreInfo.Mods) > 0 {
-			modsNew := make([]rplpa.ModInfo, 0, len(replay.ScoreInfo.Mods))
-
-			for _, mod := range replay.ScoreInfo.Mods {
-				if mod == nil {
-					continue
-				}
-				modsNew = append(modsNew, *mod)
-			}
-
+		var replayModInfos []*rplpa.ModInfo
+		if replay.ScoreInfo != nil {
+			replayModInfos = replay.ScoreInfo.Mods
+		}
+		if modsNew := difficulty.NonNilModInfos(replayModInfos); len(modsNew) > 0 {
 			control.diff.SetMods2(modsNew)
 		} else {
 			control.diff.SetMods(difficulty.Modifier(replay.Mods))
