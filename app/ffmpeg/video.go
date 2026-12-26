@@ -210,20 +210,26 @@ func startVideo(fps, _w, _h int) {
 
 	log.Println("Running ffmpeg with options:", options)
 
+	procMu.Lock()
 	cmdVideo, err = platform.PrepareFFMpeg("ffmpeg", options...)
 	if err != nil {
+		procMu.Unlock()
 		panic(err)
 	}
 
 	if runtime.GOOS == "windows" {
 		videoPipe, err = cmdVideo.StdinPipe()
 		if err != nil {
+			cmdVideo = nil
+			procMu.Unlock()
 			panic(err)
 		}
 	}
 
 	rFile, oFile, err := os.Pipe()
 	if err != nil {
+		cmdVideo = nil
+		procMu.Unlock()
 		panic(err)
 	}
 
@@ -240,8 +246,12 @@ func startVideo(fps, _w, _h int) {
 
 	err = cmdVideo.Start()
 	if err != nil {
+		cmdVideo = nil
+		procMu.Unlock()
 		panic(fmt.Sprintf("ffmpeg's video process failed to start! Please check if video parameters are entered correctly or video codec is supported by provided container. Error: %s", err))
 	}
+	vp := videoPipe
+	procMu.Unlock()
 
 	freePBOPool = make(chan *PBO, MaxVideoBuffers)
 
@@ -304,7 +314,7 @@ func startVideo(fps, _w, _h int) {
 
 	goroutines.RunOS(func() {
 		for pbo := range videoWriteQueue {
-			if _, err2 := videoPipe.Write(pbo.data); err2 != nil {
+			if _, err2 := vp.Write(pbo.data); err2 != nil {
 				errorMsg := err2.Error()
 
 				videoErrorWait.Wait()
@@ -334,11 +344,20 @@ func stopVideo() {
 
 	log.Println("Finished! Stopping video pipe...")
 
-	_ = videoPipe.Close()
+	procMu.Lock()
+	vp, vc := videoPipe, cmdVideo
+	videoPipe, cmdVideo = nil, nil
+	procMu.Unlock()
+
+	if vp != nil {
+		_ = vp.Close()
+	}
 
 	log.Println("Video pipe closed. Waiting for video ffmpeg process to finish...")
 
-	_ = cmdVideo.Wait()
+	if vc != nil {
+		_ = vc.Wait()
+	}
 
 	log.Println("Video process finished.")
 }

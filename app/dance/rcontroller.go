@@ -131,6 +131,9 @@ func (controller *ReplayController) SetBeatMap(beatMap *beatmap.BeatMap) {
 			modsNew := make([]rplpa.ModInfo, 0, len(replay.ScoreInfo.Mods))
 
 			for _, mod := range replay.ScoreInfo.Mods {
+				if mod == nil {
+					continue
+				}
 				modsNew = append(modsNew, *mod)
 			}
 
@@ -249,6 +252,9 @@ func (controller *ReplayController) getCandidates() (candidates []*rplpa.Replay)
 			if replayD.ScoreInfo != nil && len(replayD.ScoreInfo.Mods) > 0 {
 				modsNew := make([]rplpa.ModInfo, 0, len(replayD.ScoreInfo.Mods))
 				for _, mod := range replayD.ScoreInfo.Mods {
+					if mod == nil {
+						continue
+					}
 					modsNew = append(modsNew, *mod)
 				}
 

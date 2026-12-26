@@ -78,14 +78,18 @@ func startAudio(audioFPS float64) {
 
 	log.Println("Running ffmpeg with options:", options)
 
+	procMu.Lock()
 	cmdAudio, err = platform.PrepareFFMpeg("ffmpeg", options...)
 	if err != nil {
+		procMu.Unlock()
 		panic(err)
 	}
 
 	if runtime.GOOS == "windows" {
 		audioPipe, err = cmdAudio.StdinPipe()
 		if err != nil {
+			cmdAudio = nil
+			procMu.Unlock()
 			panic(err)
 		}
 	}
@@ -97,8 +101,12 @@ func startAudio(audioFPS float64) {
 
 	err = cmdAudio.Start()
 	if err != nil {
+		cmdAudio = nil
+		procMu.Unlock()
 		panic(fmt.Sprintf("ffmpeg's audio process failed to start! Please check if audio parameters are entered correctly or audio codec is supported by provided container. Error: %s", err))
 	}
+	ap := audioPipe
+	procMu.Unlock()
 
 	audioBufSize := bass.GetMixerRequiredBufferSize(1 / audioFPS)
 
@@ -115,7 +123,7 @@ func startAudio(audioFPS float64) {
 
 	goroutines.RunOS(func() {
 		for data := range audioWriteQueue {
-			if _, err := audioPipe.Write(data); err != nil {
+			if _, err := ap.Write(data); err != nil {
 				panic(fmt.Sprintf("ffmpeg's audio process finished abruptly! Please check if you have enough storage or audio parameters are entered correctly. Error: %s", err))
 			}
 
@@ -133,11 +141,20 @@ func stopAudio() {
 
 	endSyncAudio.Wait()
 
-	_ = audioPipe.Close()
+	procMu.Lock()
+	ap, ac := audioPipe, cmdAudio
+	audioPipe, cmdAudio = nil, nil
+	procMu.Unlock()
+
+	if ap != nil {
+		_ = ap.Close()
+	}
 
 	log.Println("Audio pipe closed. Waiting for audio ffmpeg process to finish...")
 
-	_ = cmdAudio.Wait()
+	if ac != nil {
+		_ = ac.Wait()
+	}
 
 	log.Println("Audio process finished.")
 }
