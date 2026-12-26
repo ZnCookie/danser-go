@@ -78,10 +78,11 @@ func loadLazerBeatmap(realmPath, md5 string, id int64) (*beatmap.BeatMap, error)
 // opened read-only *lazer.Store so startup can reuse it for skin resolution.
 func loadLazerBeatmapWithStore(realmPath, md5 string, id int64) (*beatmap.BeatMap, *lazer.Store, error) {
 	realmPath = strings.TrimSpace(realmPath)
+	md5 = strings.TrimSpace(md5)
 	if realmPath == "" {
 		return nil, nil, errors.New(i18n.T("osu!lazer realm path is empty"))
 	}
-	if id < 0 && md5 == "" {
+	if id <= 0 && md5 == "" {
 		return nil, nil, errors.New(i18n.T("Specify -md5 or -id when using -lazerRealm"))
 	}
 

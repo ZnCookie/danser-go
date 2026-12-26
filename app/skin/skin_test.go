@@ -72,6 +72,13 @@ func TestValidateLazerSkinIDAndResolveDir(t *testing.T) {
 	if _, ok := ResolveLazerSkinDir("MyStableSkin"); ok {
 		t.Error("stable skin name should not resolve as lazer")
 	}
+
+	dashed := "A4855E10-83BB-47C4-B570-310B2DD44106"
+	gotUUID, ok := ResolveLazerSkinDir(settings.LazerSkinPrefix + dashed)
+	wantUUID := filepath.Join(env.DataDir(), "lazer-cache", "skins", "a4855e1083bb47c4b570310b2dd44106")
+	if !ok || gotUUID != wantUUID {
+		t.Errorf("ResolveLazerSkinDir(dashed UUID) = (%q, %v), want (%q, true)", gotUUID, ok, wantUUID)
+	}
 }
 
 func TestInvalidLazerSkinDoesNotFallbackToSkinsDir(t *testing.T) {

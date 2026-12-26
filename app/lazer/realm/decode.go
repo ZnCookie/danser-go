@@ -115,6 +115,8 @@ func decodeColumnBudget(data []byte, slotRef uint64, col Column, rows int, listB
 		err = errors.New("unsupported column type Decimal")
 	case col.Type == typeObjectID:
 		err = errors.New("unsupported column type ObjectId")
+	case col.Type == typeTypedLink:
+		err = errors.New("unsupported column type TypedLink")
 	case col.Type == TypeTimestamp:
 		err = decodeTimestampColumn(data, slotRef, out)
 	case col.Type == TypeUUID:
@@ -892,6 +894,8 @@ func readListItemsBudget(data []byte, ref uint64, col Column, remaining *int) ([
 		return nil, errors.New("unsupported list element type Decimal")
 	case col.Type == typeObjectID:
 		return nil, errors.New("unsupported list element type ObjectId")
+	case col.Type == typeTypedLink:
+		return nil, errors.New("unsupported list element type TypedLink")
 	default:
 		return scalarListLeafBudget(data, ref, col.Type, nullable, remaining)
 	}

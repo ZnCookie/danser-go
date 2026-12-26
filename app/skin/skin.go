@@ -87,6 +87,29 @@ func getLazerSkinsDir() string {
 	return filepath.Join(env.DataDir(), "lazer-cache", "skins")
 }
 
+// NormalizeLazerSkinID lowercases a validated Lazer skin ID and strips hyphens
+// from canonical 36-character UUIDs (8-4-4-4-12 hex) so dashed UUIDs match
+// Realm's 32-hex Skin.ID and materialized cache directory names. Non-UUID IDs
+// (e.g. "skin-1") are only lowercased.
+func NormalizeLazerSkinID(id string) string {
+	lower := strings.ToLower(id)
+	if len(lower) == 36 && lower[8] == '-' && lower[13] == '-' && lower[18] == '-' && lower[23] == '-' {
+		compact := lower[0:8] + lower[9:13] + lower[14:18] + lower[19:23] + lower[24:36]
+		allHex := true
+		for i := 0; i < len(compact); i++ {
+			c := compact[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			return compact
+		}
+	}
+	return lower
+}
+
 // ResolveLazerSkinDir maps a "lazer:<ID>" skin name to its materialized cache
 // directory. It returns ("", false) for stable names or invalid IDs.
 func ResolveLazerSkinDir(name string) (string, bool) {
@@ -99,7 +122,7 @@ func ResolveLazerSkinDir(name string) (string, bool) {
 		return "", false
 	}
 
-	return filepath.Join(getLazerSkinsDir(), strings.ToLower(id)), true
+	return filepath.Join(getLazerSkinsDir(), NormalizeLazerSkinID(id)), true
 }
 
 func resolveSkinDir(name string) (string, error) {

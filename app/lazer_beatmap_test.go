@@ -49,6 +49,13 @@ func TestLoadLazerBeatmapErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("zero id and whitespace md5 fail fast", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "client.realm")
+		if _, err := loadLazerBeatmap(missing, "   ", 0); err == nil || !strings.Contains(err.Error(), "Specify -md5 or -id") {
+			t.Errorf("expected missing selector error for id=0 and blank md5, got %v", err)
+		}
+	})
+
 	t.Run("missing realm file", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "client.realm")
 		if _, err := loadLazerBeatmap(missing, "abc", -1); err == nil {
@@ -184,6 +191,28 @@ func TestLazerSessionEnvAndCleanup(t *testing.T) {
 			t.Fatalf("external sentinel damaged after cleanup: data=%q err=%v", data, err)
 		}
 	})
+}
+
+func TestCloseHandlerBeforeSDLInitCleansSessionWithoutPanic(t *testing.T) {
+	env.Init("danser")
+	t.Cleanup(func() {
+		appClosing.Store(false)
+		cleanupLazerSession()
+	})
+
+	cleanupLazerSession()
+	t.Setenv(lazer.EnvSessionCacheDir, "")
+	s := initLazerSession()
+	if err := writeTestFile(filepath.Join(s.Root(), "beatmap-sets", "x", "a.osu"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+
+	// closeHandler(nil, nil) must not panic before SDL library load and must
+	// clean up the active session cache.
+	closeHandler(nil, nil)
+	if _, err := os.Stat(s.Root()); !os.IsNotExist(err) {
+		t.Fatalf("session dir %q still exists after closeHandler: err=%v", s.Root(), err)
+	}
 }
 
 func writeTestFile(path string, data []byte) error {

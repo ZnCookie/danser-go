@@ -139,7 +139,8 @@ func (s *Store) SkinsWithOptions(includeDeleted, resolveFiles, statFiles bool) (
 	return result, nil
 }
 
-// FindSkin finds the first Skin matching id (case-insensitive), resolving its
+// FindSkin finds the first Skin matching id (case-insensitive, also matching
+// hyphenated 36-char UUIDs against Realm's 32-hex UUIDs), resolving its
 // file list with os.Lstat only for that single skin. Returns (nil, nil) when
 // no matching skin is found.
 func (s *Store) FindSkin(id string, includeDeleted bool) (*Skin, error) {
@@ -147,6 +148,7 @@ func (s *Store) FindSkin(id string, includeDeleted bool) (*Skin, error) {
 	if id == "" {
 		return nil, nil
 	}
+	compactID := normalizeUUIDQuery(id)
 	t, err := s.table("class_Skin")
 	if err != nil {
 		return nil, err
@@ -167,7 +169,7 @@ func (s *Store) FindSkin(id string, includeDeleted bool) (*Skin, error) {
 		if idErr != nil {
 			return nil, fmt.Errorf("Skin[%d] ID: %w", i, idErr)
 		}
-		if !strings.EqualFold(rowID, id) {
+		if !strings.EqualFold(rowID, id) && !strings.EqualFold(rowID, compactID) {
 			continue
 		}
 		skin, err := s.buildSkin(r, deleted, true, true)
@@ -177,4 +179,18 @@ func (s *Store) FindSkin(id string, includeDeleted bool) (*Skin, error) {
 		return &skin, nil
 	}
 	return nil, nil
+}
+
+func normalizeUUIDQuery(id string) string {
+	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
+		return id
+	}
+	compact := id[0:8] + id[9:13] + id[14:18] + id[19:23] + id[24:36]
+	for i := 0; i < len(compact); i++ {
+		c := compact[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return id
+		}
+	}
+	return compact
 }

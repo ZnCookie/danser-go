@@ -30,7 +30,7 @@ var findLazerSkin = func(store *lazer.Store, id string) (*lazer.Skin, error) {
 	return store.FindSkin(id, false)
 }
 
-// parseLazerSkinID extracts, validates, and lowercases the ID from a "lazer:<ID>" name.
+// parseLazerSkinID extracts, validates, and normalizes the ID from a "lazer:<ID>" name.
 func parseLazerSkinID(name string) (string, bool) {
 	if !strings.HasPrefix(name, settings.LazerSkinPrefix) {
 		return "", false
@@ -41,7 +41,7 @@ func parseLazerSkinID(name string) (string, bool) {
 		return "", false
 	}
 
-	return strings.ToLower(id), true
+	return skin.NormalizeLazerSkinID(id), true
 }
 
 func materializeLazerSkinFromList(skins []lazer.Skin, name, id string) (string, error) {
@@ -151,28 +151,20 @@ func prepareLazerSkins(realmOverride string, preopened *lazer.Store) {
 		return
 	}
 
-	skins := make([]lazer.Skin, 0, len(targets))
 	for _, target := range targets {
 		sk, findErr := findLazerSkin(store, target.id)
 		if findErr != nil {
-			err = errors.New(i18n.Tf("Failed to read osu!lazer skins: %s", findErr))
-			break
+			readErr := errors.New(i18n.Tf("Failed to read osu!lazer skins: %s", findErr))
+			log.Println(i18n.Tf("Failed to prepare osu!lazer skin %q: %s", target.name, readErr))
+			continue
 		}
+		var list []lazer.Skin
 		if sk != nil {
-			skins = append(skins, *sk)
+			list = []lazer.Skin{*sk}
 		}
-	}
-	if err != nil {
-		for _, target := range targets {
-			log.Println(i18n.Tf("Failed to prepare osu!lazer skin %q: %s", target.name, err))
-		}
-		return
-	}
-
-	for _, target := range targets {
-		root, err := materializeLazerSkinFromList(skins, target.name, target.id)
-		if err != nil {
-			log.Println(i18n.Tf("Failed to prepare osu!lazer skin %q: %s", target.name, err))
+		root, matErr := materializeLazerSkinFromList(list, target.name, target.id)
+		if matErr != nil {
+			log.Println(i18n.Tf("Failed to prepare osu!lazer skin %q: %s", target.name, matErr))
 			continue
 		}
 

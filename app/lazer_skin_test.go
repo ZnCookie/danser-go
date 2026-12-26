@@ -3,6 +3,7 @@ package app
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ func TestParseLazerSkinID(t *testing.T) {
 		ok   bool
 	}{
 		{"lazer:1234567890abcdef1234567890abcdef", "1234567890abcdef1234567890abcdef", true},
+		{"lazer:A4855E10-83BB-47C4-B570-310B2DD44106", "a4855e1083bb47c4b570310b2dd44106", true},
 		{"lazer:skin-1_A", "skin-1_a", true},
 		{"lazer:ABCDEF12", "abcdef12", true},
 		{"default", "", false},
@@ -273,5 +275,22 @@ func TestPrepareLazerSkinsOpensRealmOnceAndMatchesCaseInsensitively(t *testing.T
 	prepareLazerSkins(filepath.Join(t.TempDir(), "other.realm"), preopened)
 	if openCalls != 1 || findCalls != 2 {
 		t.Fatalf("expected (1 open, 2 finds) for mismatched realm, got (%d, %d)", openCalls, findCalls)
+	}
+
+	// Failure looking up FallbackSkin must not prevent CurrentSkin from being materialized.
+	skinC := makeTestLazerSkin(t, srcDir, "a4855e1083bb47c4b570310b2dd44106", "Skin C")
+	findLazerSkin = func(store *lazer.Store, id string) (*lazer.Skin, error) {
+		if strings.EqualFold(id, skinC.ID) {
+			cp := skinC
+			return &cp, nil
+		}
+		return nil, errors.New("corrupt fallback skin files")
+	}
+	settings.Skin.CurrentSkin = settings.LazerSkinPrefix + "a4855e10-83bb-47c4-b570-310b2dd44106"
+	settings.Skin.FallbackSkin = settings.LazerSkinPrefix + "deadbeef9999"
+	prepareLazerSkins("/fake/client.realm", nil)
+	iniPath := filepath.Join(lazerCacheRoot(), "skins", skinC.ID, "skin.ini")
+	if _, err := os.Stat(iniPath); err != nil {
+		t.Fatalf("expected CurrentSkin materialized despite FallbackSkin error at %q: %v", iniPath, err)
 	}
 }

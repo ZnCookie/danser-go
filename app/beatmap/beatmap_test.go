@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/wieku/danser-go/app/settings"
@@ -318,4 +319,96 @@ func TestBeatMapMissingDirDoesNotPanic(t *testing.T) {
 		t.Errorf("GetAudioFile() err = %v, want os.ErrNotExist", err)
 	}
 	bMap.LoadCustomSamples()
+}
+
+func TestBeatMapConcurrentPathCacheAccess(t *testing.T) {
+	dir := t.TempDir()
+	relDir := "concurrent-set"
+	bMap := NewBeatMap()
+	bMap.BaseDir = dir
+	bMap.Dir = relDir
+	bMap.Audio = "audio.mp3"
+
+	runConcurrent := func() {
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					_, _ = bMap.GetRelatedFile("bg.jpg")
+					_, _ = bMap.GetAudioFile()
+					bMap.LoadCustomSamples()
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	// While directory is missing, concurrent lookups must remain race-free and retryable.
+	runConcurrent()
+
+	setDir := filepath.Join(dir, relDir)
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(setDir, "audio.mp3"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(setDir, "bg.jpg"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Once directory appears, concurrent lookups must populate and read pathCache safely.
+	runConcurrent()
+
+	got, err := bMap.GetAudioFile()
+	if err != nil {
+		t.Fatalf("GetAudioFile() error = %v", err)
+	}
+	if want := filepath.Join(setDir, "audio.mp3"); got != want {
+		t.Errorf("GetAudioFile() = %q, want %q", got, want)
+	}
+
+	// Leading ./ and inner /./ segments must normalize and match pathCache, while .. escapes fail.
+	if err := os.MkdirAll(filepath.Join(setDir, "sb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(setDir, "sb", "bg.jpg"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Reset pathCache so the newly added sb/bg.jpg is indexed.
+	bMap.pathCache = nil
+	for _, query := range []string{"./bg.jpg", `.\BG.JPG`, `./sb/./BG.jpg`, `sb//bg.jpg`} {
+		if _, err := bMap.GetRelatedFile(query); err != nil {
+			t.Errorf("GetRelatedFile(%q) failed: %v", query, err)
+		}
+	}
+	if _, err := bMap.GetRelatedFile("../escape.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("GetRelatedFile(../escape.jpg) err = %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestParseObjectsFallsBackToCaseVariantSubdirOSU(t *testing.T) {
+	dir := t.TempDir()
+	setDir := filepath.Join(dir, "case-set")
+	if err := os.MkdirAll(filepath.Join(setDir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	osuContent := "osu file format v14\n\n[General]\nAudioFilename: audio.mp3\nMode: 0\n\n[Metadata]\nTitle: Case\nArtist: Artist\nCreator: Mapper\nVersion: Normal\n\n[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:5\nApproachRate:5\nSliderMultiplier:1.4\nSliderTickRate:1\n\n[TimingPoints]\n0,500,4,1,0,100,1,0\n\n[HitObjects]\n256,192,1000,1,0,0:0:0:0:\n"
+	if err := os.WriteFile(filepath.Join(setDir, "subdir", "map.osu"), []byte(osuContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bMap := NewBeatMap()
+	bMap.BaseDir = dir
+	bMap.Dir = "case-set"
+	// Simulate LoadBeatmapSummary retaining raw casing while materialize canonicalized "subdir".
+	bMap.File = "SubDir/map.osu"
+
+	ParseTimingPointsAndPauses(bMap)
+	ParseObjects(bMap, true, false)
+	if len(bMap.HitObjects) != 1 {
+		t.Fatalf("len(HitObjects) = %d, want 1", len(bMap.HitObjects))
+	}
 }

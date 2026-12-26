@@ -1810,15 +1810,16 @@ func TestLazyRowSkipsUnsupportedColumnsAndZeroValue(t *testing.T) {
 	buf.Write(make([]byte, fileHeaderSize))
 	goodCol := appendAt(buf, bitsNode(16, []uint64{123}))
 	dummySlot := appendAt(buf, ignoreNode([]byte("unsupported")))
-	cluster := appendAt(buf, bitsNode(32, []uint64{3, goodCol, dummySlot, dummySlot}))
+	cluster := appendAt(buf, bitsNode(32, []uint64{3, goodCol, dummySlot, dummySlot, dummySlot}))
 
-	specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt), uint64(TypeInt), uint64(typeMixed)}))
-	specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "Good"), shortSlot(32, "Dict"), shortSlot(32, "Mix")}))
-	specAttrs := appendAt(buf, bitsNode(8, []uint64{0, uint64(AttrDictionary), 0}))
+	specTypes := appendAt(buf, bitsNode(8, []uint64{uint64(TypeInt), uint64(TypeInt), uint64(typeMixed), uint64(typeTypedLink)}))
+	specNames := appendAt(buf, multiplyNode(32, [][]byte{shortSlot(32, "Good"), shortSlot(32, "Dict"), shortSlot(32, "Mix"), shortSlot(32, "TLink")}))
+	specAttrs := appendAt(buf, bitsNode(8, []uint64{0, uint64(AttrDictionary), 0, 0}))
 	specKeys := appendAt(buf, bitsNode(32, []uint64{
 		decodeColKeyVal(0, TypeInt, 0),
 		decodeColKeyVal(1, TypeInt, AttrDictionary),
 		decodeColKeyVal(2, typeMixed, 0),
+		decodeColKeyVal(3, typeTypedLink, 0),
 	}))
 	specRef := appendAt(buf, bitsNode(16, []uint64{specTypes, specNames, specAttrs, 0, 0, specKeys}))
 	tableTop := appendAt(buf, bitsNode(16, []uint64{specRef, 0, cluster, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
@@ -1846,6 +1847,15 @@ func TestLazyRowSkipsUnsupportedColumnsAndZeroValue(t *testing.T) {
 	}
 	if _, err := r.Get("Mix"); err == nil || !strings.Contains(err.Error(), "Mixed") {
 		t.Fatalf("expected unsupported Mixed error, got %v", err)
+	}
+	if _, err := r.Get("TLink"); err == nil || !strings.Contains(err.Error(), "TypedLink") {
+		t.Fatalf("expected unsupported TypedLink error, got %v", err)
+	}
+	if got := typeTypedLink.String(); got != "TypedLink" {
+		t.Fatalf("typeTypedLink.String() = %q, want TypedLink", got)
+	}
+	if _, err := readListItems(data, dummySlot, Column{Name: "TLinks", Type: typeTypedLink, Attr: AttrList}); err == nil || !strings.Contains(err.Error(), "TypedLink") {
+		t.Fatalf("expected unsupported TypedLink list error, got %v", err)
 	}
 }
 

@@ -52,9 +52,10 @@ const (
 
 // Additional realm-core column types rejected with explicit errors when read.
 const (
-	typeMixed    ColumnType = 6
-	typeDecimal  ColumnType = 11
-	typeObjectID ColumnType = 15
+	typeMixed     ColumnType = 6
+	typeDecimal   ColumnType = 11
+	typeObjectID  ColumnType = 15
+	typeTypedLink ColumnType = 16
 )
 
 func (t ColumnType) String() string {
@@ -83,6 +84,8 @@ func (t ColumnType) String() string {
 		return "BackLink"
 	case typeObjectID:
 		return "ObjectId"
+	case typeTypedLink:
+		return "TypedLink"
 	case TypeUUID:
 		return "UUID"
 	default:

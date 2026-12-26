@@ -264,12 +264,22 @@ func ParseBeatMapFile(file *os.File) *BeatMap {
 	return beatMap
 }
 
+func openBeatmapFile(beatMap *BeatMap) (*os.File, error) {
+	file, err := os.Open(beatMap.GetPath(beatMap.File))
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		if resolved, rErr := beatMap.GetRelatedFile(beatMap.File); rErr == nil {
+			return os.Open(resolved)
+		}
+	}
+	return file, err
+}
+
 func ParseTimingPointsAndPauses(beatMap *BeatMap) {
 	if beatMap.Timings.HasPoints() {
 		return
 	}
 
-	file, err := os.Open(beatMap.GetPath(beatMap.File))
+	file, err := openBeatmapFile(beatMap)
 	if err != nil {
 		panic(err)
 	}
@@ -310,7 +320,7 @@ func ParseTimingPointsAndPauses(beatMap *BeatMap) {
 }
 
 func ParseObjects(beatMap *BeatMap, diffCalcOnly, parseColors bool) {
-	file, err := os.Open(beatMap.GetPath(beatMap.File))
+	file, err := openBeatmapFile(beatMap)
 	if err != nil {
 		panic(err)
 	}
