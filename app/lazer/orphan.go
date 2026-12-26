@@ -58,23 +58,34 @@ func CleanupOrphanCaches(dataDir string, staleAfter time.Duration) int {
 		if strings.HasPrefix(name, "session-") {
 			staleByAge := now.Sub(info.ModTime()) > staleAfter
 			removeSession := staleByAge
-			if pid, ok := sessionDirPID(name); ok {
-				alive, known := isProcessAlive(pid)
-				if pid == os.Getpid() {
+			if marker, ok, mErr := readSessionOwnerMarker(p); mErr == nil && ok {
+				alive, known := isProcessAlive(marker.PID)
+				if marker.PID == os.Getpid() {
 					alive, known = true, true
 				}
-				if known && !alive {
+				switch {
+				case known && !alive:
 					removeSession = true
+				case known && alive:
+					// Confirmed live owner PID wins over stale directory mtime
+					// (a session root's mtime does not update as children are
+					// materialized inside beatmap-sets/ or skins/).
+					removeSession = false
+				default:
+					// Liveness unknown: fall back to directory-name PID / age.
+					removeSession = removeSessionByDirPID(name, staleByAge)
 				}
+			} else {
+				removeSession = removeSessionByDirPID(name, staleByAge)
 			}
 			if removeSession {
 				if os.RemoveAll(p) == nil {
 					removed++
 				}
-				continue
-			}
-			for _, sub := range []string{beatmapSetsDirName, skinsDirName} {
-				removed += removeStaleCacheSubdirs(filepath.Join(p, sub), now, staleAfter)
+			} else {
+				for _, sub := range []string{beatmapSetsDirName, skinsDirName} {
+					removed += removeStaleCacheSubdirs(filepath.Join(p, sub), now, staleAfter)
+				}
 			}
 			continue
 		}
@@ -96,6 +107,22 @@ func CleanupOrphanCaches(dataDir string, staleAfter time.Duration) int {
 	// Best-effort non-recursive removal of an empty lazer-cache root.
 	_ = os.Remove(cacheRoot)
 	return removed
+}
+
+func removeSessionByDirPID(name string, staleByAge bool) bool {
+	if pid, ok := sessionDirPID(name); ok {
+		alive, known := isProcessAlive(pid)
+		if pid == os.Getpid() {
+			alive, known = true, true
+		}
+		if known && alive {
+			return false
+		}
+		if known && !alive {
+			return true
+		}
+	}
+	return staleByAge
 }
 
 func sessionDirPID(name string) (int, bool) {

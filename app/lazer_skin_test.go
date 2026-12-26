@@ -200,6 +200,7 @@ func TestPrepareLazerSkinsOpensRealmOnceAndMatchesCaseInsensitively(t *testing.T
 
 	cacheDir := filepath.Join(lazer.CacheRoot(env.DataDir()), "session-test-skins")
 	t.Setenv(lazer.EnvSessionCacheDir, cacheDir)
+	t.Setenv(lazer.EnvSessionCacheToken, "test-skins-session-token")
 	initLazerSession()
 
 	origLang := i18n.GetConfiguredLanguage()

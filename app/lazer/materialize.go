@@ -367,6 +367,12 @@ func materialize(ctx context.Context, cacheRoot, subDir, kind, key, sourceHash s
 	if err := checkRealDirIfExists(absRoot); err != nil {
 		return MaterializedCache{}, fmt.Errorf("unsafe cache root: %w", err)
 	}
+	if err := ensureSessionOwnerMarkers(absRoot); err != nil {
+		return MaterializedCache{}, fmt.Errorf("write session owner marker: %w", err)
+	}
+	if err := materializeContextErr(ctx, opCtx); err != nil {
+		return MaterializedCache{}, err
+	}
 	if err := checkRealDirIfExists(parent); err != nil {
 		return MaterializedCache{}, fmt.Errorf("unsafe cache parent: %w", err)
 	}

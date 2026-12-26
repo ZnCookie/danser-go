@@ -102,7 +102,7 @@ func TestSessionCacheConcurrentSessions(t *testing.T) {
 func TestNewSessionCacheAt(t *testing.T) {
 	dataDir := t.TempDir()
 	explicitDir := filepath.Join(CacheRoot(dataDir), "session-custom")
-	s := NewSessionCacheAt(dataDir, explicitDir)
+	s := NewSessionCacheAt(dataDir, explicitDir, "explicit-token")
 	if s.Root() != explicitDir {
 		t.Fatalf("Root() = %q, want %q", s.Root(), explicitDir)
 	}
@@ -163,7 +163,7 @@ func TestValidateSessionCacheDirAndFallback(t *testing.T) {
 			if _, err := ValidateSessionCacheDir(dataDir, tc.dir); err == nil {
 				t.Fatalf("ValidateSessionCacheDir(%q) unexpectedly succeeded", tc.dir)
 			}
-			s := NewSessionCacheAt(dataDir, tc.dir)
+			s := NewSessionCacheAt(dataDir, tc.dir, "explicit-token")
 			t.Cleanup(func() { _ = s.Cleanup() })
 			if s.Root() == tc.dir || filepath.Dir(s.Root()) != cacheRoot || !strings.HasPrefix(filepath.Base(s.Root()), "session-") {
 				t.Fatalf("NewSessionCacheAt(%q) did not fall back safely: got %q", tc.dir, s.Root())
@@ -185,7 +185,7 @@ func TestValidateSessionCacheDirAndFallback(t *testing.T) {
 		if _, err := ValidateSessionCacheDir(dataDir, symlinkSession); err == nil {
 			t.Fatalf("ValidateSessionCacheDir(%q) unexpectedly succeeded", symlinkSession)
 		}
-		s := NewSessionCacheAt(dataDir, symlinkSession)
+		s := NewSessionCacheAt(dataDir, symlinkSession, "explicit-token")
 		if s.Root() == symlinkSession || filepath.Dir(s.Root()) != cacheRoot || !strings.HasPrefix(filepath.Base(s.Root()), "session-") {
 			t.Fatalf("NewSessionCacheAt(%q) did not fall back safely: got %q", symlinkSession, s.Root())
 		}
@@ -268,7 +268,7 @@ func TestNewSessionCacheEmptyDataDirAndSymlinkParent(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 		s1 := NewSessionCache("")
-		s2 := NewSessionCacheAt("   ", filepath.Join(tmpWD, "lazer-cache", "session-abc"))
+		s2 := NewSessionCacheAt("   ", filepath.Join(tmpWD, "lazer-cache", "session-abc"), "explicit-token")
 		if s1.Root() != "" || s2.Root() != "" {
 			t.Fatalf("expected empty roots for blank dataDir, got %q and %q", s1.Root(), s2.Root())
 		}
@@ -460,8 +460,8 @@ func TestMaterializeContextCancelledVariants(t *testing.T) {
 func TestBeginSessionOpCallerContextAndMultiSession(t *testing.T) {
 	dataDir := t.TempDir()
 	shared := filepath.Join(CacheRoot(dataDir), "session-shared-ctx")
-	s1 := NewSessionCacheAt(dataDir, shared)
-	s2 := NewSessionCacheAt(dataDir, shared)
+	s1 := NewSessionCacheAt(dataDir, shared, "shared-token")
+	s2 := NewSessionCacheAt(dataDir, shared, "shared-token")
 	t.Cleanup(func() { _ = s2.Cleanup() })
 
 	ctx, cancel := context.WithCancel(context.Background())

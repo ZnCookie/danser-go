@@ -29,7 +29,8 @@ func initLazerSession() *lazer.SessionCache {
 	lazerSessionMu.Lock()
 	if appLazerSession == nil {
 		if envDir := strings.TrimSpace(os.Getenv(lazer.EnvSessionCacheDir)); envDir != "" {
-			appLazerSession = lazer.NewSessionCacheAt(env.DataDir(), envDir)
+			token := strings.TrimSpace(os.Getenv(lazer.EnvSessionCacheToken))
+			appLazerSession = lazer.NewSessionCacheAt(env.DataDir(), envDir, token)
 		} else {
 			appLazerSession = lazer.NewSessionCache(env.DataDir())
 		}

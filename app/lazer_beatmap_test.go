@@ -142,6 +142,7 @@ func TestLazerSessionEnvAndCleanup(t *testing.T) {
 		cleanupLazerSession()
 		explicitDir := filepath.Join(lazer.CacheRoot(env.DataDir()), "session-from-launcher")
 		t.Setenv(lazer.EnvSessionCacheDir, explicitDir)
+		t.Setenv(lazer.EnvSessionCacheToken, "explicit-session-token")
 
 		s := initLazerSession()
 		if got := lazerCacheRoot(); got != explicitDir {
