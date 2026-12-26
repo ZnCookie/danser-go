@@ -22,6 +22,10 @@ var (
 	bassMu      sync.RWMutex
 	initialized bool
 	masterMixer C.HSTREAM
+	// bassEpoch is protected by bassMu and incremented whenever Close releases
+	// the BASS instance. Sample channels remember the epoch they were created
+	// in so handles from a previous Init/Close cycle are never reused.
+	bassEpoch uint64
 )
 
 // withMixerRLock invokes fn with the active master mixer while holding bassMu
@@ -145,9 +149,17 @@ func Close() {
 	}
 	initialized = false
 	masterMixer = 0
+	// Invalidates every SampleChannel from this BASS instance, including
+	// untracked non-loop channels.
+	bassEpoch++
 
-	// Lock ordering: always bassMu -> loopMu.
+	// BASS_Free below releases every stream. Mark tracked loop channels freed
+	// so StopLoops/StopSample never pass their stale handles to BASS after a
+	// later Init. Lock ordering: always bassMu -> loopMu.
 	loopMu.Lock()
+	for channel := range loopingStreams {
+		channel.freed = true
+	}
 	clear(loopingStreams)
 	loopMu.Unlock()
 

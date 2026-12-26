@@ -20,6 +20,15 @@ var emptyData = make([]byte, 1024)
 type SampleChannel struct {
 	source  C.HSAMPLE
 	channel C.HSTREAM
+	// freed is protected by loopMu. It is set exactly once, when this code
+	// releases the channel's HSTREAM (StopSample, StopLoops or Close); once
+	// set, the handle is never passed to BASS again.
+	freed bool
+	// generation records the BASS instance the channel was created in. It is
+	// immutable after creation and compared with bassEpoch while holding
+	// bassMu.RLock, so a channel created before Close can never touch a handle
+	// that BASS_Free already released, even after Init runs again.
+	generation uint64
 }
 
 type Sample struct {
@@ -31,18 +40,71 @@ var (
 	loopingStreams = make(map[*SampleChannel]int)
 )
 
+// Lock ordering: bassMu -> loopMu. Channel operations hold bassMu.RLock
+// (directly or through withInitRLock/withMixerRLock) before taking loopMu,
+// while Close holds bassMu.Lock before touching the loop bookkeeping. The
+// reverse order is never taken.
+//
+// Contract:
+//   - SetRate, PauseSample, PlaySample, StopSample and StopLoops are safe to
+//     call concurrently with each other, with PlayLoop/PlayVLoop/
+//     PlayRVPosLoop and with Close.
+//   - Each HSTREAM is released at most once. Once a SampleChannel is marked
+//     freed, its handle is never passed to BASS again.
+//   - A loop channel is added to the mixer and registered in loopingStreams
+//     in one critical section, so StopLoops either frees it or the channel is
+//     created after StopLoops' cleanup.
+
+// StopLoops releases every loop channel created with PlayLoop, PlayVLoop or
+// PlayRVPosLoop. It is safe to call concurrently with those creators,
+// SetRate, PauseSample, PlaySample, StopSample, Close and itself.
 func StopLoops() {
+	// bassMu.RLock is taken directly instead of using withInitRLock, which
+	// skips its callback when BASS is not initialized: we still need to clear
+	// stale bookkeeping in that case. BASS_Free cannot run concurrently, and
+	// BASS is only touched when initialized was true under the same lock.
+	bassMu.RLock()
+	defer bassMu.RUnlock()
+
 	loopMu.Lock()
-	channels := make([]*SampleChannel, 0, len(loopingStreams))
-	for k := range loopingStreams {
-		channels = append(channels, k)
+	defer loopMu.Unlock()
+
+	stopAllLoopsLocked(initialized)
+}
+
+// stopAllLoopsLocked releases every tracked looping stream. The caller must
+// hold bassMu (read or write) and loopMu.
+func stopAllLoopsLocked(bassReady bool) {
+	for channel := range loopingStreams {
+		stopSampleLocked(channel, bassReady)
 	}
 	clear(loopingStreams)
-	loopMu.Unlock()
+}
 
-	for _, k := range channels {
-		stopSampleChannel(k)
+// stopSampleLocked releases channel at most once. The caller must hold bassMu
+// (read or write) and loopMu; bassReady reports whether BASS is initialized
+// under that lock. Bookkeeping is updated even when BASS is not initialized or
+// the channel belongs to an older BASS instance, so its handle is never passed
+// to BASS again.
+func stopSampleLocked(channel *SampleChannel, bassReady bool) {
+	if channel == nil {
+		return
 	}
+
+	delete(loopingStreams, channel)
+
+	if channel.freed {
+		return
+	}
+
+	channel.freed = true
+
+	if channel.channel == 0 || !bassReady || channel.generation != bassEpoch {
+		return
+	}
+
+	C.BASS_Mixer_ChannelRemove(channel.channel)
+	C.BASS_ChannelFree(channel.channel)
 }
 
 func NewSample(path string) *Sample {
@@ -101,7 +163,13 @@ func (sample *Sample) PlayVLoop(volume float64) *SampleChannel {
 	return sample.playV(volume, true)
 }
 
-func (sample *Sample) playV(volume float64, loop bool) *SampleChannel {
+// playSampleChannel creates a sample stream, applies its attributes and plugs
+// it into the master mixer. For loop channels the creation, mixer add and
+// loopingStreams registration all happen while loopMu is held, so StopLoops
+// cannot miss a channel that is already in the mixer and PlayLoop cannot slip
+// in between StopLoops' cleanup and its return. Lock order: bassMu (held by
+// withMixerRLock) -> loopMu.
+func (sample *Sample) playSampleChannel(volume, balance float64, setPan, loop bool) *SampleChannel {
 	channel := &SampleChannel{source: sample.bassSample}
 
 	if channel.source == 0 {
@@ -109,27 +177,46 @@ func (sample *Sample) playV(volume float64, loop bool) *SampleChannel {
 	}
 
 	withMixerRLock(func(mixer C.HSTREAM) {
+		// Hold loopMu for every channel creation so channel.channel,
+		// generation and freed are always written under loopMu as well.
+		loopMu.Lock()
+		defer loopMu.Unlock()
+
+		channel.generation = bassEpoch
 		channel.channel = C.BASS_SampleGetChannel(channel.source, C.BASS_SAMCHAN_STREAM|C.BASS_STREAM_DECODE)
 
-		if channel.channel != 0 {
-			C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(volume))
+		if channel.channel == 0 {
+			return
+		}
 
-			if loop {
-				C.BASS_ChannelFlags(channel.channel, C.BASS_SAMPLE_LOOP, C.BASS_SAMPLE_LOOP)
-			}
+		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(volume))
+		if setPan {
+			C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_PAN, C.float(balance))
+		}
 
-			C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
+		if loop {
+			C.BASS_ChannelFlags(channel.channel, C.BASS_SAMPLE_LOOP, C.BASS_SAMPLE_LOOP)
+		}
 
-			if loop {
-				// Lock ordering: always bassMu -> loopMu.
-				loopMu.Lock()
-				loopingStreams[channel] = 1
-				loopMu.Unlock()
-			}
+		if C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE) == 0 {
+			// Nothing references the stream, so release it instead of returning
+			// an untracked handle. For loop channels this runs under loopMu.
+			C.BASS_ChannelFree(channel.channel)
+			channel.channel = 0
+			channel.freed = true
+			return
+		}
+
+		if loop {
+			loopingStreams[channel] = 1
 		}
 	})
 
 	return channel
+}
+
+func (sample *Sample) playV(volume float64, loop bool) *SampleChannel {
+	return sample.playSampleChannel(volume, 0, false, loop)
 }
 
 func (sample *Sample) PlayRV(volume float64) *SampleChannel {
@@ -149,83 +236,78 @@ func (sample *Sample) PlayRVPosLoop(volume float64, balance float64) *SampleChan
 }
 
 func (sample *Sample) playRVPos(volume float64, balance float64, loop bool) *SampleChannel {
-	channel := &SampleChannel{source: sample.bassSample}
-
-	if channel.source == 0 {
-		return channel
-	}
-
-	withMixerRLock(func(mixer C.HSTREAM) {
-		channel.channel = C.BASS_SampleGetChannel(channel.source, C.BASS_SAMCHAN_STREAM|C.BASS_STREAM_DECODE)
-
-		if channel.channel != 0 {
-			C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_VOL, C.float(settings.Audio.GeneralVolume*settings.Audio.SampleVolume*volume))
-			C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_PAN, C.float(balance))
-
-			if loop {
-				C.BASS_ChannelFlags(channel.channel, C.BASS_SAMPLE_LOOP, C.BASS_SAMPLE_LOOP)
-			}
-
-			C.BASS_Mixer_StreamAddChannel(mixer, channel.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_STREAM_AUTOFREE)
-
-			if loop {
-				// Lock ordering: always bassMu -> loopMu.
-				loopMu.Lock()
-				loopingStreams[channel] = 1
-				loopMu.Unlock()
-			}
-		}
-	})
-
-	return channel
+	return sample.playSampleChannel(settings.Audio.GeneralVolume*settings.Audio.SampleVolume*volume, balance, true, loop)
 }
 
 func SetRate(channel *SampleChannel, rate float64) {
-	if channel == nil || channel.channel == 0 {
+	if channel == nil {
 		return
 	}
 
 	withInitRLock(func() {
+		// Lock ordering: bassMu (held by withInitRLock) -> loopMu. The state
+		// check and the BASS call share one loopMu critical section so
+		// StopLoops/StopSample cannot free the handle in between.
+		loopMu.Lock()
+		defer loopMu.Unlock()
+
+		if channel.freed || channel.channel == 0 || channel.generation != bassEpoch {
+			return
+		}
+
 		C.BASS_ChannelSetAttribute(channel.channel, C.BASS_ATTRIB_FREQ, C.float(rate))
 	})
 }
 
 func StopSample(channel *SampleChannel) {
-	loopMu.Lock()
-	delete(loopingStreams, channel)
-	loopMu.Unlock()
-
-	stopSampleChannel(channel)
-}
-
-func stopSampleChannel(channel *SampleChannel) {
-	if channel == nil || channel.channel == 0 {
+	if channel == nil {
 		return
 	}
 
-	withInitRLock(func() {
-		C.BASS_Mixer_ChannelRemove(channel.channel)
+	// bassMu.RLock keeps Close from calling BASS_Free while the handle is
+	// released; loopMu makes the freed/generation check and the release atomic
+	// with respect to StopLoops, PlayLoop and the other controls. Taking the
+	// lock directly (rather than withInitRLock) lets us mark the channel freed
+	// even when BASS is already closed.
+	bassMu.RLock()
+	defer bassMu.RUnlock()
 
-		C.BASS_ChannelFree(channel.channel)
-	})
+	loopMu.Lock()
+	defer loopMu.Unlock()
+
+	stopSampleLocked(channel, initialized)
 }
 
 func PauseSample(channel *SampleChannel) {
-	if channel == nil || channel.channel == 0 {
+	if channel == nil {
 		return
 	}
 
 	withInitRLock(func() {
+		loopMu.Lock()
+		defer loopMu.Unlock()
+
+		if channel.freed || channel.channel == 0 || channel.generation != bassEpoch {
+			return
+		}
+
 		C.BASS_Mixer_ChannelFlags(channel.channel, C.BASS_MIXER_CHAN_PAUSE, C.BASS_MIXER_CHAN_PAUSE)
 	})
 }
 
 func PlaySample(channel *SampleChannel) {
-	if channel == nil || channel.channel == 0 {
+	if channel == nil {
 		return
 	}
 
 	withInitRLock(func() {
+		loopMu.Lock()
+		defer loopMu.Unlock()
+
+		if channel.freed || channel.channel == 0 || channel.generation != bassEpoch {
+			return
+		}
+
 		C.BASS_Mixer_ChannelFlags(channel.channel, 0, C.BASS_MIXER_CHAN_PAUSE)
 	})
 }
