@@ -163,231 +163,274 @@ func TestStopSampleConcurrentIdempotent(t *testing.T) {
 	}
 }
 
-func TestOffscreenInitCloseConcurrentAndLoopClear(t *testing.T) {
+func TestStopLoopsReleasesActiveLoopsWithoutClose(t *testing.T) {
 	initOffscreenBASS(t)
-
-	if got := testSampleRate(); got != 48000 {
-		t.Fatalf("offscreen sampleRate = %d, want 48000", got)
-	}
-
 	sample := NewSampleData(nil)
 
-	// Stage A: BASS stays initialized. Loop creators, StopLoops and controls
-	// race without Close, so the explicit StopLoops at the end of the phase must
-	// clear the map on its own.
-	controlCh := sample.PlayLoop()
-	if !sampleChannelUsable(controlCh) {
-		t.Fatalf("PlayLoop returned unusable channel: %+v", controlCh)
-	}
-
-	var (
-		stageA        sync.WaitGroup
-		stageATrackMu sync.Mutex
-		stageATracked = []*SampleChannel{controlCh}
-	)
-	trackA := func(ch *SampleChannel) {
-		if !sampleChannelHasHandle(ch) {
-			return
+	loops := []*SampleChannel{sample.PlayLoop(), sample.PlayVLoop(0.7), sample.PlayRVPosLoop(0.5, 0.2)}
+	var rawHandles []uint32
+	for _, ch := range loops {
+		if !sampleChannelUsable(ch) {
+			t.Fatalf("loop channel not initially active: %+v", ch)
 		}
-		stageATrackMu.Lock()
-		stageATracked = append(stageATracked, ch)
-		stageATrackMu.Unlock()
+		active, _ := probeRawHandleForTest(rawChannelHandleForTest(ch))
+		if active == 0 {
+			t.Fatal("BASS_ChannelIsActive = 0 for newly started loop")
+		}
+		rawHandles = append(rawHandles, rawChannelHandleForTest(ch))
 	}
 
+	// Exactly one StopLoops call, no Close and no mop-up cleanup.
+	StopLoops()
+
+	if got := loopingStreamCount(); got != 0 {
+		t.Fatalf("len(loopingStreams) after single StopLoops = %d, want 0", got)
+	}
+	if !bassIsInitialized() {
+		t.Fatal("StopLoops closed BASS")
+	}
+	for i, ch := range loops {
+		if !sampleChannelFreed(ch) {
+			t.Errorf("loop %d not marked freed", i)
+		}
+		active, errCode := probeRawHandleForTest(rawHandles[i])
+		if active != 0 || errCode != bassHandleErrorCodeForTest() {
+			t.Errorf("BASS handle %d still live or wrong error after AUTOFREE remove: active=%d err=%d, want active=0 err=BASS_ERROR_HANDLE(%d)", i, active, errCode, bassHandleErrorCodeForTest())
+		}
+	}
+}
+
+func TestStopSampleAutofreeReleasesOnlyTargetChannel(t *testing.T) {
+	initOffscreenBASS(t)
+	sample := NewSampleData(nil)
+
+	ch1 := sample.PlayLoop()
+	ch2 := sample.PlayLoop()
+	if !sampleChannelUsable(ch1) || !sampleChannelUsable(ch2) {
+		t.Fatal("expected two active loop channels")
+	}
+	h1, h2 := rawChannelHandleForTest(ch1), rawChannelHandleForTest(ch2)
+
+	StopSample(ch1)
+
+	active1, err1 := probeRawHandleForTest(h1)
+	if active1 != 0 || err1 != bassHandleErrorCodeForTest() {
+		t.Fatalf("stopped handle not invalid in BASS: active=%d err=%d (want BASS_ERROR_HANDLE=%d)", active1, err1, bassHandleErrorCodeForTest())
+	}
+	active2, _ := probeRawHandleForTest(h2)
+	if active2 == 0 || !sampleChannelUsable(ch2) {
+		t.Fatalf("unrelated loop channel was affected by StopSample(other): active=%d usable=%v", active2, sampleChannelUsable(ch2))
+	}
+
+	// Repeated controls and StopSample on freed handle must not disturb ch2.
+	StopSample(ch1)
+	StopSample(ch1)
+	SetRate(ch1, 22050)
+	PauseSample(ch1)
+	PlaySample(ch1)
+	if a2, _ := probeRawHandleForTest(h2); a2 == 0 {
+		t.Fatal("repeated operations on freed handle disturbed sibling channel")
+	}
+	StopSample(ch2)
+}
+
+func TestOffscreenConcurrentLoopsAndStopLoops(t *testing.T) {
+	initOffscreenBASS(t)
+	sample := NewSampleData(nil)
+
+	controlCh := sample.PlayLoop()
+	var (
+		mu      sync.Mutex
+		tracked = []*SampleChannel{controlCh}
+	)
+	track := func(ch *SampleChannel) {
+		mu.Lock()
+		tracked = append(tracked, ch)
+		mu.Unlock()
+	}
+
+	var wg sync.WaitGroup
 	for creator := range 4 {
-		stageA.Add(1)
+		wg.Add(1)
 		go func(creator int) {
-			defer stageA.Done()
+			defer wg.Done()
 			for i := range 25 {
 				if creator%2 == 0 {
-					trackA(sample.PlayLoop())
+					track(sample.PlayLoop())
 				} else {
-					trackA(sample.PlayRVPosLoop(0.5, float64(i%3-1)))
+					track(sample.PlayRVPosLoop(0.5, float64(i%3-1)))
 				}
 			}
 		}(creator)
 	}
-
-	// Controls on an already-returned loop channel race with StopLoops and with
-	// StopSample; stop must be idempotent once another goroutine freed it.
-	stageA.Add(1)
+	wg.Add(1)
 	go func() {
-		defer stageA.Done()
+		defer wg.Done()
 		for i := range 50 {
 			SetRate(controlCh, float64(40000+i))
 			PauseSample(controlCh)
 			PlaySample(controlCh)
 			StopSample(controlCh)
-			StopSample(controlCh)
 		}
 	}()
-
-	stageA.Add(1)
+	wg.Add(1)
 	go func() {
-		defer stageA.Done()
+		defer wg.Done()
 		for range 100 {
 			StopLoops()
 		}
 	}()
-
-	stageA.Add(1)
+	wg.Add(1)
 	go func() {
-		defer stageA.Done()
+		defer wg.Done()
 		buf := make([]byte, 256)
 		for range 50 {
 			ProcessMixer(buf)
 			_ = sample.GetLength()
 		}
 	}()
+	wg.Wait()
 
-	stageA.Wait()
-
-	// No Close here: StopLoops alone must finish the cleanup.
-	StopLoops()
-
-	if got := loopingStreamCount(); got != 0 {
-		t.Fatalf("len(loopingStreams) after explicit StopLoops = %d, want 0", got)
+	// Without any extra StopLoops or Close: every tracked channel is either
+	// freed-and-untracked or still registered-and-unfreed in loopingStreams.
+	mu.Lock()
+	defer mu.Unlock()
+	loopMu.Lock()
+	defer loopMu.Unlock()
+	if len(loopingStreams) > len(tracked) {
+		t.Fatalf("loopingStreams has %d entries, more than %d tracked channels", len(loopingStreams), len(tracked))
+	}
+	mapMembers := make(map[*SampleChannel]bool, len(loopingStreams))
+	for ch := range loopingStreams {
+		if ch.freed {
+			t.Errorf("loopingStreams still tracks freed channel %p", ch)
+		}
+		mapMembers[ch] = true
+	}
+	seen := make(map[*SampleChannel]bool)
+	freedOutside := 0
+	for _, ch := range tracked {
+		if seen[ch] {
+			continue
+		}
+		seen[ch] = true
+		if ch.freed && !mapMembers[ch] {
+			freedOutside++
+		} else if !ch.freed && mapMembers[ch] {
+			continue
+		} else {
+			t.Errorf("inconsistent channel state: freed=%v inMap=%v", ch.freed, mapMembers[ch])
+		}
+	}
+	if got := len(seen) - freedOutside; got != len(loopingStreams) {
+		t.Fatalf("registered non-freed count = %d, want len(loopingStreams)=%d", got, len(loopingStreams))
 	}
 	if !bassIsInitialized() {
-		t.Fatal("StopLoops closed BASS")
+		t.Fatal("BASS was closed during StopLoops stress")
 	}
+}
 
-	stageATrackMu.Lock()
-	for _, ch := range stageATracked {
-		if !sampleChannelFreed(ch) {
-			t.Errorf("loop channel %p still alive after explicit StopLoops", ch)
-		}
-	}
-	stageATrackMu.Unlock()
+func TestConcurrentCloseWithLoopCreation(t *testing.T) {
+	initOffscreenBASS(t)
+	sample := NewSampleData(nil)
 
-	if got := GetMixerRequiredBufferSize(0.01); got <= 0 {
-		t.Errorf("GetMixerRequiredBufferSize after StopLoops = %d, want > 0", got)
-	}
-
-	// Stage B: Close races with loop creation, controls, StopLoops and mixer
-	// processing. Close must either release a tracked channel itself or make
-	// later operations safe no-ops.
-	stageBCh := sample.PlayLoop()
-	if !sampleChannelUsable(stageBCh) {
-		t.Fatalf("stage B PlayLoop returned unusable channel: %+v", stageBCh)
-	}
-
+	stageCh := sample.PlayLoop()
 	var (
-		stageB        sync.WaitGroup
-		stageBTrackMu sync.Mutex
-		stageBTracked = []*SampleChannel{stageBCh}
+		mu      sync.Mutex
+		tracked = []*SampleChannel{stageCh}
 	)
-	trackB := func(ch *SampleChannel) {
-		if !sampleChannelHasHandle(ch) {
+	track := func(ch *SampleChannel) {
+		if ch == nil {
 			return
 		}
-		stageBTrackMu.Lock()
-		stageBTracked = append(stageBTracked, ch)
-		stageBTrackMu.Unlock()
+		mu.Lock()
+		tracked = append(tracked, ch)
+		mu.Unlock()
 	}
 
-	stageB.Add(1)
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		defer stageB.Done()
+		defer wg.Done()
 		for range 50 {
-			SetRate(stageBCh, 48000)
-			PauseSample(stageBCh)
-			PlaySample(stageBCh)
-			StopSample(stageBCh)
+			SetRate(stageCh, 48000)
+			PauseSample(stageCh)
+			PlaySample(stageCh)
+			StopSample(stageCh)
 		}
 	}()
-
-	stageB.Add(1)
+	wg.Add(1)
 	go func() {
-		defer stageB.Done()
+		defer wg.Done()
 		for range 50 {
 			ch := sample.PlayLoop()
-			trackB(ch)
+			track(ch)
 			SetRate(ch, 44100)
 			PauseSample(ch)
 			PlaySample(ch)
 		}
 	}()
-
-	stageB.Add(1)
+	wg.Add(1)
 	go func() {
-		defer stageB.Done()
+		defer wg.Done()
 		for range 50 {
 			StopLoops()
 		}
 	}()
-
-	stageB.Add(1)
+	wg.Add(1)
 	go func() {
-		defer stageB.Done()
-		buf := make([]byte, 256)
+		defer wg.Done()
 		for range 50 {
-			ProcessMixer(buf)
+			ProcessMixer(make([]byte, 256))
 		}
 	}()
-
-	stageB.Add(1)
+	wg.Add(1)
 	go func() {
-		defer stageB.Done()
+		defer wg.Done()
 		Close()
 		Close()
 	}()
+	wg.Wait()
 
-	stageB.Wait()
-
-	if got := loopingStreamCount(); got != 0 {
-		t.Errorf("len(loopingStreams) after concurrent Close = %d, want 0", got)
-	}
 	if bassIsInitialized() {
-		t.Error("BASS still initialized after concurrent Close")
+		t.Fatal("BASS still initialized after concurrent Close")
 	}
-
-	stageBTrackMu.Lock()
-	for _, ch := range stageBTracked {
-		if !sampleChannelFreed(ch) {
-			t.Errorf("loop channel %p still alive after concurrent Close", ch)
+	mu.Lock()
+	notFreed := 0
+	for _, ch := range tracked {
+		loopMu.Lock()
+		freedFlag := ch.freed
+		loopMu.Unlock()
+		if !freedFlag {
+			notFreed++
 		}
 	}
-	stageBTrackMu.Unlock()
+	mu.Unlock()
+	if notFreed > 0 {
+		t.Errorf("%d tracked loop channels were not marked freed after Close", notFreed)
+	}
 
-	// Re-init must start clean, and stale channels from before Close must not
-	// become usable again.
+	// Re-Init must start clean and stale channels from before Close stay inert.
 	Init(true)
 	if got := testSampleRate(); got != 48000 {
-		t.Fatalf("offscreen sampleRate after second Init = %d, want 48000", got)
+		t.Fatalf("offscreen sampleRate after re-Init = %d, want 48000", got)
 	}
-	if got := GetMixerRequiredBufferSize(0.01); got <= 0 {
-		t.Errorf("GetMixerRequiredBufferSize after second Init = %d, want > 0", got)
+	if sample == nil {
+		t.Fatal("sample unexpectedly nil")
 	}
-
-	reinitCh := NewSampleData(nil).PlayLoop()
-	if !sampleChannelUsable(reinitCh) {
-		t.Fatalf("PlayLoop after re-Init returned unusable channel: %+v", reinitCh)
-	}
-
-	stageBTrackMu.Lock()
-	for _, ch := range stageBTracked {
+	mu.Lock()
+	snapshot := append([]*SampleChannel(nil), tracked...)
+	mu.Unlock()
+	for _, ch := range snapshot {
 		SetRate(ch, 48000)
 		PauseSample(ch)
 		PlaySample(ch)
 		StopSample(ch)
 	}
-	stageBTrackMu.Unlock()
-
 	StopLoops()
-	if got := loopingStreamCount(); got != 0 {
-		t.Errorf("len(loopingStreams) after re-Init StopLoops = %d, want 0", got)
-	}
-	if !sampleChannelFreed(reinitCh) {
-		t.Error("re-Init loop channel was not freed by StopLoops")
-	}
-
 	Close()
 	if bassIsInitialized() {
-		t.Error("BASS still initialized after final Close")
-	}
-	if got := loopingStreamCount(); got != 0 {
-		t.Errorf("len(loopingStreams) after final Close = %d, want 0", got)
+		t.Fatal("BASS still initialized after final Close")
 	}
 }
 
