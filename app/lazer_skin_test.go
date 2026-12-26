@@ -12,6 +12,7 @@ import (
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/settings"
+	"github.com/wieku/danser-go/app/skin"
 	"github.com/wieku/danser-go/framework/env"
 )
 
@@ -107,6 +108,69 @@ func TestResolveLazerSkinRealmPrecedence(t *testing.T) {
 	}
 	if got := resolveLazerSkinRealm(" /override/client.realm "); got != "/override/client.realm" {
 		t.Errorf("non-empty override got %q, want %q", got, "/override/client.realm")
+	}
+}
+
+func TestPureStableLazerSkinResolutionWithoutSession(t *testing.T) {
+	env.Init("danser")
+	cleanupLazerSession()
+
+	origCurrent := settings.Skin.CurrentSkin
+	origFallback := settings.Skin.FallbackSkin
+	origLazerPath := settings.General.OsuLazerRealmPath
+	t.Cleanup(func() {
+		settings.Skin.CurrentSkin = origCurrent
+		settings.Skin.FallbackSkin = origFallback
+		settings.General.OsuLazerRealmPath = origLazerPath
+		cleanupLazerSession()
+	})
+	t.Setenv(lazer.EnvSessionCacheDir, "")
+
+	defaultSkinsDir := filepath.Join(env.DataDir(), "lazer-cache", "skins")
+	checkDefaultDir := func(label string) {
+		t.Helper()
+		lazerSessionMu.Lock()
+		hasSession := appLazerSession != nil
+		lazerSessionMu.Unlock()
+		if hasSession {
+			t.Fatalf("%s: appLazerSession initialized unexpectedly", label)
+		}
+		got, ok := skin.ResolveLazerSkinDir("lazer:abcdef")
+		want := filepath.Join(defaultSkinsDir, "abcdef")
+		if !ok || got != want || strings.Contains(got, "session-") {
+			t.Fatalf("%s: ResolveLazerSkinDir = (%q, %v), want (%q, true) without session-", label, got, ok, want)
+		}
+	}
+
+	// Pure Stable startup with no -lazerRealm and stable skins must not initialize a session.
+	settings.General.OsuLazerRealmPath = ""
+	settings.Skin.CurrentSkin = "default"
+	settings.Skin.FallbackSkin = "MyStableSkin"
+	skin.SetLazerSkinsDir("")
+	checkDefaultDir("pure stable initial state")
+	prepareLazerSkins("", nil)
+	checkDefaultDir("after prepareLazerSkins with stable skins")
+
+	// A lazer: target without any configured realm also must not initialize a session.
+	settings.Skin.CurrentSkin = "lazer:abcdef"
+	prepareLazerSkins("", nil)
+	checkDefaultDir("after prepareLazerSkins with lazer target and empty realm")
+	settings.Skin.CurrentSkin = "lazer:../invalid"
+	prepareLazerSkins(filepath.Join(t.TempDir(), "client.realm"), nil)
+	checkDefaultDir("after prepareLazerSkins with invalid lazer target")
+
+	// A valid lazer: target with a non-empty realm initializes the lazy session
+	// and points skin resolution at that session's skins directory.
+	settings.Skin.CurrentSkin = "lazer:abcdef"
+	prepareLazerSkins(filepath.Join(t.TempDir(), "missing.realm"), nil)
+	lazerSessionMu.Lock()
+	s := appLazerSession
+	lazerSessionMu.Unlock()
+	if s == nil {
+		t.Fatal("expected initLazerSession for valid lazer target with non-empty realm")
+	}
+	if got, ok := skin.ResolveLazerSkinDir("lazer:abcdef"); !ok || got != filepath.Join(s.SkinsDir(), "abcdef") {
+		t.Fatalf("ResolveLazerSkinDir with session = (%q, %v), want under %q", got, ok, s.SkinsDir())
 	}
 }
 

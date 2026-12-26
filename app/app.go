@@ -31,6 +31,7 @@ import (
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/settings"
+	"github.com/wieku/danser-go/app/skin"
 	"github.com/wieku/danser-go/app/states"
 	"github.com/wieku/danser-go/app/utils"
 	"github.com/wieku/danser-go/build"
@@ -379,6 +380,13 @@ func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *boo
 	return f
 }
 
+// noBeatmapSpecified reports whether the CLI selection flags omit a beatmap
+// and no osu!lazer realm was supplied. A lone -lazerRealm must not exit early
+// so loadLazerBeatmapWithStore can report its missing -md5/-id error.
+func noBeatmapSpecified(md5, artist, title, difficulty, creator string, id int64, lazerRealm string) bool {
+	return (md5+artist+title+difficulty+creator) == "" && id < 0 && strings.TrimSpace(lazerRealm) == ""
+}
+
 func run() {
 	defer func() {
 		if err := recover(); err != nil {
@@ -525,7 +533,7 @@ func run() {
 
 		closeAfterSettingsLoad := false
 
-		if (*md5+*artist+*title+*difficulty+*creator) == "" && *id < 0 {
+		if noBeatmapSpecified(*md5, *artist, *title, *difficulty, *creator, *id, *lazerRealm) {
 			log.Println("No beatmap specified, closing...")
 			closeAfterSettingsLoad = true
 		}
@@ -565,10 +573,9 @@ func run() {
 		var beatMap *beatmap.BeatMap = nil
 		var lazerStore *lazer.Store = nil
 
-		initLazerSession()
-
 		if !closeAfterSettingsLoad {
 			if strings.TrimSpace(*lazerRealm) != "" {
+				initLazerSession()
 				var err error
 				beatMap, lazerStore, err = loadLazerBeatmapWithStore(*lazerRealm, *md5, *id)
 				if err != nil {
@@ -1305,7 +1312,12 @@ func closeHandler(err any, stackTrace []string) {
 	if shouldReleaseRuntimeResources(loopStopped, stateStopped) {
 		bass.Close()
 	}
-	cleanupLazerSession()
+	if shouldCleanupLazerSession(loopStopped, stateStopped) {
+		cleanupLazerSession()
+	} else {
+		skin.SetLazerSkinsDir("")
+		log.Printf("WARNING: skipping osu!lazer session cache cleanup (loopStopped=%v, stateStopped=%v); cache left for orphan cleanup", loopStopped, stateStopped)
+	}
 	settings.CloseWatcher()
 	discord.Disconnect()
 	platform.EnableQuickEdit()
@@ -1321,4 +1333,8 @@ func closeHandler(err any, stackTrace []string) {
 	}
 
 	log.Println("Exiting normally.")
+}
+
+func shouldCleanupLazerSession(loopStopped, stateStopped bool) bool {
+	return loopStopped && stateStopped
 }

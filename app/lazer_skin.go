@@ -135,6 +135,8 @@ func prepareLazerSkins(realmOverride string, preopened *lazer.Store) {
 		return
 	}
 
+	initLazerSession()
+
 	var (
 		store *lazer.Store
 		err   error

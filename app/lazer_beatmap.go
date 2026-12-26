@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/i18n"
@@ -15,8 +16,9 @@ import (
 )
 
 var (
-	lazerSessionMu  sync.Mutex
-	appLazerSession *lazer.SessionCache
+	lazerSessionMu       sync.Mutex
+	appLazerSession      *lazer.SessionCache
+	lazerOrphanCleanOnce sync.Once
 )
 
 // initLazerSession initializes the process-scoped lazy session cache for
@@ -34,6 +36,9 @@ func initLazerSession() *lazer.SessionCache {
 	}
 	s := appLazerSession
 	lazerSessionMu.Unlock()
+	lazerOrphanCleanOnce.Do(func() {
+		lazer.CleanupOrphanCaches(env.DataDir(), 24*time.Hour)
+	})
 	skin.SetLazerSkinsDir(s.SkinsDir())
 	return s
 }
