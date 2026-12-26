@@ -41,7 +41,9 @@ func TestStoryboardThreadLifecycleAndNoRestartAfterDispose(t *testing.T) {
 	wg.Wait()
 
 	sb.StartThread()
-	sb.DisposeWithTimeout(time.Second)
+	if ok := sb.DisposeWithTimeout(time.Second); !ok {
+		t.Fatal("DisposeWithTimeout(time.Second) = false, want true")
+	}
 	if sb.IsThreadRunning() {
 		t.Fatal("storyboard thread still running after Dispose")
 	}
@@ -49,6 +51,26 @@ func TestStoryboardThreadLifecycleAndNoRestartAfterDispose(t *testing.T) {
 	sb.StartThread()
 	if sb.IsThreadRunning() {
 		t.Fatal("storyboard thread restarted after Dispose")
+	}
+}
+
+func TestStoryboardDisposeWithTimeoutResults(t *testing.T) {
+	var nilSb *Storyboard
+	if !nilSb.DisposeWithTimeout(time.Millisecond) {
+		t.Error("nil Storyboard DisposeWithTimeout = false, want true")
+	}
+
+	sb := &Storyboard{threadDone: make(chan struct{})}
+	start := time.Now()
+	if ok := sb.DisposeWithTimeout(20 * time.Millisecond); ok {
+		t.Error("DisposeWithTimeout on blocked threadDone = true, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("DisposeWithTimeout took %v, want bounded near 20ms", elapsed)
+	}
+	close(sb.threadDone)
+	if ok := sb.DisposeWithTimeout(time.Second); !ok {
+		t.Error("DisposeWithTimeout after thread exit = false, want true")
 	}
 }
 

@@ -57,8 +57,9 @@ func EndPendingLoad() {
 }
 
 // WaitPendingLoads waits for in-flight asynchronous ranking loads to finish,
-// bounded by timeout (0 waits indefinitely).
-func WaitPendingLoads(timeout time.Duration) {
+// bounded by timeout (0 waits indefinitely). It returns true if all loads
+// finished, false on timeout.
+func WaitPendingLoads(timeout time.Duration) bool {
 	var deadline time.Time
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
@@ -69,7 +70,7 @@ func WaitPendingLoads(timeout time.Duration) {
 		waitCh := rankingLoadZero
 		rankingLoadMu.Unlock()
 		if waitCh == nil {
-			return
+			return true
 		}
 		if timeout <= 0 {
 			<-waitCh
@@ -77,12 +78,12 @@ func WaitPendingLoads(timeout time.Duration) {
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return
+			return false
 		}
 		select {
 		case <-waitCh:
 		case <-time.After(rem):
-			return
+			return false
 		}
 	}
 }

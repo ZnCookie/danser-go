@@ -515,14 +515,17 @@ func (bg *Background) ClearBackground() {
 }
 
 func (bg *Background) Dispose() {
-	bg.DisposeWithTimeout(0)
+	_ = bg.DisposeWithTimeout(0)
 }
 
-func (bg *Background) DisposeWithTimeout(timeout time.Duration) {
+// DisposeWithTimeout stops background loading and storyboard threads, returning
+// false if they did not finish within timeout (0 waits indefinitely).
+func (bg *Background) DisposeWithTimeout(timeout time.Duration) bool {
 	if bg == nil {
-		return
+		return true
 	}
 
+	allStopped := true
 	bg.bgSeq.Add(1)
 
 	bg.loadMu.Lock()
@@ -536,19 +539,23 @@ func (bg *Background) DisposeWithTimeout(timeout time.Duration) {
 	}
 
 	if bg.storyboard != nil {
-		bg.storyboard.DisposeWithTimeout(remainingBudget(deadline, timeout))
+		if !bg.storyboard.DisposeWithTimeout(remainingBudget(deadline, timeout)) {
+			allStopped = false
+		}
 	}
 
 	if waitCh == nil {
-		return
+		return allStopped
 	}
 	if timeout <= 0 {
 		<-waitCh
-		return
+		return allStopped
 	}
 	select {
 	case <-waitCh:
+		return allStopped
 	case <-time.After(remainingBudget(deadline, timeout)):
+		return false
 	}
 }
 

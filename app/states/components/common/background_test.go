@@ -17,7 +17,9 @@ func TestBackgroundBeginEndAndDisposeConcurrency(t *testing.T) {
 
 	// DisposeWithTimeout waits up to timeout without WaitGroup reuse panics.
 	start := time.Now()
-	bg.DisposeWithTimeout(20 * time.Millisecond)
+	if ok := bg.DisposeWithTimeout(20 * time.Millisecond); ok {
+		t.Fatal("DisposeWithTimeout() = true while background load pending, want false")
+	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("DisposeWithTimeout timed out slowly: %v", elapsed)
 	}
@@ -41,5 +43,18 @@ func TestBackgroundBeginEndAndDisposeConcurrency(t *testing.T) {
 		wg.Wait()
 	})
 
-	bg.DisposeWithTimeout(time.Second)
+	if ok := bg.DisposeWithTimeout(time.Second); !ok {
+		t.Fatal("DisposeWithTimeout() = false after loads finished, want true")
+	}
+}
+
+func TestBackgroundDisposeWithTimeoutResults(t *testing.T) {
+	var nilBg *Background
+	if !nilBg.DisposeWithTimeout(time.Millisecond) {
+		t.Error("nil Background DisposeWithTimeout = false, want true")
+	}
+	bg := &Background{}
+	if !bg.DisposeWithTimeout(time.Second) {
+		t.Error("idle Background DisposeWithTimeout = false, want true")
+	}
 }
