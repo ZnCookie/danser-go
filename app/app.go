@@ -104,12 +104,35 @@ func finishPlayerDispose(done chan struct{}) {
 	if done == nil {
 		return
 	}
-	close(done)
+	// Keep playerDisposeDone pointing at the closed channel so later callers
+	// (including closeHandler after normal-loop disposal) can still read the
+	// recorded playerDisposeOK result instead of treating done == nil as success.
 	playerMu.Lock()
-	if playerDisposeDone == done {
-		playerDisposeDone = nil
+	select {
+	case <-done:
+	default:
+		close(done)
 	}
 	playerMu.Unlock()
+}
+
+func trackActiveLoop() func() {
+	loopDone := make(chan struct{})
+	activeLoopMu.Lock()
+	activeLoopDone = loopDone
+	activeLoopMu.Unlock()
+	return func() {
+		activeLoopMu.Lock()
+		if activeLoopDone == loopDone {
+			activeLoopDone = nil
+		}
+		activeLoopMu.Unlock()
+		close(loopDone)
+	}
+}
+
+func shouldReleaseRuntimeResources(loopStopped, stateStopped bool) bool {
+	return loopStopped && stateStopped
 }
 
 func waitPlayerDispose(timeout time.Duration) bool {
@@ -448,20 +471,13 @@ func run() {
 			modsParsed = difficulty2.Modifier(rp.Mods)
 
 			if rp.ScoreInfo != nil && rp.ScoreInfo.Mods != nil && len(rp.ScoreInfo.Mods) > 0 {
-				modsNew = make([]rplpa.ModInfo, 0, len(rp.ScoreInfo.Mods))
-
-				for _, mod := range rp.ScoreInfo.Mods {
-					if mod == nil {
-						continue
-					}
-					modsNew = append(modsNew, *mod)
-				}
+				modsNew = difficulty2.NonNilModInfos(rp.ScoreInfo.Mods)
 			}
 
 			if rp.OsuVersion >= 30000000 { // Lazer is 1000 years in the future
 				modsParsed |= difficulty2.Lazer
 
-				if modsNew != nil {
+				if len(modsNew) > 0 {
 					modsNew = append(modsNew, rplpa.ModInfo{Acronym: "LZ"})
 				}
 			}
@@ -480,7 +496,7 @@ func run() {
 			modsNew = mods2I
 		}
 
-		if modsNew != nil {
+		if len(modsNew) > 0 {
 			tempDiff := difficulty2.NewDifficulty(1, 1, 1, 1)
 			tempDiff.SetMods2(modsNew)
 			modsParsed = tempDiff.Mods
@@ -835,7 +851,7 @@ func run() {
 			}
 		}
 
-		if modsNew != nil {
+		if len(modsNew) > 0 {
 			beatMap.Diff.SetMods2(modsNew)
 		} else {
 			beatMap.Diff.SetMods(modsParsed)
@@ -864,18 +880,7 @@ func run() {
 }
 
 func mainLoopRecord() {
-	loopDone := make(chan struct{})
-	activeLoopMu.Lock()
-	activeLoopDone = loopDone
-	activeLoopMu.Unlock()
-	defer func() {
-		activeLoopMu.Lock()
-		if activeLoopDone == loopDone {
-			activeLoopDone = nil
-		}
-		activeLoopMu.Unlock()
-		close(loopDone)
-	}()
+	defer trackActiveLoop()()
 
 	count := int64(0)
 
@@ -998,18 +1003,7 @@ func disposeState(p states.State) bool {
 }
 
 func mainLoopSS() {
-	loopDone := make(chan struct{})
-	activeLoopMu.Lock()
-	activeLoopDone = loopDone
-	activeLoopMu.Unlock()
-	defer func() {
-		activeLoopMu.Lock()
-		if activeLoopDone == loopDone {
-			activeLoopDone = nil
-		}
-		activeLoopMu.Unlock()
-		close(loopDone)
-	}()
+	defer trackActiveLoop()()
 
 	w, h := int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight())
 
@@ -1048,6 +1042,8 @@ func mainLoopSS() {
 }
 
 func mainLoopNormal() {
+	defer trackActiveLoop()()
+
 	goroutines.CallMain(func() {
 		gcontext.RegisterListener(func(event gcontext.KeyEvent) {
 			if event.Action == gcontext.Press {
@@ -1089,16 +1085,17 @@ func mainLoopNormal() {
 			if disposeStarted.CompareAndSwap(false, true) {
 				p, done := takePlayerForDispose()
 				goroutines.Run(func() {
-					defer playerDisposed.Store(true)
 					if p != nil {
-						defer finishPlayerDispose(done)
-						playerDisposeOK.Store(disposeState(p))
+						ok := disposeState(p)
+						playerDisposeOK.Store(ok)
+						finishPlayerDispose(done)
 					} else if done != nil {
 						select {
 						case <-done:
 						case <-time.After(2 * time.Second):
 						}
 					}
+					playerDisposed.Store(true)
 				})
 			}
 			// Keep RunMain draining callQueue while Player's OS thread exits
@@ -1275,9 +1272,11 @@ func closeHandler(err any, stackTrace []string) {
 		stateStopped = waitPlayerDispose(2 * time.Second)
 	}
 	if !loopStopped || !stateStopped {
-		log.Printf("WARNING: shutdown timed out waiting for background threads (loopStopped=%v, stateStopped=%v)", loopStopped, stateStopped)
+		log.Printf("WARNING: shutdown timed out waiting for background threads (loopStopped=%v, stateStopped=%v); skipping BASS shutdown and leaving resources for process exit", loopStopped, stateStopped)
 	}
-	bass.Close()
+	if shouldReleaseRuntimeResources(loopStopped, stateStopped) {
+		bass.Close()
+	}
 	settings.CloseWatcher()
 	discord.Disconnect()
 	platform.EnableQuickEdit()

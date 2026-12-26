@@ -145,12 +145,15 @@ type Player struct {
 	memTicker *time.Ticker
 	ftGraph   *shape.SteppingGraph
 
-	updateStop  atomic.Bool
-	updateDone  chan struct{}
-	disposeMu   sync.Mutex
-	disposed    bool
-	disposeDone chan struct{}
-	disposeOK   bool
+	updateStop        atomic.Bool
+	updateDone        chan struct{}
+	disposeMu         sync.Mutex
+	disposed          bool
+	disposeDone       chan struct{}
+	disposeDoneClosed bool
+	disposeOK         bool
+	tickerStopDone    bool
+	mediaStopOnce     sync.Once
 }
 
 func NewPlayer(beatMap *beatmap.BeatMap) *Player {
@@ -1274,48 +1277,38 @@ func remainingTime(deadline time.Time, total time.Duration) time.Duration {
 	return rem
 }
 
-// DisposeWithTimeout stops the player update thread, background, and ranking
-// loads, returning true only if all of them exited within timeout (0 waits
-// indefinitely). Concurrent callers receive the same final result once the
-// first disposal finishes.
+// DisposeWithTimeout requests stop and waits up to timeout (0 waits indefinitely)
+// for the player update thread, background loads and ranking loads. Failed
+// attempts do NOT latch failure permanently: later calls re-wait on the same
+// child task handles and return true once all of them have actually exited.
 func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 	if player == nil {
 		return true
 	}
 
 	player.disposeMu.Lock()
-	if player.disposed {
-		waitCh := player.disposeDone
-		player.disposeMu.Unlock()
-		if waitCh != nil {
-			if timeout <= 0 {
-				<-waitCh
-			} else {
-				select {
-				case <-waitCh:
-				case <-time.After(timeout):
-					return false
-				}
-			}
-		}
-		player.disposeMu.Lock()
-		ok := player.disposeOK
-		player.disposeMu.Unlock()
-		return ok
+	if player.disposeDone == nil {
+		player.disposeDone = make(chan struct{})
 	}
+	alreadyOK := player.disposeOK
 	player.disposed = true
-	disposeDone := make(chan struct{})
-	player.disposeDone = disposeDone
 	player.updateStop.Store(true)
+	var ticker *time.Ticker
+	if !player.tickerStopDone {
+		player.tickerStopDone = true
+		ticker = player.memTicker
+	}
 	done := player.updateDone
 	bg := player.background
 	mp := player.musicPlayer
-	ticker := player.memTicker
 	player.disposeMu.Unlock()
-	defer close(disposeDone)
 
 	if ticker != nil {
 		ticker.Stop()
+	}
+
+	if alreadyOK {
+		return true
 	}
 
 	var deadline time.Time
@@ -1345,16 +1338,23 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 
 	rankingStopped := play.WaitPendingLoads(remainingTime(deadline, timeout))
 
-	if stopped {
-		if mp != nil {
-			mp.Stop()
-		}
-		bass.StopLoops()
-	}
-
 	allStopped := stopped && bgStopped && rankingStopped
 	player.disposeMu.Lock()
-	player.disposeOK = allStopped
+	player.disposeOK = player.disposeOK || allStopped
+	ok := player.disposeOK
+	if ok && !player.disposeDoneClosed {
+		close(player.disposeDone)
+		player.disposeDoneClosed = true
+	}
 	player.disposeMu.Unlock()
-	return allStopped
+
+	if ok {
+		player.mediaStopOnce.Do(func() {
+			if mp != nil {
+				mp.Stop()
+			}
+			bass.StopLoops()
+		})
+	}
+	return ok
 }

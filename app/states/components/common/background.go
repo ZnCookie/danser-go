@@ -54,6 +54,8 @@ type Background struct {
 	loadMu     sync.Mutex
 	loadActive int
 	loadZero   chan struct{}
+	cbActive   int
+	cbZero     chan struct{}
 	disposed   bool
 }
 
@@ -114,52 +116,81 @@ func (bg *Background) endLoad() {
 	bg.loadMu.Unlock()
 }
 
+// beginCallback / endCallback track queued main-thread GL upload callbacks so
+// non-main-thread DisposeWithTimeout callers can wait for them to finish.
+func (bg *Background) beginCallback() {
+	bg.loadMu.Lock()
+	if bg.cbActive == 0 {
+		bg.cbZero = make(chan struct{})
+	}
+	bg.cbActive++
+	bg.loadMu.Unlock()
+}
+
+func (bg *Background) endCallback() {
+	bg.loadMu.Lock()
+	if bg.cbActive > 0 {
+		bg.cbActive--
+		if bg.cbActive == 0 && bg.cbZero != nil {
+			close(bg.cbZero)
+			bg.cbZero = nil
+		}
+	}
+	bg.loadMu.Unlock()
+}
+
+func (bg *Background) isDisposed() bool {
+	if bg == nil {
+		return false
+	}
+	bg.loadMu.Lock()
+	d := bg.disposed
+	bg.loadMu.Unlock()
+	return d
+}
+
 func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStoryboards bool) {
+	if bg.isDisposed() {
+		return
+	}
 	seq := bg.bgSeq.Add(1)
 
-	bgLoadFunc := func() {
+	bgLoadFunc := func(tracked bool) {
+		if tracked {
+			defer bg.endLoad()
+		}
+
 		var (
 			image  *texture.Pixmap
 			err    error
 			colors []color2.Color
 		)
 
-		stale := false
-		func() {
-			if !settings.RECORD {
-				defer bg.endLoad()
+		if beatMap.Bg == "" {
+			err = os.ErrNotExist
+		} else {
+			image, err = texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.Bg))
+		}
+
+		if err != nil && loadDefault {
+			image, err = assets.GetPixmap("assets/textures/background-1.png")
+			if err != nil {
+				panic(err)
 			}
+		}
 
-			if beatMap.Bg == "" {
-				err = os.ErrNotExist
-			} else {
-				image, err = texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.Bg))
+		if bg.bgSeq.Load() != seq {
+			if image != nil {
+				image.Dispose()
 			}
-
-			if err != nil && loadDefault {
-				image, err = assets.GetPixmap("assets/textures/background-1.png")
-				if err != nil {
-					panic(err)
-				}
-			}
-
-			if bg.bgSeq.Load() != seq {
-				stale = true
-				if image != nil {
-					image.Dispose()
-					image = nil
-				}
-				return
-			}
-
-			colors = bg.getColors(image)
-		}()
-
-		if stale {
 			return
 		}
 
+		colors = bg.getColors(image)
+		bg.beginCallback()
+
 		goroutines.CallNonBlockMain(func() {
+			defer bg.endCallback()
 			if bg.bgSeq.Load() != seq {
 				if image != nil {
 					image.Dispose()
@@ -184,19 +215,32 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 	}
 
 	if settings.RECORD {
-		bgLoadFunc()
+		bgLoadFunc(false)
 	} else if bg.beginLoad() {
-		goroutines.Run(bgLoadFunc)
+		goroutines.Run(func() {
+			bgLoadFunc(true)
+		})
 	}
 
 	if loadStoryboards {
-		if bg.storyboard != nil {
-			bg.storyboard.Dispose()
-			bg.storyboard = nil
+		sb := storyboard.NewStoryboard(beatMap)
+		bg.loadMu.Lock()
+		if bg.disposed {
+			bg.loadMu.Unlock()
+			if sb != nil {
+				sb.Dispose()
+			}
+			return
 		}
-		bg.storyboard = storyboard.NewStoryboard(beatMap)
+		oldSB := bg.storyboard
+		bg.storyboard = sb
+		bg.loadMu.Unlock()
 
-		if bg.storyboard == nil {
+		if oldSB != nil {
+			oldSB.Dispose()
+		}
+
+		if sb == nil {
 			log.Println("Storyboard not found!")
 		}
 	}
@@ -531,6 +575,7 @@ func (bg *Background) DisposeWithTimeout(timeout time.Duration) bool {
 	bg.loadMu.Lock()
 	bg.disposed = true
 	waitCh := bg.loadZero
+	storyboardRef := bg.storyboard
 	bg.loadMu.Unlock()
 
 	var deadline time.Time
@@ -538,23 +583,49 @@ func (bg *Background) DisposeWithTimeout(timeout time.Duration) bool {
 		deadline = time.Now().Add(timeout)
 	}
 
-	if bg.storyboard != nil {
-		if !bg.storyboard.DisposeWithTimeout(remainingBudget(deadline, timeout)) {
+	if storyboardRef != nil {
+		if !storyboardRef.DisposeWithTimeout(remainingBudget(deadline, timeout)) {
 			allStopped = false
 		}
 	}
 
-	if waitCh == nil {
+	if !waitChannelBudget(waitCh, deadline, timeout) {
+		return false
+	}
+
+	// All background workers have exited, so no new callbacks can be queued.
+	// Off the main thread also wait for queued main-thread GL callbacks to run;
+	// on the main thread never block on our own queue (self-deadlock) — pending
+	// callbacks already saw bgSeq bumped above and will only free their pixmap.
+	if gcontext.IsMainThread() {
 		return allStopped
+	}
+	bg.loadMu.Lock()
+	cbWaitCh := bg.cbZero
+	bg.loadMu.Unlock()
+	if !waitChannelBudget(cbWaitCh, deadline, timeout) {
+		return false
+	}
+
+	return allStopped
+}
+
+func waitChannelBudget(ch chan struct{}, deadline time.Time, timeout time.Duration) bool {
+	if ch == nil {
+		return true
 	}
 	if timeout <= 0 {
-		<-waitCh
-		return allStopped
+		<-ch
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
 	}
 	select {
-	case <-waitCh:
-		return allStopped
-	case <-time.After(remainingBudget(deadline, timeout)):
+	case <-ch:
+		return true
+	case <-time.After(rem):
 		return false
 	}
 }
