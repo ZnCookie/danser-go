@@ -58,6 +58,23 @@ type subControl struct {
 	modifiedMods bool
 }
 
+// candidateReplayMods resolves the mods used for knockout candidate pre-filtering
+// using the same legacy-vs-mods2 fallback as full replay loading.
+func candidateReplayMods(replayD *rplpa.Replay) difficulty.Modifier {
+	mods := difficulty.Modifier(replayD.Mods)
+	if replayD.OsuVersion >= 30000000 {
+		if replayD.ScoreInfo != nil {
+			if modsNew := difficulty.NonNilModInfos(replayD.ScoreInfo.Mods); len(modsNew) > 0 {
+				diff := difficulty.NewDifficulty(1, 1, 1, 1)
+				diff.SetMods2(modsNew)
+				mods = diff.Mods
+			}
+		}
+		mods |= difficulty.Lazer
+	}
+	return mods
+}
+
 func NewSubControl() *subControl {
 	control := new(subControl)
 	return control
@@ -242,24 +259,7 @@ func (controller *ReplayController) getCandidates() (candidates []*rplpa.Replay)
 			return
 		}
 
-		mods := difficulty.Modifier(replayD.Mods)
-		if replayD.OsuVersion >= 30000000 {
-			if replayD.ScoreInfo != nil && len(replayD.ScoreInfo.Mods) > 0 {
-				modsNew := make([]rplpa.ModInfo, 0, len(replayD.ScoreInfo.Mods))
-				for _, mod := range replayD.ScoreInfo.Mods {
-					if mod == nil {
-						continue
-					}
-					modsNew = append(modsNew, *mod)
-				}
-
-				diff := difficulty.NewDifficulty(1, 1, 1, 1)
-				diff.SetMods2(modsNew)
-				mods = diff.Mods
-			}
-
-			mods |= difficulty.Lazer
-		}
+		mods := candidateReplayMods(replayD)
 
 		if !mods.Compatible() {
 			log.Println("Excluding for incompatible mods:", replayD.Username)

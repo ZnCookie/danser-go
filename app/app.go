@@ -131,6 +131,12 @@ func trackActiveLoop() func() {
 	}
 }
 
+// shouldApplyMods2 distinguishes an explicit -mods2 override (including "[]"
+// which clears mods) from replay ScoreInfo.Mods that was absent/all-nil.
+func shouldApplyMods2(mods2Provided bool, modsNew []rplpa.ModInfo) bool {
+	return mods2Provided || len(modsNew) > 0
+}
+
 func shouldReleaseRuntimeResources(loopStopped, stateStopped bool) bool {
 	return loopStopped && stateStopped
 }
@@ -446,6 +452,7 @@ func run() {
 
 		modsParsed := difficulty2.ParseMods(*mods)
 		var modsNew []rplpa.ModInfo = nil
+		mods2Provided := false
 
 		if *replay != "" {
 			bytes, err := ioutil.ReadFile(*replay)
@@ -493,10 +500,11 @@ func run() {
 				panic(i18n.Tf("Failed to parse mods2 list: %s", err))
 			}
 
+			mods2Provided = true
 			modsNew = mods2I
 		}
 
-		if len(modsNew) > 0 {
+		if shouldApplyMods2(mods2Provided, modsNew) {
 			tempDiff := difficulty2.NewDifficulty(1, 1, 1, 1)
 			tempDiff.SetMods2(modsNew)
 			modsParsed = tempDiff.Mods
@@ -851,7 +859,7 @@ func run() {
 			}
 		}
 
-		if len(modsNew) > 0 {
+		if shouldApplyMods2(mods2Provided, modsNew) {
 			beatMap.Diff.SetMods2(modsNew)
 		} else {
 			beatMap.Diff.SetMods(modsParsed)
