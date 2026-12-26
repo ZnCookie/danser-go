@@ -387,6 +387,16 @@ func noBeatmapSpecified(md5, artist, title, difficulty, creator string, id int64
 	return (md5+artist+title+difficulty+creator) == "" && id < 0 && strings.TrimSpace(lazerRealm) == ""
 }
 
+// applyReplayBeatmapOverride applies the beatmap selection from a replay.
+// Lazer replays may carry an empty BeatmapMD5; in that case keep the caller's
+// -md5/-id fallback (e.g. supplied alongside -lazerRealm).
+func applyReplayBeatmapOverride(replayMD5 string, md5 *string, id *int64) {
+	if replayMD5 != "" {
+		*md5 = replayMD5
+		*id = -1
+	}
+}
+
 func run() {
 	defer func() {
 		if err := recover(); err != nil {
@@ -486,8 +496,7 @@ func run() {
 				panic(i18n.T("Replay is missing input data"))
 			}
 
-			*md5 = rp.BeatmapMD5
-			*id = -1
+			applyReplayBeatmapOverride(rp.BeatmapMD5, md5, id)
 			modsParsed = difficulty2.Modifier(rp.Mods)
 
 			if rp.ScoreInfo != nil && rp.ScoreInfo.Mods != nil && len(rp.ScoreInfo.Mods) > 0 {
