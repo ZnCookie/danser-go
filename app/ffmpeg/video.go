@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +16,6 @@ import (
 	"github.com/go-gl/gl/v3.3-core/gl"
 
 	"github.com/wieku/danser-go/app/settings"
-	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/frame"
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/graphics/effects"
@@ -147,16 +145,21 @@ func startVideo(fps, _w, _h int) {
 		panic(err)
 	}
 
-	inputName := "-"
+	encOptions, err := settings.Recording.GetEncoderOptions().GenerateFFmpegArgs()
+	if err != nil {
+		panic(fmt.Sprintf("encoder \"%s\": %s", encoder, err))
+	}
 
-	if runtime.GOOS != "windows" {
-		pipe, err := files.NewNamedPipe(tempDir, "")
-		if err != nil {
-			panic(err)
-		}
+	procMu.Lock()
 
-		inputName = pipe.Path()
-		videoPipe = pipe
+	inputName, aborted, err := prepareInputPipeLocked(tempDir, &videoPipe)
+	if aborted {
+		procMu.Unlock()
+		return
+	}
+	if err != nil {
+		procMu.Unlock()
+		panic(err)
 	}
 
 	options := []string{
@@ -199,10 +202,7 @@ func startVideo(fps, _w, _h int) {
 		options = append(options, "-pix_fmt", outputFormat)
 	}
 
-	encOptions, err := settings.Recording.GetEncoderOptions().GenerateFFmpegArgs()
-	if err != nil {
-		panic(fmt.Sprintf("encoder \"%s\": %s", encoder, err))
-	} else if encOptions != nil {
+	if encOptions != nil {
 		options = append(options, encOptions...)
 	}
 
@@ -210,26 +210,29 @@ func startVideo(fps, _w, _h int) {
 
 	log.Println("Running ffmpeg with options:", options)
 
-	procMu.Lock()
 	cmdVideo, err = platform.PrepareFFMpeg("ffmpeg", options...)
-	if err != nil {
+	if err != nil || cmdVideo == nil {
+		vp, vc := detachVideoLocked()
 		procMu.Unlock()
-		panic(err)
-	}
-
-	if runtime.GOOS == "windows" {
-		videoPipe, err = cmdVideo.StdinPipe()
+		cleanupFFmpegStart(vp, vc)
 		if err != nil {
-			cmdVideo = nil
-			procMu.Unlock()
 			panic(err)
 		}
+		panic("ffmpeg's video process could not be prepared")
+	}
+
+	if err = attachInputPipeLocked(cmdVideo, &videoPipe); err != nil {
+		vp, vc := detachVideoLocked()
+		procMu.Unlock()
+		cleanupFFmpegStart(vp, vc)
+		panic(err)
 	}
 
 	rFile, oFile, err := os.Pipe()
 	if err != nil {
-		cmdVideo = nil
+		vp, vc := detachVideoLocked()
 		procMu.Unlock()
+		cleanupFFmpegStart(vp, vc)
 		panic(err)
 	}
 
@@ -246,11 +249,25 @@ func startVideo(fps, _w, _h int) {
 
 	err = cmdVideo.Start()
 	if err != nil {
-		cmdVideo = nil
+		vp, vc := detachVideoLocked()
 		procMu.Unlock()
+		_ = rFile.Close()
+		_ = oFile.Close()
+		cleanupFFmpegStart(vp, vc)
 		panic(fmt.Sprintf("ffmpeg's video process failed to start! Please check if video parameters are entered correctly or video codec is supported by provided container. Error: %s", err))
 	}
+
 	vp := videoPipe
+	if vp == nil {
+		// Defensive: never hand a nil writer to the video goroutine.
+		_, vc := detachVideoLocked()
+		procMu.Unlock()
+		_ = rFile.Close()
+		_ = oFile.Close()
+		cleanupFFmpegStart(nil, vc)
+		panic("ffmpeg's video pipe was not created")
+	}
+
 	procMu.Unlock()
 
 	freePBOPool = make(chan *PBO, MaxVideoBuffers)
@@ -309,12 +326,21 @@ func startVideo(fps, _w, _h int) {
 		videoErrorWait.Done()
 	})
 
-	endSyncVideo = &sync.WaitGroup{}
-	endSyncVideo.Add(1)
+	queue := videoWriteQueue
+
+	wg := &sync.WaitGroup{}
+	endSyncVideo = wg
+	wg.Add(1)
 
 	goroutines.RunOS(func() {
-		for pbo := range videoWriteQueue {
+		defer wg.Done()
+
+		for pbo := range queue {
 			if _, err2 := vp.Write(pbo.data); err2 != nil {
+				if isFFmpegAborted() {
+					return
+				}
+
 				errorMsg := err2.Error()
 
 				videoErrorWait.Wait()
@@ -328,25 +354,34 @@ func startVideo(fps, _w, _h int) {
 
 			freePBOPool <- pbo
 		}
-
-		endSyncVideo.Done()
 	})
 }
 
 func stopVideo() {
 	log.Println("Waiting for video to finish writing...")
 
+	if videoWriteQueue == nil || endSyncVideo == nil {
+		log.Println("Video writer was not started, skipping video stop.")
+		return
+	}
+
 	checkData(true, true)
 
-	close(videoWriteQueue)
-
-	endSyncVideo.Wait()
+	procMu.Lock()
+	q, wg := videoWriteQueue, endSyncVideo
+	if q != nil && wg != nil {
+		close(q)
+		videoWriteQueue = nil
+	}
+	procMu.Unlock()
+	if wg != nil {
+		wg.Wait()
+	}
 
 	log.Println("Finished! Stopping video pipe...")
 
 	procMu.Lock()
-	vp, vc := videoPipe, cmdVideo
-	videoPipe, cmdVideo = nil, nil
+	vp, vc := detachVideoLocked()
 	procMu.Unlock()
 
 	if vp != nil {
