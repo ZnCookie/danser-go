@@ -48,34 +48,38 @@ func NewTrack(path string) *TrackBass {
 
 	flags := C.BASS_STREAM_DECODE | C.BASS_STREAM_PRESCAN //| C.BASS_ASYNCFILE
 
-	if runtime.GOOS == "windows" {
-		wFile := utf16.Encode([]rune(path))
-		wFile = append(wFile, 0) // NULL terminated string
+	if !withInitRLock(func() {
+		if runtime.GOOS == "windows" {
+			wFile := utf16.Encode([]rune(path))
+			wFile = append(wFile, 0) // NULL terminated string
 
-		player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(&wFile[0]), 0, 0, C.DWORD(flags|C.BASS_UNICODE))
-	} else {
-		// For the time being, only Linux will use ASYNC flag as it recently got bugged on Windows
-		flags |= C.BASS_ASYNCFILE
+			player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(&wFile[0]), 0, 0, C.DWORD(flags|C.BASS_UNICODE))
+		} else {
+			// For the time being, only Linux will use ASYNC flag as it recently got bugged on Windows
+			flags |= C.BASS_ASYNCFILE
 
-		player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(C.CString(path)), 0, 0, C.DWORD(flags))
-	}
+			player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(C.CString(path)), 0, 0, C.DWORD(flags))
+		}
 
-	if player.channel == 0 {
+		if player.channel == 0 {
+			return
+		}
+
+		player.channel = C.BASS_FX_TempoCreate(player.channel, C.BASS_FX_FREESOURCE|C.BASS_STREAM_DECODE)
+
+		setupFXChannel(player.channel)
+
+		var freq C.float
+
+		C.BASS_ChannelGetAttribute(player.channel, C.BASS_ATTRIB_FREQ, &freq)
+
+		player.baseFrequency = float64(freq)
+
+		if player.baseFrequency <= 0 {
+			player.baseFrequency = float64(sampleRate)
+		}
+	}) || player.channel == 0 {
 		return nil
-	}
-
-	player.channel = C.BASS_FX_TempoCreate(player.channel, C.BASS_FX_FREESOURCE|C.BASS_STREAM_DECODE)
-
-	setupFXChannel(player.channel)
-
-	var freq C.float
-
-	C.BASS_ChannelGetAttribute(player.channel, C.BASS_ATTRIB_FREQ, &freq)
-
-	player.baseFrequency = float64(freq)
-
-	if player.baseFrequency <= 0 {
-		player.baseFrequency = float64(sampleRate)
 	}
 
 	return player
@@ -89,7 +93,9 @@ func setupFXChannel(channel C.HSTREAM) {
 }
 
 func (track *TrackBass) AddSilence(seconds float64) {
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TAIL, C.float(seconds))
+	withInitRLock(func() {
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TAIL, C.float(seconds))
+	})
 }
 
 func (track *TrackBass) Play() {

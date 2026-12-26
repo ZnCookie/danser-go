@@ -15,13 +15,23 @@ func TestCloseBeforeInitAndDoubleClose(t *testing.T) {
 	ProcessMixer(nil)
 }
 
-func TestSetLoopIgnoresZeroChannel(t *testing.T) {
+func TestSampleControlsIgnoreNilAndZeroChannel(t *testing.T) {
 	loopMu.Lock()
 	clear(loopingStreams)
 	loopMu.Unlock()
 
-	setLoop(nil)
-	setLoop(&SampleChannel{source: 1, channel: 0})
+	SetRate(nil, 44100)
+	SetRate(&SampleChannel{source: 1, channel: 0}, 44100)
+	PauseSample(nil)
+	PauseSample(&SampleChannel{source: 1, channel: 0})
+	PlaySample(nil)
+	PlaySample(&SampleChannel{source: 1, channel: 0})
+	StopSample(nil)
+	StopSample(&SampleChannel{source: 1, channel: 0})
+
+	zeroSample := &Sample{}
+	zeroSample.PlayLoop()
+	zeroSample.PlayRVPosLoop(1, 0)
 
 	loopMu.Lock()
 	n := len(loopingStreams)
@@ -42,18 +52,30 @@ func TestOffscreenInitCloseConcurrentAndLoopClear(t *testing.T) {
 		t.Fatalf("offscreen sampleRate = %d, want 48000", sampleRate)
 	}
 
-	// Verify loopingStreams is cleared on Close.
-	loopMu.Lock()
-	loopingStreams[&SampleChannel{source: 1, channel: 12345}] = 1
-	loopMu.Unlock()
+	sample := NewSampleData(nil)
+	ch := sample.PlayLoop()
+	if ch == nil || ch.channel == 0 {
+		t.Fatalf("PlayLoop returned empty channel: %+v", ch)
+	}
 
 	var wg sync.WaitGroup
 	buf := make([]byte, 256)
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		for range 50 {
 			ProcessMixer(buf)
+			_ = sample.GetLength()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			SetRate(ch, 48000)
+			PauseSample(ch)
+			PlaySample(ch)
+			_ = NewSampleData(nil)
+			_ = NewTrack("")
 		}
 	}()
 	go func() {

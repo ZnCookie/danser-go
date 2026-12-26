@@ -14,7 +14,6 @@ import (
 	"log"
 	"runtime"
 	"sync"
-	"sync/atomic"
 
 	"github.com/wieku/danser-go/app/settings"
 )
@@ -22,12 +21,8 @@ import (
 var (
 	bassMu      sync.RWMutex
 	initialized bool
-	masterMixer atomic.Uint32
+	masterMixer C.HSTREAM
 )
-
-func getMasterMixer() C.HSTREAM {
-	return C.HSTREAM(masterMixer.Load())
-}
 
 // withMixerRLock invokes fn with the active master mixer while holding bassMu
 // read-locked so Close() cannot invoke BASS_Free concurrently. Callers must
@@ -35,14 +30,10 @@ func getMasterMixer() C.HSTREAM {
 func withMixerRLock(fn func(mixer C.HSTREAM)) bool {
 	bassMu.RLock()
 	defer bassMu.RUnlock()
-	if !initialized {
+	if !initialized || masterMixer == 0 {
 		return false
 	}
-	mixer := C.HSTREAM(masterMixer.Load())
-	if mixer == 0 {
-		return false
-	}
-	fn(mixer)
+	fn(masterMixer)
 	return true
 }
 
@@ -64,6 +55,10 @@ var sampleRate = 44100
 func Init(offscreen bool) {
 	bassMu.Lock()
 	defer bassMu.Unlock()
+
+	if initialized {
+		panic("Failed to run BASS, error id: 14, message: BASS_ERROR_ALREADY")
+	}
 
 	log.Println("Initializing BASS...")
 
@@ -104,15 +99,15 @@ func Init(offscreen bool) {
 	deviceId := -1 //default audio device
 	mixerFlags := C.BASS_MIXER_NONSTOP
 
+	targetRate := 44100
 	if offscreen {
-		sampleRate = 48000
+		targetRate = 48000
 		deviceId = 0 //If we're rendering, we don't want BASS to be tied to specific device, especially in headless system
 		mixerFlags |= C.BASS_SAMPLE_FLOAT | C.BASS_STREAM_DECODE
-	} else {
-		sampleRate = 44100
 	}
 
-	if C.BASS_Init(C.int(deviceId), C.DWORD(sampleRate), C.DWORD(0), nil, nil) != 0 {
+	if C.BASS_Init(C.int(deviceId), C.DWORD(targetRate), C.DWORD(0), nil, nil) != 0 {
+		sampleRate = targetRate
 		log.Println("BASS Initialized!")
 		log.Println("BASS Version:       ", parseVersion(int(C.BASS_GetVersion())))
 		log.Println("BASS FX Version:    ", parseVersion(int(C.BASS_FX_GetVersion())))
@@ -132,7 +127,7 @@ func Init(offscreen bool) {
 			C.BASS_ChannelPlay(mixer, 0)
 		}
 
-		masterMixer.Store(uint32(mixer))
+		masterMixer = mixer
 		initialized = true
 	} else {
 		err := GetError()
@@ -149,7 +144,7 @@ func Close() {
 		return
 	}
 	initialized = false
-	masterMixer.Store(0)
+	masterMixer = 0
 
 	// Lock ordering: always bassMu -> loopMu.
 	loopMu.Lock()

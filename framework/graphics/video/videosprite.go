@@ -7,6 +7,7 @@ import (
 	"github.com/wieku/danser-go/framework/graphics/texture"
 	"github.com/wieku/danser-go/framework/math/vector"
 	"sync"
+	"time"
 )
 
 type Video struct {
@@ -105,7 +106,11 @@ func (video *Video) Draw(time float64, batch *batch.QuadBatch) {
 }
 
 func (video *Video) Dispose() {
+	video.DisposeWithTimeout(0)
+}
+
+func (video *Video) DisposeWithTimeout(timeout time.Duration) {
 	if video != nil && video.decoder != nil {
-		video.decoder.Dispose()
+		video.decoder.DisposeWithTimeout(timeout)
 	}
 }
