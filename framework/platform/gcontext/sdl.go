@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Zyko0/go-sdl3/sdl"
 
@@ -29,7 +30,8 @@ type OptionalProps struct {
 
 var (
 	sdlWindow      *sdl.Window
-	sdlShouldClose bool
+	sdlLoaded      atomic.Bool
+	sdlShouldClose atomic.Bool
 	offscreenCtx   bool
 	hovered        bool
 	keyMap         = make(map[sdl.Keycode]bool)
@@ -46,6 +48,7 @@ func Initialize(offscreen bool) error {
 	if err := sdl.LoadLibrary(libPath); err != nil {
 		return fmt.Errorf("sdl: couldn't load library: %w", err)
 	}
+	sdlLoaded.Store(true)
 
 	_ = sdl.SetHint(sdl.HINT_MOUSE_FOCUS_CLICKTHROUGH, "1")
 
@@ -338,11 +341,11 @@ func Restore() {
 }
 
 func ShouldClose() bool {
-	return sdlShouldClose
+	return sdlShouldClose.Load()
 }
 
 func SetShouldClose(shouldClose bool) {
-	sdlShouldClose = shouldClose
+	sdlShouldClose.Store(shouldClose)
 }
 
 func SetTitle(title string) {
@@ -535,5 +538,8 @@ func AddToClipboard(text string) {
 }
 
 func IsMainThread() bool {
+	if !sdlLoaded.Load() {
+		return false
+	}
 	return sdl.IsMainThread()
 }

@@ -151,3 +151,25 @@ func TestSelectStandardMode(t *testing.T) {
 		}
 	})
 }
+
+func TestIsMainThreadBeforeInitDoesNotPanic(t *testing.T) {
+	origLoaded := sdlLoaded.Swap(false)
+	origClose := ShouldClose()
+	t.Cleanup(func() {
+		sdlLoaded.Store(origLoaded)
+		SetShouldClose(origClose)
+	})
+
+	if IsMainThread() {
+		t.Fatal("IsMainThread() = true before SDL library load, want false")
+	}
+
+	SetShouldClose(true)
+	if !ShouldClose() {
+		t.Fatal("ShouldClose() = false after SetShouldClose(true)")
+	}
+	SetShouldClose(false)
+	if ShouldClose() {
+		t.Fatal("ShouldClose() = true after SetShouldClose(false)")
+	}
+}

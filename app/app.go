@@ -61,12 +61,13 @@ const (
 )
 
 var (
-	playerMu       sync.Mutex
-	player         states.State
-	appClosing     atomic.Bool
-	closeHandlerMu sync.Mutex
-	activeLoopMu   sync.Mutex
-	activeLoopDone chan struct{}
+	playerMu          sync.Mutex
+	player            states.State
+	playerDisposeDone chan struct{}
+	appClosing        atomic.Bool
+	closeHandlerMu    sync.Mutex
+	activeLoopMu      sync.Mutex
+	activeLoopDone    chan struct{}
 )
 
 func setPlayer(p states.State) {
@@ -82,12 +83,44 @@ func getPlayer() states.State {
 	return p
 }
 
-func takePlayer() states.State {
+func takePlayerForDispose() (states.State, chan struct{}) {
 	playerMu.Lock()
 	p := player
 	player = nil
+	var done chan struct{}
+	if p != nil {
+		done = make(chan struct{})
+		playerDisposeDone = done
+	} else {
+		done = playerDisposeDone
+	}
 	playerMu.Unlock()
-	return p
+	return p, done
+}
+
+func finishPlayerDispose(done chan struct{}) {
+	if done == nil {
+		return
+	}
+	close(done)
+	playerMu.Lock()
+	if playerDisposeDone == done {
+		playerDisposeDone = nil
+	}
+	playerMu.Unlock()
+}
+
+func waitPlayerDispose(timeout time.Duration) {
+	playerMu.Lock()
+	done := playerDisposeDone
+	playerMu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
 }
 
 var scheduleScreenshot = false
@@ -927,11 +960,18 @@ func mainLoopRecord() {
 		}
 	}
 
-	goroutines.CallMain(func() {
-		ffmpeg.StopFFmpeg()
-	})
+	if appClosing.Load() {
+		ffmpeg.AbortFFmpeg()
+	} else {
+		goroutines.CallMain(func() {
+			ffmpeg.StopFFmpeg()
+		})
+	}
 
-	disposeState(takePlayer())
+	if p, done := takePlayerForDispose(); p != nil {
+		defer finishPlayerDispose(done)
+		disposeState(p)
+	}
 }
 
 func disposeState(p states.State) {
@@ -989,7 +1029,10 @@ func mainLoopSS() {
 		}
 	}
 
-	disposeState(takePlayer())
+	if p, done := takePlayerForDispose(); p != nil {
+		defer finishPlayerDispose(done)
+		disposeState(p)
+	}
 }
 
 func mainLoopNormal() {
@@ -1030,12 +1073,20 @@ func mainLoopNormal() {
 	goroutines.RunMainLoop(func() bool {
 		return !playerDisposed.Load()
 	}, func() {
-		if gcontext.ShouldClose() {
+		if gcontext.ShouldClose() || appClosing.Load() {
 			if disposeStarted.CompareAndSwap(false, true) {
-				p := takePlayer()
+				p, done := takePlayerForDispose()
 				goroutines.Run(func() {
 					defer playerDisposed.Store(true)
-					disposeState(p)
+					if p != nil {
+						defer finishPlayerDispose(done)
+						disposeState(p)
+					} else if done != nil {
+						select {
+						case <-done:
+						case <-time.After(2 * time.Second):
+						}
+					}
 				})
 			}
 			// Keep RunMain draining callQueue while Player's OS thread exits
@@ -1181,27 +1232,30 @@ func Run() {
 
 func closeHandler(err any, stackTrace []string) {
 	appClosing.Store(true)
+	gcontext.SetShouldClose(true)
 	closeHandlerMu.Lock()
 	defer closeHandlerMu.Unlock()
 
-	if !gcontext.IsMainThread() {
-		activeLoopMu.Lock()
-		loopDone := activeLoopDone
-		activeLoopMu.Unlock()
-		if loopDone != nil {
-			select {
-			case <-loopDone:
-			case <-time.After(2 * time.Second):
-			}
+	activeLoopMu.Lock()
+	loopDone := activeLoopDone
+	activeLoopMu.Unlock()
+	if loopDone != nil && !gcontext.IsMainThread() {
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
 		}
 	}
+	if err != nil {
+		ffmpeg.AbortFFmpeg()
+	}
 
-	if p := takePlayer(); p != nil {
-		if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) }); ok {
-			dt.DisposeWithTimeout(2 * time.Second)
-		} else {
-			p.Dispose()
-		}
+	if p, done := takePlayerForDispose(); p != nil {
+		func() {
+			defer finishPlayerDispose(done)
+			disposeState(p)
+		}()
+	} else {
+		waitPlayerDispose(2 * time.Second)
 	}
 	bass.Close()
 	settings.CloseWatcher()

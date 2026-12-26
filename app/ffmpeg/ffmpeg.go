@@ -6,13 +6,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/platform"
 )
 
-var output string
+var (
+	output string
+	procMu sync.Mutex
+)
 
 // check used encoders exist
 func preCheck() {
@@ -98,6 +102,31 @@ func StopFFmpeg() {
 	log.Println("Ffmpeg finished.")
 
 	combine()
+}
+
+// AbortFFmpeg terminates any running video/audio ffmpeg processes without
+// waiting on writer WaitGroups or muxing incomplete output. Used on crash or
+// early shutdown to avoid deadlocking when a writer goroutine panics.
+func AbortFFmpeg() {
+	procMu.Lock()
+	vc, vp := cmdVideo, videoPipe
+	ac, ap := cmdAudio, audioPipe
+	cmdVideo, videoPipe = nil, nil
+	cmdAudio, audioPipe = nil, nil
+	procMu.Unlock()
+
+	if vp != nil {
+		_ = vp.Close()
+	}
+	if vc != nil && vc.Process != nil {
+		_ = vc.Process.Kill()
+	}
+	if ap != nil {
+		_ = ap.Close()
+	}
+	if ac != nil && ac.Process != nil {
+		_ = ac.Process.Kill()
+	}
 }
 
 func combine() {
