@@ -82,6 +82,9 @@ func endCallbackLoad() {
 	rankingLoadMu.Unlock()
 }
 
+// isMainThreadFn reports whether caller is on main thread (seam for tests).
+var isMainThreadFn = gcontext.IsMainThread
+
 // WaitPendingLoads waits for in-flight asynchronous ranking loads to finish,
 // bounded by timeout (0 waits indefinitely), including queued main-thread
 // texture uploads (skipped on the main thread itself to avoid self-deadlock).
@@ -115,7 +118,7 @@ func WaitPendingLoads(timeout time.Duration) bool {
 	}
 
 	// Worker loads have finished, so no more callbacks can be queued.
-	if gcontext.IsMainThread() {
+	if isMainThreadFn() {
 		return true
 	}
 	rankingLoadMu.Lock()

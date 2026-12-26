@@ -62,3 +62,25 @@ func TestRankingTracksMainThreadCallbackLoads(t *testing.T) {
 	}
 	<-doneEnding
 }
+
+func TestRankingMainThreadSkipsCallbackWaitWithoutSelfDeadlock(t *testing.T) {
+	origMain := isMainThreadFn
+	t.Cleanup(func() { isMainThreadFn = origMain })
+
+	beginCallbackLoad()
+	t.Cleanup(func() { endCallbackLoad() })
+
+	isMainThreadFn = func() bool { return true }
+	start := time.Now()
+	if ok := WaitPendingLoads(20 * time.Millisecond); !ok {
+		t.Fatal("main-thread WaitPendingLoads should not fail waiting on own queued callbacks")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatal("main-thread WaitPendingLoads took too long")
+	}
+
+	isMainThreadFn = func() bool { return false }
+	if ok := WaitPendingLoads(20 * time.Millisecond); ok {
+		t.Fatal("non-main-thread WaitPendingLoads ignored pending callback")
+	}
+}

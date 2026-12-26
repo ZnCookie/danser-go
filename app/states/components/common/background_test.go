@@ -90,3 +90,27 @@ func TestBackgroundTracksMainThreadCallbacksAndRejectsPostDisposeLoads(t *testin
 		t.Fatalf("post-dispose SetBeatmap started work: sb=%v loadActive=%d cbActive=%d", bg.storyboard, bg.loadActive, bg.cbActive)
 	}
 }
+
+func TestBackgroundMainThreadSkipsCallbackWaitWithoutSelfDeadlock(t *testing.T) {
+	origMain := isMainThreadFn
+	t.Cleanup(func() { isMainThreadFn = origMain })
+
+	bg := &Background{}
+	bg.beginCallback()
+	t.Cleanup(func() { bg.endCallback() })
+
+	isMainThreadFn = func() bool { return true }
+	start := time.Now()
+	if ok := bg.DisposeWithTimeout(20 * time.Millisecond); !ok {
+		t.Fatal("main-thread DisposeWithTimeout should not block/fail waiting on own queued callbacks")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatal("main-thread DisposeWithTimeout took too long")
+	}
+
+	// Off the main thread with the same pending callback it reports false on timeout.
+	isMainThreadFn = func() bool { return false }
+	if ok := bg.DisposeWithTimeout(20 * time.Millisecond); ok {
+		t.Fatal("non-main-thread DisposeWithTimeout ignored pending callback")
+	}
+}
