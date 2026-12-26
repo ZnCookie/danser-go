@@ -597,7 +597,7 @@ func (bg *Background) DisposeWithTimeout(timeout time.Duration) bool {
 	// Off the main thread also wait for queued main-thread GL callbacks to run;
 	// on the main thread never block on our own queue (self-deadlock) — pending
 	// callbacks already saw bgSeq bumped above and will only free their pixmap.
-	if gcontext.IsMainThread() {
+	if isMainThreadFn() {
 		return allStopped
 	}
 	bg.loadMu.Lock()
@@ -609,6 +609,9 @@ func (bg *Background) DisposeWithTimeout(timeout time.Duration) bool {
 
 	return allStopped
 }
+
+// isMainThreadFn reports whether caller is on main thread (seam for tests).
+var isMainThreadFn = gcontext.IsMainThread
 
 func waitChannelBudget(ch chan struct{}, deadline time.Time, timeout time.Duration) bool {
 	if ch == nil {
