@@ -3,6 +3,7 @@ package lazer
 import (
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,7 +35,7 @@ func isWindowsReservedName(seg string) bool {
 	stem, _, _ := strings.Cut(seg, ".")
 	stem = strings.ToUpper(strings.TrimRight(stem, " "))
 	switch stem {
-	case "CON", "PRN", "AUX", "NUL",
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
 		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
 		return true
@@ -123,10 +124,17 @@ func (s *Store) resolveUsage(row realm.Row, statFiles bool) (FileRef, error) {
 	if _, err := SafeFileName(name); err != nil {
 		return FileRef{}, err
 	}
-	fileRef, err := row.Link("File")
+	fileVal, err := row.Get("File")
 	if err != nil {
-		// Filename without a File link is not usable.
+		return FileRef{}, err
+	}
+	if fileVal.IsNull() {
+		// Legal null File link: Filename without a linked blob is not usable.
 		return FileRef{Filename: name}, nil
+	}
+	fileRef, ok := fileVal.Link()
+	if !ok {
+		return FileRef{}, fmt.Errorf("usage %q: File value is not a link", name)
 	}
 	fileRow, err := s.row("class_File", fileRef)
 	if err != nil {
@@ -167,10 +175,15 @@ func (s *Store) usageListWithStat(row realm.Row, col string, statFiles bool) ([]
 		}
 		usageRow, err := s.row("class_RealmNamedFileUsage", idx)
 		if err != nil {
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
 			continue
 		}
 		fr, err := s.resolveUsage(usageRow, statFiles)
-		if err != nil || fr.Path == "" {
+		if err != nil {
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
+			continue
+		}
+		if fr.Path == "" {
 			continue
 		}
 		refs = append(refs, fr)
@@ -194,10 +207,12 @@ func (s *Store) usageListFiltered(row realm.Row, col string, neededNames, needed
 		}
 		usageRow, err := s.row("class_RealmNamedFileUsage", idx)
 		if err != nil {
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
 			continue
 		}
 		name, err := usageRow.String("Filename")
 		if err != nil {
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
 			continue
 		}
 		_, nameWanted := neededNames[strings.ToLower(normalizeRelPath(name))]
@@ -208,16 +223,28 @@ func (s *Store) usageListFiltered(row realm.Row, col string, neededNames, needed
 		if _, err := SafeFileName(name); err != nil {
 			continue
 		}
-		fileRef, err := usageRow.Link("File")
+		fileVal, err := usageRow.Get("File")
 		if err != nil {
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
+			continue
+		}
+		if fileVal.IsNull() {
+			continue
+		}
+		fileRef, ok := fileVal.Link()
+		if !ok {
+			err := fmt.Errorf("File value for %q is not a link", name)
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
 			continue
 		}
 		fileRow, err := s.row("class_File", fileRef)
 		if err != nil {
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
 			continue
 		}
 		hash, err := fileRow.String("Hash")
 		if err != nil {
+			log.Printf("WARNING: lazer: skipping unreadable file usage: %v", err)
 			continue
 		}
 		lowerHash := strings.ToLower(hash)

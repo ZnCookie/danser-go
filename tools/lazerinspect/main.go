@@ -5,6 +5,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,9 +22,17 @@ func main() {
 	flag.Parse()
 
 	if err := run(*realmPath, *filesDir, *samples, *osrPath, *includeDeleted); err != nil {
-		fmt.Fprintf(os.Stderr, "lazerinspect: %v\n", err)
+		writeMainError(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func writeMainError(w io.Writer, err error) {
+	fmt.Fprintf(w, "lazerinspect: %q\n", err.Error())
+}
+
+func writeRealmHeader(w io.Writer, realmPath string, version uint8, filesDir string) {
+	fmt.Fprintf(w, "Realm: %q (v%d), files: %q\n", realmPath, version, filesDir)
 }
 
 func run(realmPath, filesDir string, samples int, osrPath string, includeDeleted bool) (err error) {
@@ -42,7 +51,7 @@ func run(realmPath, filesDir string, samples int, osrPath string, includeDeleted
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Realm: %s (v%d), files: %s\n", store.RealmPath, store.Realm().Version, store.FilesDir)
+	writeRealmHeader(os.Stdout, store.RealmPath, store.Realm().Version, store.FilesDir)
 	fmt.Printf("Parse time: %v\n", store.ParseDuration())
 	fmt.Println()
 

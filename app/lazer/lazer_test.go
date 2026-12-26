@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -671,6 +672,11 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 	if err != nil || foundSet == nil || foundSet.ID != synthUUIDHex("set-osu") || len(foundSet.Files) != 2 || !foundSet.Files[0].Exists {
 		t.Fatalf("FindBeatmapSet by ID: %+v err=%v", foundSet, err)
 	}
+	h32 := synthUUIDHex("set-osu")
+	hyphenID := strings.ToUpper(h32[:8] + "-" + h32[8:12] + "-" + h32[12:16] + "-" + h32[16:20] + "-" + h32[20:])
+	if byHyphen, err := store.FindBeatmapSet(hyphenID, ""); err != nil || byHyphen == nil || byHyphen.ID != h32 {
+		t.Fatalf("FindBeatmapSet by hyphenated UUID %q: got %+v err=%v", hyphenID, byHyphen, err)
+	}
 	foundByHash, err := store.FindBeatmapSet("", strings.ToUpper(sha256HexOf("set-taiko")))
 	if err != nil || foundByHash == nil || foundByHash.ID != synthUUIDHex("set-taiko") || len(foundByHash.Files) != 1 || !foundByHash.Files[0].Exists {
 		t.Fatalf("FindBeatmapSet by Hash: %+v err=%v", foundByHash, err)
@@ -966,5 +972,124 @@ func TestLoadBeatmapSummaryRejectsSymlinkOSU(t *testing.T) {
 	}
 	if _, err := LoadBeatmapSummary(t.TempDir(), bm); err == nil {
 		t.Fatal("expected LoadBeatmapSummary to reject symlinked .osu")
+	}
+}
+
+func TestScoresLegacyOnlineIDAndCorruptUsageWarning(t *testing.T) {
+	filesDir := t.TempDir()
+	osrFile := makeSourceFile(t, filesDir, "attached.osr", "local replay bytes")
+
+	b := newSyntheticRealmBuilder()
+	b.addTable("class_Ruleset", 1, []synthCol{
+		{name: "ShortName", typ: realm.TypeString, leafRef: b.stringRefs([]string{"osu"})},
+	})
+	b.addTable("class_File", 1, []synthCol{
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{osrFile.Hash})},
+	})
+	// Usage row 0: valid link to File key 0. Row 1: null File link.
+	// Row 2: non-null dangling link key 999999 -> decode/resolve error.
+	b.addTable("class_RealmNamedFileUsage", 3, []synthCol{
+		{name: "Filename", typ: realm.TypeString, leafRef: b.stringRefs([]string{"attached.osr", "null.osr", "dangling.osu"})},
+		{name: "File", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(32, []uint64{1, 0, 1000000})},
+	})
+	// Separate table with a non-link File column to verify resolveUsage type check.
+	b.addTable("class_TestBadFileLink", 1, []synthCol{
+		{name: "Filename", typ: realm.TypeString, leafRef: b.stringRefs([]string{"wrongtype.osu"})},
+		{name: "File", typ: realm.TypeString, leafRef: b.stringRefs([]string{"not-a-link"})},
+	})
+
+	emptyFiles := b.bits(16, []uint64{})
+	attachedFiles := b.bits(16, []uint64{0})
+	mixedFiles := b.bits(16, []uint64{0, 1, 2})
+	scoreFiles := b.bits(32, []uint64{emptyFiles, attachedFiles, emptyFiles, emptyFiles, mixedFiles})
+
+	b.addTable("class_Score", 5, []synthCol{
+		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"sc-0", "sc-1", "sc-2", "sc-3", "sc-4"})},
+		{name: "BeatmapHash", typ: realm.TypeString, leafRef: b.stringRefs([]string{"", "", "", "", ""})},
+		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{"", "", "", "", ""})},
+		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{0, 0, 555, 0, 0})},
+		{name: "LegacyOnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{777, 888, 0, 0, 999})},
+		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 0, 0, 0, 0})},
+		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1, 1, 1, 1})},
+		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: scoreFiles},
+	})
+
+	store := openSyntheticStore(t, filesDir, b)
+
+	// Capture warnings emitted while resolving corrupt usages.
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	})
+
+	scores, err := store.OsuScoresWithOptions(false, false)
+	if err != nil {
+		t.Fatalf("OsuScoresWithOptions: %v", err)
+	}
+	if len(scores) != 5 {
+		t.Fatalf("got %d scores, want 5", len(scores))
+	}
+	if scores[0].LegacyOnlineID != 777 || !scores[0].HasOnlineReplay {
+		t.Errorf("score 0 LegacyOnlineID=%d HasOnlineReplay=%v, want 777/true", scores[0].LegacyOnlineID, scores[0].HasOnlineReplay)
+	}
+	if scores[1].LegacyOnlineID != 888 || scores[1].HasOnlineReplay || !scores[1].Replay.Exists {
+		t.Errorf("score 1 (local replay attached) HasOnlineReplay=%v Exists=%v, want false/true", scores[1].HasOnlineReplay, scores[1].Replay.Exists)
+	}
+	if scores[2].OnlineID != 555 || !scores[2].HasOnlineReplay {
+		t.Errorf("score 2 OnlineID=%d HasOnlineReplay=%v, want 555/true", scores[2].OnlineID, scores[2].HasOnlineReplay)
+	}
+	if scores[3].HasOnlineReplay {
+		t.Errorf("score 3 with no online IDs must not have HasOnlineReplay=true")
+	}
+	// Score 4 references valid usage 0 plus null usage 1 plus corrupt dangling usage 2.
+	// It should still resolve usage 0 (.osr exists) and emit warnings for the bad one.
+	if !scores[4].Replay.Exists {
+		t.Errorf("score 4 should still resolve valid replay among bad usages")
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "WARNING: lazer: skipping unreadable file usage:") {
+		t.Fatalf("expected warning log for unreadable file usage, got %q", logged)
+	}
+	if strings.Contains(logged, "null.osr") {
+		t.Fatalf("legal null File link should not log an error warning: %q", logged)
+	}
+
+	// Direct resolveUsage checks: null link vs non-link type vs corrupt link key.
+	usageTable, err := store.table("class_RealmNamedFileUsage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullRow, _ := usageTable.Row(1)
+	ref, err := store.resolveUsage(nullRow, false)
+	if err != nil || ref.Filename != "null.osr" || ref.Path != "" {
+		t.Fatalf("null File link resolveUsage = (%+v, %v), want Filename only and nil err", ref, err)
+	}
+	badTable, err := store.table("class_TestBadFileLink")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRow, _ := badTable.Row(0)
+	if _, err := store.resolveUsage(badRow, false); err == nil {
+		t.Fatal("non-link File value must return an error from resolveUsage")
+	}
+
+	// usageListFiltered also logs and skips unreadable usages.
+	logBuf.Reset()
+	scoreRow, err := store.table("class_Score")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4, _ := scoreRow.Row(4)
+	refs, err := store.usageListFiltered(r4, "Files", map[string]struct{}{"attached.osr": {}}, nil, false)
+	if err != nil || len(refs) != 1 || refs[0].Filename != "attached.osr" {
+		t.Fatalf("usageListFiltered refs=%+v err=%v", refs, err)
+	}
+	if !strings.Contains(logBuf.String(), "WARNING: lazer: skipping unreadable file usage:") {
+		t.Fatalf("usageListFiltered did not log warning: %q", logBuf.String())
 	}
 }

@@ -1,14 +1,17 @@
 package lazer
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func makeSourceFile(t *testing.T, dir, name, content string) FileRef {
@@ -85,8 +88,10 @@ func TestMaterializeBeatmapSet(t *testing.T) {
 	probeDst := filepath.Join(t.TempDir(), "probe-link")
 	if err := os.Link(f1.Path, probeDst); err == nil {
 		_ = os.Remove(probeDst)
-		if res.Linked != 3 || res.Copied != 0 {
-			t.Fatalf("expected 3 hardlinks, got linked=%d copied=%d", res.Linked, res.Copied)
+		// song.osu is force-copied so cache edits cannot write through to the
+		// lazer blob inode; media files remain hardlinked when supported.
+		if res.Linked != 2 || res.Copied != 1 {
+			t.Fatalf("expected 2 hardlinks and 1 copy for song.osu, got linked=%d copied=%d", res.Linked, res.Copied)
 		}
 	}
 	marker, err := readMarker(filepath.Join(res.Root, cacheMarkerName))
@@ -382,10 +387,10 @@ func TestPrepareFilesRejectsFileDirCollisions(t *testing.T) {
 	f1 := makeSourceFile(t, srcRoot, "SB", "file named SB")
 	f2 := makeSourceFile(t, srcRoot, "sb/bg.png", "nested file")
 
-	if _, err := prepareFiles([]FileRef{f1, f2}); err == nil {
+	if _, err := prepareFiles(context.Background(), []FileRef{f1, f2}); err == nil {
 		t.Fatal("expected collision error for SB followed by sb/bg.png")
 	}
-	if _, err := prepareFiles([]FileRef{f2, f1}); err == nil {
+	if _, err := prepareFiles(context.Background(), []FileRef{f2, f1}); err == nil {
 		t.Fatal("expected collision error for sb/bg.png followed by SB")
 	}
 }
@@ -771,4 +776,228 @@ func TestMaterializeSubdirCaseCanonicalization(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(res.Root, "SB", "b.png")); err != nil {
 		t.Fatalf("SB/b.png not materialized under canonical dir: %v", err)
 	}
+}
+
+func TestMaterializeForceCopiesSmallFilesAndVerifiesSHA256(t *testing.T) {
+	t.Run("beatmap osu copied media linked", func(t *testing.T) {
+		srcRoot := t.TempDir()
+		cacheRoot := t.TempDir()
+		const osuText = "osu file format v14\n"
+		osu := makeSourceFile(t, srcRoot, "song.osu", osuText)
+		audio := makeSourceFile(t, srcRoot, "audio.mp3", "audio bytes")
+		set := testSet([]FileRef{osu, audio})
+
+		res, err := MaterializeBeatmapSet(cacheRoot, set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cachedOSU := filepath.Join(res.Root, "song.osu")
+		if sameFile(osu.Path, cachedOSU) {
+			t.Fatal(".osu must not share inode with lazer source (hardlink write-through risk)")
+		}
+		if res.Copied < 1 {
+			t.Fatalf("expected .osu to be counted as copied, got %+v", res)
+		}
+		probe := filepath.Join(t.TempDir(), "probe")
+		if err := os.Link(audio.Path, probe); err == nil {
+			_ = os.Remove(probe)
+			if !sameFile(audio.Path, filepath.Join(res.Root, "audio.mp3")) {
+				t.Fatal("media audio.mp3 should still be hardlinked when supported")
+			}
+		}
+
+		// Editing the cached .osu in place must not modify the lazer source blob.
+		if err := os.WriteFile(cachedOSU, []byte("edited in cache"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(mustReadFile(t, osu.Path)); got != osuText {
+			t.Fatalf("lazer source .osu was mutated through cache: %q", got)
+		}
+	})
+
+	t.Run("skin.ini copied not linked", func(t *testing.T) {
+		srcRoot := t.TempDir()
+		cacheRoot := t.TempDir()
+		ini := makeSourceFile(t, srcRoot, "skin.ini", "[General]\nName: X\n")
+		wav := makeSourceFile(t, srcRoot, "hitnormal.wav", "wav data")
+		sk := Skin{
+			ID: "forcecopy-skin", Kind: SkinLegacy, Hash: sha256HexOf("skin-force"),
+			FileCount: 2, Files: []FileRef{ini, wav},
+		}
+		res, err := MaterializeSkin(cacheRoot, sk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sameFile(ini.Path, filepath.Join(res.Root, "skin.ini")) {
+			t.Fatal("skin.ini must not share inode with lazer source")
+		}
+		probe := filepath.Join(t.TempDir(), "probe")
+		if err := os.Link(wav.Path, probe); err == nil {
+			_ = os.Remove(probe)
+			if !sameFile(wav.Path, filepath.Join(res.Root, "hitnormal.wav")) {
+				t.Fatal("skin wav should remain hardlinked when supported")
+			}
+		}
+	})
+
+	assertNoTempOrTarget := func(t *testing.T, parent, targetName string) {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(parent, targetName)); !os.IsNotExist(err) {
+			t.Fatalf("failed materialization committed target %q: err=%v", targetName, err)
+		}
+		entries, err := os.ReadDir(parent)
+		if err == nil {
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".tmp-") || strings.HasPrefix(e.Name(), ".old-") {
+					t.Fatalf("staging dir left behind after failure: %q", e.Name())
+				}
+			}
+		}
+	}
+
+	t.Run("tampered osu rejected and rolled back", func(t *testing.T) {
+		srcRoot := t.TempDir()
+		cacheRoot := t.TempDir()
+		osu := makeSourceFile(t, srcRoot, "song.osu", "original osu body")
+		if err := os.WriteFile(osu.Path, []byte("tampered osu body"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		set := testSet([]FileRef{osu})
+		_, err := MaterializeBeatmapSet(cacheRoot, set)
+		if err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") {
+			t.Fatalf("expected SHA256 mismatch error, got %v", err)
+		}
+		assertNoTempOrTarget(t, filepath.Join(cacheRoot, beatmapSetsDirName), set.Hash)
+	})
+
+	t.Run("tampered skin.ini rejected and rolled back", func(t *testing.T) {
+		srcRoot := t.TempDir()
+		cacheRoot := t.TempDir()
+		ini := makeSourceFile(t, srcRoot, "skin.ini", "[General]\n")
+		if err := os.WriteFile(ini.Path, []byte("corrupted ini"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sk := Skin{
+			ID: "tampered-skin", Kind: SkinLegacy, Hash: sha256HexOf("tampered-skin"),
+			FileCount: 1, Files: []FileRef{ini},
+		}
+		_, err := MaterializeSkin(cacheRoot, sk)
+		if err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") {
+			t.Fatalf("expected skin.ini SHA256 mismatch error, got %v", err)
+		}
+		assertNoTempOrTarget(t, filepath.Join(cacheRoot, skinsDirName), sk.ID)
+	})
+
+	t.Run("verifyFileSHA256 direct", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "blob")
+		if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyFileSHA256(p, sha256HexOf("hello")); err != nil {
+			t.Fatalf("valid sha256 rejected: %v", err)
+		}
+		if err := verifyFileSHA256(p, strings.ToUpper(sha256HexOf("hello"))); err != nil {
+			t.Fatalf("uppercase want hash rejected: %v", err)
+		}
+		if err := verifyFileSHA256(p, sha256HexOf("other")); err == nil {
+			t.Fatal("wrong sha256 accepted")
+		}
+		if err := verifyFileSHA256(p, "bad-hex"); err == nil {
+			t.Fatal("invalid want hex accepted")
+		}
+		if err := verifyFileSHA256(filepath.Join(dir, "missing"), sha256HexOf("hello")); err == nil {
+			t.Fatal("missing file accepted")
+		}
+	})
+}
+
+func TestSafeFileNameRejectsNewWindowsDeviceNames(t *testing.T) {
+	for _, name := range []string{
+		"CONIN$", "conin$", "CONOUT$", "conout$", "CLOCK$", "clock$",
+		"CONIN$.txt", "conin$.osu", "CONOUT$.ini", "conout$.txt", "clock$.osu",
+		"CONIN$ .txt", "SB/conin$.png", "SB/CLOCK$.dat",
+	} {
+		if _, err := SafeFileName(name); err == nil {
+			t.Errorf("SafeFileName(%q) accepted reserved device name", name)
+		}
+	}
+
+	srcRoot := t.TempDir()
+	cacheRoot := t.TempDir()
+	good := makeSourceFile(t, srcRoot, "base", "payload")
+	for _, name := range []string{"conin$.txt", "conout$.txt", "clock$.ini"} {
+		f := FileRef{Filename: name, Hash: good.Hash, Path: good.Path, Exists: true}
+		if _, err := MaterializeBeatmapSet(cacheRoot, BeatmapSet{ID: "devname-test", Hash: good.Hash, Files: []FileRef{f}}); err == nil {
+			t.Errorf("MaterializeBeatmapSet accepted reserved filename %q", name)
+		}
+	}
+}
+
+func TestCtxReaderAndMidCopyContextCancellation(t *testing.T) {
+	t.Run("ctxReader checks before pipe read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		defer pw.Close()
+
+		r := ctxReader{ctx: ctx, r: pr}
+		buf := make([]byte, 8)
+		cancel()
+		if _, err := r.Read(buf); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ctxReader.Read after cancel = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("mid-materialize cancel returns context.Canceled and cleans tmp", func(t *testing.T) {
+		origLink := linkFile
+		t.Cleanup(func() { linkFile = origLink })
+
+		srcRoot := t.TempDir()
+		f1 := makeSourceFile(t, srcRoot, "a.mp3", "first audio")
+		f2 := makeSourceFile(t, srcRoot, "b.mp3", "second audio")
+		set := testSet([]FileRef{f1, f2})
+		cacheRoot := filepath.Join(t.TempDir(), "ctx-cache")
+
+		started := make(chan struct{})
+		proceed := make(chan struct{})
+		var once sync.Once
+		linkFile = func(_, _ string) error {
+			once.Do(func() { close(started) })
+			<-proceed
+			return errors.New("EXDEV")
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := MaterializeBeatmapSetContext(ctx, cacheRoot, set)
+			errCh <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("materialize did not reach copy fallback")
+		}
+		cancel()
+		close(proceed)
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("mid-copy error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("MaterializeBeatmapSetContext did not return after cancel")
+		}
+		parent := filepath.Join(cacheRoot, beatmapSetsDirName)
+		entries, err := os.ReadDir(parent)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no committed or .tmp directories after cancel, got %v", entries)
+		}
+	})
 }

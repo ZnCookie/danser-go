@@ -1,6 +1,7 @@
 package lazer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -27,7 +28,13 @@ import (
 // It never writes to the lazer installation, the stable SQLite database, or the
 // user's Songs directory.
 func LoadBeatmap(cacheRoot string, bm Beatmap) (*beatmap.BeatMap, error) {
-	return loadBeatmapWithCache(cacheRoot, bm, nil)
+	return LoadBeatmapContext(context.Background(), cacheRoot, bm)
+}
+
+// LoadBeatmapContext is like LoadBeatmap but aborts materialization and parsing
+// when ctx is cancelled.
+func LoadBeatmapContext(ctx context.Context, cacheRoot string, bm Beatmap) (*beatmap.BeatMap, error) {
+	return loadBeatmapWithCache(ctx, cacheRoot, bm, nil)
 }
 
 // LoadBeatmaps materializes and parses a batch of osu!standard beatmaps into
@@ -38,7 +45,7 @@ func LoadBeatmaps(cacheRoot string, maps []Beatmap, onSkip func(Beatmap, error))
 	matCache := make(map[string]MaterializedCache)
 	out := make([]*beatmap.BeatMap, 0, len(maps))
 	for _, bm := range maps {
-		loaded, err := loadBeatmapWithCache(cacheRoot, bm, matCache)
+		loaded, err := loadBeatmapWithCache(context.Background(), cacheRoot, bm, matCache)
 		if err != nil {
 			if onSkip != nil {
 				onSkip(bm, err)
@@ -50,7 +57,13 @@ func LoadBeatmaps(cacheRoot string, maps []Beatmap, onSkip func(Beatmap, error))
 	return out
 }
 
-func loadBeatmapWithCache(cacheRoot string, bm Beatmap, matCache map[string]MaterializedCache) (*beatmap.BeatMap, error) {
+func loadBeatmapWithCache(ctx context.Context, cacheRoot string, bm Beatmap, matCache map[string]MaterializedCache) (*beatmap.BeatMap, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if bm.RulesetShort != "" && !strings.EqualFold(bm.RulesetShort, "osu") {
 		return nil, fmt.Errorf("beatmap %q uses ruleset %q; only osu!standard is supported", bm.DifficultyName, bm.RulesetShort)
 	}
@@ -90,7 +103,7 @@ func loadBeatmapWithCache(cacheRoot string, bm Beatmap, matCache map[string]Mate
 		}
 	}
 	if mat.Root == "" {
-		mat, err = MaterializeBeatmapSet(cacheRoot, set)
+		mat, err = MaterializeBeatmapSetContext(ctx, cacheRoot, set)
 		if err != nil {
 			return nil, fmt.Errorf("materialize beatmap set: %w", err)
 		}
@@ -139,11 +152,14 @@ func loadBeatmapWithCache(cacheRoot string, bm Beatmap, matCache map[string]Mate
 	if err := parseMaterialized(bMap); err != nil {
 		return nil, fmt.Errorf("parse %q: %w", osuRel, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if bMap.Mode != 0 {
 		return nil, fmt.Errorf("beatmap %q has mode %d; only osu!standard (mode 0) is supported", osuRel, bMap.Mode)
 	}
 
-	applyLazerBeatmapMetadata(bMap, bm)
+	applyLazerBeatmapMetadata(bMap, bm, mat.Files)
 	remapMaterializedAssetPath(&bMap.Audio, mat.Files)
 	remapMaterializedAssetPath(&bMap.Bg, mat.Files)
 	return bMap, nil
@@ -205,7 +221,7 @@ func LoadBeatmapSummary(cacheRoot string, bm Beatmap) (*beatmap.BeatMap, error) 
 		return nil, fmt.Errorf("beatmap %q has mode %d; only osu!standard (mode 0) is supported", osuRel, bMap.Mode)
 	}
 
-	applyLazerBeatmapMetadata(bMap, bm)
+	applyLazerBeatmapMetadata(bMap, bm, nil)
 	return bMap, nil
 }
 
@@ -233,8 +249,6 @@ func newLazerBeatMap(baseDir, dir, osuRel string, bm Beatmap) *beatmap.BeatMap {
 	bMap.Dir = dir
 	bMap.File = filepath.ToSlash(osuRel)
 	bMap.MD5 = bm.MD5Hash
-	bMap.Creator = bm.Author
-	bMap.Difficulty = bm.DifficultyName
 	bMap.Stars = bm.StarRating // display metadata from lazer; gameplay star calc unchanged
 	if !bm.SetDateAdded.IsZero() {
 		ms := bm.SetDateAdded.UnixMilli()
@@ -242,14 +256,42 @@ func newLazerBeatMap(baseDir, dir, osuRel string, bm Beatmap) *beatmap.BeatMap {
 		bMap.LastModified = ms
 		bMap.TimeAdded = ms
 	}
-	if bm.Background.Filename != "" {
-		bMap.Bg = bm.Background.Filename
-	}
 	return bMap
 }
 
-func applyLazerBeatmapMetadata(bMap *beatmap.BeatMap, bm Beatmap) {
+func findMaterializedFile(matFiles []string, name string) (string, bool) {
+	norm := normalizeRelPath(name)
+	if norm == "" {
+		return "", false
+	}
+	for _, f := range matFiles {
+		if strings.EqualFold(normalizeRelPath(f), norm) {
+			return f, true
+		}
+	}
+	return "", false
+}
+
+func applyLazerBeatmapMetadata(bMap *beatmap.BeatMap, bm Beatmap, matFiles []string) {
 	// Prefer lazer's authoritative metadata over .osu header values where present.
+	if bm.Title != "" {
+		bMap.Name = bm.Title
+	}
+	if bm.TitleUnicode != "" {
+		bMap.NameUnicode = bm.TitleUnicode
+	}
+	if bm.Artist != "" {
+		bMap.Artist = bm.Artist
+	}
+	if bm.ArtistUnicode != "" {
+		bMap.ArtistUnicode = bm.ArtistUnicode
+	}
+	if bm.Author != "" {
+		bMap.Creator = bm.Author
+	}
+	if bm.DifficultyName != "" {
+		bMap.Difficulty = bm.DifficultyName
+	}
 	if bm.MD5Hash != "" {
 		bMap.MD5 = bm.MD5Hash
 	}
@@ -259,11 +301,19 @@ func applyLazerBeatmapMetadata(bMap *beatmap.BeatMap, bm Beatmap) {
 	if bm.SetOnlineID > 0 {
 		bMap.SetID = bm.SetOnlineID
 	}
-	if bm.Audio.Filename != "" && (bMap.Audio == "" || strings.EqualFold(normalizeRelPath(bMap.Audio), normalizeRelPath(bm.Audio.Filename))) {
-		bMap.Audio = bm.Audio.Filename
+	if bm.Audio.Filename != "" {
+		if matFiles == nil {
+			bMap.Audio = bm.Audio.Filename
+		} else if canon, ok := findMaterializedFile(matFiles, bm.Audio.Filename); ok {
+			bMap.Audio = canon
+		}
 	}
-	if bm.Background.Filename != "" && (bMap.Bg == "" || strings.EqualFold(normalizeRelPath(bMap.Bg), normalizeRelPath(bm.Background.Filename))) {
-		bMap.Bg = bm.Background.Filename
+	if bm.Background.Filename != "" {
+		if matFiles == nil {
+			bMap.Bg = bm.Background.Filename
+		} else if canon, ok := findMaterializedFile(matFiles, bm.Background.Filename); ok {
+			bMap.Bg = canon
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package lazer
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -37,6 +38,8 @@ var (
 // No directories are created until a caller materializes content into Root().
 type SessionCache struct {
 	opMu       sync.RWMutex
+	ctx        context.Context
+	cancel     context.CancelFunc
 	parentRoot string
 	root       string
 	closed     bool
@@ -114,8 +117,16 @@ func unregisterSessionLocked(s *SessionCache, markClosed bool) {
 
 // beginSessionOp acquires a read-lock on every registered SessionCache matching
 // absRoot, returning ErrSessionClosed if any matching session is closed or was
-// recently cleaned up. Callers must invoke the returned release function.
-func beginSessionOp(absRoot string) (func(), error) {
+// recently cleaned up. The returned context is cancelled when ctx is cancelled
+// or when any matching session starts Cleanup. Callers must invoke the returned
+// release function.
+func beginSessionOp(ctx context.Context, absRoot string) (context.Context, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	key := sessionRegistryKey(absRoot)
 	sessionRegistryMu.Lock()
 	entries := sessionRegistry[key]
@@ -124,30 +135,51 @@ func beginSessionOp(absRoot string) (func(), error) {
 		snapshot = append([]*SessionCache(nil), entries...)
 	} else if _, isClosed := closedRootSet[key]; isClosed {
 		sessionRegistryMu.Unlock()
-		return nil, ErrSessionClosed
+		return nil, nil, ErrSessionClosed
 	}
 	sessionRegistryMu.Unlock()
 
 	if len(snapshot) == 0 {
-		return func() {}, nil
+		return ctx, func() {}, nil
 	}
 	acquired := make([]*SessionCache, 0, len(snapshot))
 	for _, s := range snapshot {
 		s.opMu.RLock()
-		if s.closed {
+		if s.closed || (s.ctx != nil && s.ctx.Err() != nil) {
 			s.opMu.RUnlock()
 			for i := len(acquired) - 1; i >= 0; i-- {
 				acquired[i].opMu.RUnlock()
 			}
-			return nil, ErrSessionClosed
+			return nil, nil, ErrSessionClosed
 		}
 		acquired = append(acquired, s)
 	}
-	return func() {
-		for i := len(acquired) - 1; i >= 0; i-- {
-			acquired[i].opMu.RUnlock()
+	opCtx, opCancel := context.WithCancel(ctx)
+	stops := make([]func() bool, 0, len(acquired))
+	for _, s := range acquired {
+		if s.ctx != nil {
+			stops = append(stops, context.AfterFunc(s.ctx, opCancel))
+			// Close the small window between the s.ctx.Err() check above and
+			// AfterFunc registration so a cancelled session cannot leave opCtx
+			// briefly uncancelled.
+			if s.ctx.Err() != nil {
+				opCancel()
+			}
 		}
-	}, nil
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			for _, stop := range stops {
+				stop()
+			}
+			opCancel()
+			for i := len(acquired) - 1; i >= 0; i-- {
+				acquired[i].opMu.RUnlock()
+			}
+		})
+	}
+	return opCtx, release, nil
 }
 
 // ValidateSessionCacheDir checks that sessionDir is a safe, direct child of
@@ -237,8 +269,9 @@ func checkRealDirIfExists(p string) error {
 // <dataDir>/lazer-cache/session-<pid>-<8hex>. If dataDir is empty, it returns
 // an unregistered empty SessionCache so it never writes into or deletes CWD.
 func NewSessionCache(dataDir string) *SessionCache {
+	ctx, cancel := context.WithCancel(context.Background())
 	if strings.TrimSpace(dataDir) == "" {
-		return &SessionCache{}
+		return &SessionCache{ctx: ctx, cancel: cancel}
 	}
 	parent := normalizeDirPath(CacheRoot(dataDir))
 	var b [4]byte
@@ -251,6 +284,8 @@ func NewSessionCache(dataDir string) *SessionCache {
 	s := &SessionCache{
 		parentRoot: parent,
 		root:       filepath.Join(parent, fmt.Sprintf("session-%d-%s", os.Getpid(), suffix)),
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 	registerSession(s)
 	return s
@@ -271,6 +306,7 @@ func NewSessionCacheAt(dataDir, sessionDir string) *SessionCache {
 		parentRoot: normalizeDirPath(CacheRoot(dataDir)),
 		root:       validRoot,
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	registerSession(s)
 	return s
 }
@@ -291,14 +327,19 @@ func (s *SessionCache) SkinsDir() string {
 	return filepath.Join(s.root, skinsDirName)
 }
 
-// Cleanup waits for any in-flight materializations into this session, marks
-// the session closed so future materializations return ErrSessionClosed,
-// removes the session directory, and attempts a non-recursive remove of the
-// parent lazer-cache directory so it disappears once the last session exits.
-// It is thread-safe and idempotent.
+// Cleanup cancels this session's operation context, waits for any in-flight
+// materializations to exit, marks the session closed so future materializations
+// return ErrSessionClosed, removes the session directory, and attempts a
+// non-recursive remove of the parent lazer-cache directory so it disappears once
+// the last session exits. It is thread-safe and idempotent.
 func (s *SessionCache) Cleanup() error {
 	if s == nil {
 		return nil
+	}
+	// Cancel in-flight context-aware operations before waiting on opMu so a
+	// slow copy holding opMu.RLock can exit promptly instead of deadlocking.
+	if s.cancel != nil {
+		s.cancel()
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()

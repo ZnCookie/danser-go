@@ -1,6 +1,7 @@
 package lazer
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -204,10 +205,10 @@ func TestLoadBeatmapsDeduplicatesSetAndSkipsErrors(t *testing.T) {
 
 	// Verify internal matCache stores only one entry for both difficulties in the same set.
 	matCache := make(map[string]MaterializedCache)
-	if _, err := loadBeatmapWithCache(cacheRoot, bm1, matCache); err != nil {
+	if _, err := loadBeatmapWithCache(context.Background(), cacheRoot, bm1, matCache); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadBeatmapWithCache(cacheRoot, bm2, matCache); err != nil {
+	if _, err := loadBeatmapWithCache(context.Background(), cacheRoot, bm2, matCache); err != nil {
 		t.Fatal(err)
 	}
 	if len(matCache) != 1 {
@@ -478,4 +479,133 @@ func TestLoadBeatmapMissingOptionalAssetAndMissingOSU(t *testing.T) {
 	if _, err := LoadBeatmap(cacheRoot, bmMissingOSU); err == nil {
 		t.Fatal("expected error when requested .osu file is missing")
 	}
+}
+
+const metadataOSU = `osu file format v14
+
+[General]
+AudioFilename: osu-audio.mp3
+Mode: 0
+
+[Metadata]
+Title: Osu Title
+TitleUnicode: Osu Unicode Title
+Artist: Osu Artist
+ArtistUnicode: Osu Unicode Artist
+Creator: Osu Mapper
+Version: Osu Diff
+BeatmapID: 777
+BeatmapSetID: 888
+
+[Difficulty]
+HPDrainRate: 5
+CircleSize: 4
+OverallDifficulty: 5
+ApproachRate: 5
+SliderMultiplier: 1.4
+SliderTickRate: 1
+
+[TimingPoints]
+0,500,4,2,0,100,1,0
+
+[Events]
+0,0,"osu-bg.jpg",0,0
+
+[HitObjects]
+256,192,1000.5,1,0,0:0:0:0:
+`
+
+func TestApplyLazerBeatmapMetadataPrecedenceAndFallbacks(t *testing.T) {
+	srcRoot := t.TempDir()
+	osu := makeSourceFile(t, srcRoot, "song.osu", metadataOSU)
+	osuAudio := makeSourceFile(t, srcRoot, "osu-audio.mp3", "osu audio bytes")
+	osuBG := makeSourceFile(t, srcRoot, "osu-bg.jpg", "osu bg bytes")
+	lazerAudio := makeSourceFile(t, srcRoot, "Audio/LazerTrack.MP3", "lazer audio bytes")
+	lazerBG := makeSourceFile(t, srcRoot, "Images/LazerBG.png", "lazer bg bytes")
+	allFiles := []FileRef{osu, osuAudio, osuBG, lazerAudio, lazerBG}
+
+	t.Run("lazer values and canonical assets win", func(t *testing.T) {
+		bm := Beatmap{
+			SetID: "meta-set", SetHash: sha256HexOf("meta-set"), SetFiles: allFiles,
+			RulesetShort: "osu",
+			Title:        "Lazer Title", TitleUnicode: "Lazer Unicode Title",
+			Artist: "Lazer Artist", ArtistUnicode: "Lazer Unicode Artist",
+			Author: "Lazer Mapper", DifficultyName: "Lazer Diff",
+			MD5Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", OnlineID: 1234, SetOnlineID: 5678,
+			OSU:        osu,
+			Audio:      FileRef{Filename: "audio/lazertrack.mp3", Hash: lazerAudio.Hash, Path: lazerAudio.Path},
+			Background: FileRef{Filename: "./images/lazerbg.png", Hash: lazerBG.Hash, Path: lazerBG.Path},
+		}
+		loaded, err := LoadBeatmap(t.TempDir(), bm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.Name != "Lazer Title" || loaded.NameUnicode != "Lazer Unicode Title" ||
+			loaded.Artist != "Lazer Artist" || loaded.ArtistUnicode != "Lazer Unicode Artist" ||
+			loaded.Creator != "Lazer Mapper" || loaded.Difficulty != "Lazer Diff" {
+			t.Fatalf("lazer text metadata not applied: %+v", loaded)
+		}
+		if loaded.Audio != "Audio/LazerTrack.MP3" || loaded.Bg != "Images/LazerBG.png" {
+			t.Fatalf("canonical asset names = (%q, %q), want (Audio/LazerTrack.MP3, Images/LazerBG.png)", loaded.Audio, loaded.Bg)
+		}
+		if loaded.MD5 != bm.MD5Hash || loaded.ID != 1234 || loaded.SetID != 5678 {
+			t.Fatalf("IDs/MD5 = (%q, %d, %d)", loaded.MD5, loaded.ID, loaded.SetID)
+		}
+	})
+
+	t.Run("missing materialized assets fall back to osu values", func(t *testing.T) {
+		bm := Beatmap{
+			SetID: "meta-set-miss", SetHash: sha256HexOf("meta-set-miss"),
+			SetFiles: append(append([]FileRef(nil), allFiles...),
+				FileRef{Filename: "missing-audio.mp3", Hash: sha256HexOf("missing-audio"), Path: filepath.Join(srcRoot, "no-audio.mp3")},
+				FileRef{Filename: "missing-bg.png", Hash: sha256HexOf("missing-bg"), Path: filepath.Join(srcRoot, "no-bg.png")},
+			),
+			RulesetShort: "osu",
+			OSU:          osu,
+			Audio:        FileRef{Filename: "missing-audio.mp3", Hash: sha256HexOf("missing-audio"), Path: filepath.Join(srcRoot, "no-audio.mp3")},
+			Background:   FileRef{Filename: "missing-bg.png", Hash: sha256HexOf("missing-bg"), Path: filepath.Join(srcRoot, "no-bg.png")},
+		}
+		loaded, err := LoadBeatmap(t.TempDir(), bm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.Audio != "osu-audio.mp3" || loaded.Bg != "osu-bg.jpg" {
+			t.Fatalf("fallback assets = (%q, %q), want osu-audio.mp3 and osu-bg.jpg", loaded.Audio, loaded.Bg)
+		}
+		// Empty Lazer text fields preserve .osu values; zero IDs preserve .osu IDs.
+		if loaded.Name != "Osu Title" || loaded.NameUnicode != "Osu Unicode Title" ||
+			loaded.Artist != "Osu Artist" || loaded.ArtistUnicode != "Osu Unicode Artist" ||
+			loaded.Creator != "Osu Mapper" || loaded.Difficulty != "Osu Diff" ||
+			loaded.ID != 777 || loaded.SetID != 888 {
+			t.Fatalf("empty lazer metadata clobbered .osu values: %+v", loaded)
+		}
+	})
+
+	t.Run("summary nil matFiles overwrites directly", func(t *testing.T) {
+		bm := Beatmap{
+			SetID: "meta-summary", SetHash: sha256HexOf("meta-summary"),
+			RulesetShort: "osu", OSU: osu, Audio: lazerAudio, Background: lazerBG,
+		}
+		// Background not materialized and absent from matFiles; nil matFiles overwrites anyway.
+		bm.Background.Filename = "direct/lazer-bg-unmaterialized.png"
+		loaded, err := LoadBeatmapSummary(t.TempDir(), bm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.Audio != lazerAudio.Filename || loaded.Bg != "direct/lazer-bg-unmaterialized.png" {
+			t.Fatalf("summary direct asset override = (%q, %q)", loaded.Audio, loaded.Bg)
+		}
+	})
+
+	t.Run("findMaterializedFile and non-positive IDs", func(t *testing.T) {
+		if got, ok := findMaterializedFile([]string{"Audio/Track.MP3"}, ` .\audio\track.mp3 `); !ok || got != "Audio/Track.MP3" {
+			t.Fatalf("findMaterializedFile = (%q, %v)", got, ok)
+		}
+		b := beatmap.NewBeatMap()
+		b.Name, b.Creator, b.ID, b.SetID = "keep", "keep-author", 11, 22
+		applyLazerBeatmapMetadata(b, Beatmap{OnlineID: -5, SetOnlineID: 0}, nil)
+		if b.Name != "keep" || b.Creator != "keep-author" || b.ID != 11 || b.SetID != 22 {
+			t.Fatalf("applyLazerBeatmapMetadata overwrote non-empty fields with empty: %+v", b)
+		}
+	})
 }

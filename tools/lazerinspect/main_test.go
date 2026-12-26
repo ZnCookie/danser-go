@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -172,5 +175,30 @@ func TestShortHashRuneSafe(t *testing.T) {
 				t.Fatalf("shortHash(%q) produced invalid UTF-8: %x", tc.in, []byte(got))
 			}
 		})
+	}
+}
+
+func TestMainOutputEscapesControlChars(t *testing.T) {
+	err := errors.New("open /tmp/evil\x1b[31m/client.realm\nnext-line")
+	var errBuf strings.Builder
+	writeMainError(&errBuf, err)
+	wantErr := "lazerinspect: " + strconv.Quote(err.Error()) + "\n"
+	if got := errBuf.String(); got != wantErr {
+		t.Fatalf("writeMainError = %q, want %q", got, wantErr)
+	}
+	if strings.Contains(errBuf.String(), "\x1b") {
+		t.Fatalf("raw escape leaked into main error: %q", errBuf.String())
+	}
+
+	var outBuf strings.Builder
+	realmPath := "/tmp/realm-\x1b[32m/client.realm"
+	filesDir := "/tmp/files\twith-tab"
+	writeRealmHeader(&outBuf, realmPath, 24, filesDir)
+	wantHeader := fmt.Sprintf("Realm: %q (v24), files: %q\n", realmPath, filesDir)
+	if got := outBuf.String(); got != wantHeader {
+		t.Fatalf("writeRealmHeader = %q, want %q", got, wantHeader)
+	}
+	if strings.Contains(outBuf.String(), "\x1b") || strings.Contains(outBuf.String(), "\t") {
+		t.Fatalf("raw control characters leaked into header: %q", outBuf.String())
 	}
 }

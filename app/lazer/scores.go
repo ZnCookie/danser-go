@@ -92,6 +92,7 @@ type Score struct {
 	Accuracy         float64
 	PP               float64
 	OnlineID         int64
+	LegacyOnlineID   int64
 	DeletePending    bool
 	HasOnlineReplay  bool
 	Replay           FileRef
@@ -179,6 +180,7 @@ func (s *Store) scoresWithOptions(osuOnly, includeDeleted, parseReplays bool) ([
 			return nil, fmt.Errorf("Score[%d] OnlineID: %w", i, oidErr)
 		}
 		sc.OnlineID = onlineID
+		sc.LegacyOnlineID = optInt64(r, "Score", "LegacyOnlineID")
 
 		if userRef, ok := optionalLink(r, "Score", "User"); ok {
 			if ur, rowErr := s.row("class_RealmUser", userRef); rowErr == nil {
@@ -197,8 +199,8 @@ func (s *Store) scoresWithOptions(osuOnly, includeDeleted, parseReplays bool) ([
 			}
 		}
 		// HasOnlineReplay is [Ignored] in this osu! schema; treat scores with
-		// OnlineID > 0 and no local .osr replay as online-only.
-		sc.HasOnlineReplay = sc.OnlineID > 0 && !sc.Replay.Exists
+		// OnlineID > 0 or LegacyOnlineID > 0 and no local .osr replay as online-only.
+		sc.HasOnlineReplay = (sc.OnlineID > 0 || sc.LegacyOnlineID > 0) && !sc.Replay.Exists
 		if parseReplays && sc.Replay.Exists {
 			info, err := ParseReplayInfo(sc.Replay.Path)
 			if err != nil {

@@ -485,7 +485,8 @@ func (s *Store) beatmapsWithOptions(osuOnly, includeDeleted, resolveFiles, statF
 }
 
 // FindBeatmapSet finds the first non-deleted BeatmapSet matching setID (when
-// non-empty, case-insensitive) or setHash (when non-empty, case-insensitive),
+// non-empty, case-insensitive and matching hyphenated 36-char UUIDs against
+// 32-hex IDs) or setHash (when non-empty, case-insensitive),
 // preferring an exact setID match over a setHash match. It resolves Files
 // (with os.Lstat) only for that single set and populates osu!standard counts.
 // It returns (nil, nil) when no matching set is found.
@@ -495,6 +496,7 @@ func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 	if setID == "" && setHash == "" {
 		return nil, nil
 	}
+	compactID := normalizeUUIDQuery(setID)
 	setsT, err := s.table("class_BeatmapSet")
 	if err != nil {
 		return nil, err
@@ -519,7 +521,7 @@ func (s *Store) FindBeatmapSet(setID, setHash string) (*BeatmapSet, error) {
 		if idErr != nil {
 			return nil, fmt.Errorf("BeatmapSet[%d] ID: %w", i, idErr)
 		}
-		if setID != "" && strings.EqualFold(id, setID) {
+		if setID != "" && (strings.EqualFold(id, setID) || strings.EqualFold(id, compactID)) {
 			matchedIdx = i
 			matchedRow = setRow
 			break
