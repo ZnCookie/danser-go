@@ -70,45 +70,49 @@ func NewVideoDecoder(filePath string) *VideoDecoder {
 // Stop terminates any running ffmpeg decoder process and waits for the
 // reader goroutine to exit before reaping the process. It is idempotent.
 func (dec *VideoDecoder) Stop() {
-	dec.StopWithTimeout(0)
+	_ = dec.StopWithTimeout(0)
 }
 
 // StopWithTimeout terminates any running ffmpeg decoder process and waits up
 // to timeout (0 waits indefinitely) for the reader goroutine to finish.
-func (dec *VideoDecoder) StopWithTimeout(timeout time.Duration) {
+// It returns true if the reader goroutine exited, false on timeout.
+func (dec *VideoDecoder) StopWithTimeout(timeout time.Duration) bool {
 	dec.mu.Lock()
 	done := dec.beginStopLocked()
 	dec.mu.Unlock()
-	waitReaderDone(done, timeout)
+	return waitReaderDone(done, timeout)
 }
 
 // Dispose permanently stops the decoder and prevents future StartFFmpeg calls
 // from respawning ffmpeg. It is idempotent.
 func (dec *VideoDecoder) Dispose() {
-	dec.DisposeWithTimeout(0)
+	_ = dec.DisposeWithTimeout(0)
 }
 
 // DisposeWithTimeout permanently stops the decoder and waits up to timeout
-// (0 waits indefinitely) for the reader goroutine to exit.
-func (dec *VideoDecoder) DisposeWithTimeout(timeout time.Duration) {
+// (0 waits indefinitely) for the reader goroutine to exit. It returns true
+// if the reader goroutine exited, false on timeout.
+func (dec *VideoDecoder) DisposeWithTimeout(timeout time.Duration) bool {
 	dec.mu.Lock()
 	dec.disposed = true
 	done := dec.beginStopLocked()
 	dec.mu.Unlock()
-	waitReaderDone(done, timeout)
+	return waitReaderDone(done, timeout)
 }
 
-func waitReaderDone(done chan struct{}, timeout time.Duration) {
+func waitReaderDone(done chan struct{}, timeout time.Duration) bool {
 	if done == nil {
-		return
+		return true
 	}
 	if timeout <= 0 {
 		<-done
-		return
+		return true
 	}
 	select {
 	case <-done:
+		return true
 	case <-time.After(timeout):
+		return false
 	}
 }
 

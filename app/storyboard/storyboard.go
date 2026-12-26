@@ -491,14 +491,17 @@ func (storyboard *Storyboard) UpdateTime(time float64) {
 }
 
 func (storyboard *Storyboard) Dispose() {
-	storyboard.DisposeWithTimeout(0)
+	_ = storyboard.DisposeWithTimeout(0)
 }
 
-func (storyboard *Storyboard) DisposeWithTimeout(timeout time.Duration) {
+// DisposeWithTimeout stops videos and the storyboard thread, returning false
+// if any of them did not finish within timeout (0 waits indefinitely).
+func (storyboard *Storyboard) DisposeWithTimeout(timeout time.Duration) bool {
 	if storyboard == nil {
-		return
+		return true
 	}
 
+	allStopped := true
 	var deadline time.Time
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
@@ -526,11 +529,16 @@ func (storyboard *Storyboard) DisposeWithTimeout(timeout time.Duration) {
 	// unblocks immediately and cannot respawn ffmpeg.
 	for _, s := range storyboard.videos {
 		if vid, ok := s.(*video2.Video); ok {
-			vid.DisposeWithTimeout(remaining())
+			if !vid.DisposeWithTimeout(remaining()) {
+				allStopped = false
+			}
 		}
 	}
 
-	storyboard.stopThread(remaining())
+	if !storyboard.stopThread(remaining()) {
+		allStopped = false
+	}
+	return allStopped
 }
 
 func (storyboard *Storyboard) GetFPS() float64 {

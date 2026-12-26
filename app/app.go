@@ -64,6 +64,7 @@ var (
 	playerMu          sync.Mutex
 	player            states.State
 	playerDisposeDone chan struct{}
+	playerDisposeOK   atomic.Bool
 	appClosing        atomic.Bool
 	closeHandlerMu    sync.Mutex
 	activeLoopMu      sync.Mutex
@@ -91,6 +92,7 @@ func takePlayerForDispose() (states.State, chan struct{}) {
 	if p != nil {
 		done = make(chan struct{})
 		playerDisposeDone = done
+		playerDisposeOK.Store(false)
 	} else {
 		done = playerDisposeDone
 	}
@@ -110,16 +112,22 @@ func finishPlayerDispose(done chan struct{}) {
 	playerMu.Unlock()
 }
 
-func waitPlayerDispose(timeout time.Duration) {
+func waitPlayerDispose(timeout time.Duration) bool {
 	playerMu.Lock()
 	done := playerDisposeDone
 	playerMu.Unlock()
 	if done == nil {
-		return
+		return true
+	}
+	if timeout <= 0 {
+		<-done
+		return playerDisposeOK.Load()
 	}
 	select {
 	case <-done:
+		return playerDisposeOK.Load()
 	case <-time.After(timeout):
+		return false
 	}
 }
 
@@ -970,19 +978,23 @@ func mainLoopRecord() {
 
 	if p, done := takePlayerForDispose(); p != nil {
 		defer finishPlayerDispose(done)
-		disposeState(p)
+		playerDisposeOK.Store(disposeState(p))
 	}
 }
 
-func disposeState(p states.State) {
+func disposeState(p states.State) bool {
 	if p == nil {
-		return
+		return true
+	}
+	if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) bool }); ok {
+		return dt.DisposeWithTimeout(2 * time.Second)
 	}
 	if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) }); ok {
 		dt.DisposeWithTimeout(2 * time.Second)
-	} else {
-		p.Dispose()
+		return true
 	}
+	p.Dispose()
+	return true
 }
 
 func mainLoopSS() {
@@ -1031,7 +1043,7 @@ func mainLoopSS() {
 
 	if p, done := takePlayerForDispose(); p != nil {
 		defer finishPlayerDispose(done)
-		disposeState(p)
+		playerDisposeOK.Store(disposeState(p))
 	}
 }
 
@@ -1080,7 +1092,7 @@ func mainLoopNormal() {
 					defer playerDisposed.Store(true)
 					if p != nil {
 						defer finishPlayerDispose(done)
-						disposeState(p)
+						playerDisposeOK.Store(disposeState(p))
 					} else if done != nil {
 						select {
 						case <-done:
@@ -1239,23 +1251,31 @@ func closeHandler(err any, stackTrace []string) {
 	activeLoopMu.Lock()
 	loopDone := activeLoopDone
 	activeLoopMu.Unlock()
-	if loopDone != nil && !gcontext.IsMainThread() {
+	loopStopped := loopDone == nil || gcontext.IsMainThread()
+	if !loopStopped {
 		select {
 		case <-loopDone:
+			loopStopped = true
 		case <-time.After(2 * time.Second):
+			loopStopped = false
 		}
 	}
 	if err != nil {
 		ffmpeg.AbortFFmpeg()
 	}
 
+	var stateStopped bool
 	if p, done := takePlayerForDispose(); p != nil {
 		func() {
 			defer finishPlayerDispose(done)
-			disposeState(p)
+			stateStopped = disposeState(p)
+			playerDisposeOK.Store(stateStopped)
 		}()
 	} else {
-		waitPlayerDispose(2 * time.Second)
+		stateStopped = waitPlayerDispose(2 * time.Second)
+	}
+	if !loopStopped || !stateStopped {
+		log.Printf("WARNING: shutdown timed out waiting for background threads (loopStopped=%v, stateStopped=%v)", loopStopped, stateStopped)
 	}
 	bass.Close()
 	settings.CloseWatcher()

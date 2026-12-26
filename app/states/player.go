@@ -150,6 +150,7 @@ type Player struct {
 	disposeMu   sync.Mutex
 	disposed    bool
 	disposeDone chan struct{}
+	disposeOK   bool
 }
 
 func NewPlayer(beatMap *beatmap.BeatMap) *Player {
@@ -1259,7 +1260,7 @@ func (player *Player) Show() {}
 func (player *Player) Hide() {}
 
 func (player *Player) Dispose() {
-	player.DisposeWithTimeout(0)
+	_ = player.DisposeWithTimeout(0)
 }
 
 func remainingTime(deadline time.Time, total time.Duration) time.Duration {
@@ -1273,9 +1274,13 @@ func remainingTime(deadline time.Time, total time.Duration) time.Duration {
 	return rem
 }
 
-func (player *Player) DisposeWithTimeout(timeout time.Duration) {
+// DisposeWithTimeout stops the player update thread, background, and ranking
+// loads, returning true only if all of them exited within timeout (0 waits
+// indefinitely). Concurrent callers receive the same final result once the
+// first disposal finishes.
+func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 	if player == nil {
-		return
+		return true
 	}
 
 	player.disposeMu.Lock()
@@ -1289,10 +1294,14 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) {
 				select {
 				case <-waitCh:
 				case <-time.After(timeout):
+					return false
 				}
 			}
 		}
-		return
+		player.disposeMu.Lock()
+		ok := player.disposeOK
+		player.disposeMu.Unlock()
+		return ok
 	}
 	player.disposed = true
 	disposeDone := make(chan struct{})
@@ -1329,11 +1338,12 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) {
 		}
 	}
 
+	bgStopped := true
 	if bg != nil {
-		bg.DisposeWithTimeout(remainingTime(deadline, timeout))
+		bgStopped = bg.DisposeWithTimeout(remainingTime(deadline, timeout))
 	}
 
-	play.WaitPendingLoads(remainingTime(deadline, timeout))
+	rankingStopped := play.WaitPendingLoads(remainingTime(deadline, timeout))
 
 	if stopped {
 		if mp != nil {
@@ -1341,4 +1351,10 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) {
 		}
 		bass.StopLoops()
 	}
+
+	allStopped := stopped && bgStopped && rankingStopped
+	player.disposeMu.Lock()
+	player.disposeOK = allStopped
+	player.disposeMu.Unlock()
+	return allStopped
 }

@@ -106,11 +106,14 @@ func (video *Video) Draw(time float64, batch *batch.QuadBatch) {
 }
 
 func (video *Video) Dispose() {
-	video.DisposeWithTimeout(0)
+	_ = video.DisposeWithTimeout(0)
 }
 
-func (video *Video) DisposeWithTimeout(timeout time.Duration) {
+// DisposeWithTimeout stops the decoder and reports whether its reader exited
+// within timeout (0 waits indefinitely).
+func (video *Video) DisposeWithTimeout(timeout time.Duration) bool {
 	if video != nil && video.decoder != nil {
-		video.decoder.DisposeWithTimeout(timeout)
+		return video.decoder.DisposeWithTimeout(timeout)
 	}
+	return true
 }

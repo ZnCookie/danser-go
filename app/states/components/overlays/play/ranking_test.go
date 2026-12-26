@@ -12,7 +12,9 @@ func TestPendingLoadsWaitTimeoutAndConcurrentAdd(t *testing.T) {
 	BeginPendingLoad()
 
 	start := time.Now()
-	WaitPendingLoads(20 * time.Millisecond)
+	if ok := WaitPendingLoads(20 * time.Millisecond); ok {
+		t.Fatal("WaitPendingLoads() = true while load pending, want false")
+	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("WaitPendingLoads timed out slowly: %v", elapsed)
 	}
@@ -33,7 +35,11 @@ func TestPendingLoadsWaitTimeoutAndConcurrentAdd(t *testing.T) {
 		EndPendingLoad()
 	}()
 
-	WaitPendingLoads(time.Second)
+	if ok := WaitPendingLoads(time.Second); !ok {
+		t.Fatal("WaitPendingLoads(time.Second) = false after loads completed, want true")
+	}
 	wg.Wait()
-	WaitPendingLoads(time.Second)
+	if ok := WaitPendingLoads(time.Second); !ok {
+		t.Fatal("final WaitPendingLoads(time.Second) = false, want true")
+	}
 }

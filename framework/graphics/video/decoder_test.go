@@ -86,10 +86,45 @@ func TestVideoDecoderEOFAndDisposeTimeout(t *testing.T) {
 			running:       true,
 		}
 		start := time.Now()
-		dec.DisposeWithTimeout(30 * time.Millisecond)
+		if ok := dec.DisposeWithTimeout(30 * time.Millisecond); ok {
+			t.Fatal("DisposeWithTimeout() = true while readerDone is blocked, want false")
+		}
 		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 			t.Fatalf("DisposeWithTimeout took %v, want bounded near 30ms", elapsed)
 		}
 		close(readerDone)
+		if ok := dec.StopWithTimeout(50 * time.Millisecond); !ok {
+			t.Fatal("StopWithTimeout() = false after readerDone closed, want true")
+		}
 	})
+}
+
+func TestVideoDecoderStopAndDisposeWithTimeoutResults(t *testing.T) {
+	if !waitReaderDone(nil, 10*time.Millisecond) {
+		t.Error("waitReaderDone(nil, ...) = false, want true")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		close(done)
+	}()
+	if !waitReaderDone(done, time.Second) {
+		t.Error("waitReaderDone on completed channel = false, want true")
+	}
+
+	dec := &VideoDecoder{Metadata: &Metadata{Width: 2, Height: 2, FPS: 30}}
+	if !dec.StopWithTimeout(10 * time.Millisecond) {
+		t.Error("StopWithTimeout without readerDone = false, want true")
+	}
+	if !dec.DisposeWithTimeout(10 * time.Millisecond) {
+		t.Error("DisposeWithTimeout without readerDone = false, want true")
+	}
+	var nilVideo *Video
+	if !nilVideo.DisposeWithTimeout(10 * time.Millisecond) {
+		t.Error("nil Video DisposeWithTimeout = false, want true")
+	}
+	if !(&Video{}).DisposeWithTimeout(10 * time.Millisecond) {
+		t.Error("Video without decoder DisposeWithTimeout = false, want true")
+	}
 }
