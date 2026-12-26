@@ -1104,13 +1104,11 @@ func (l *launcher) loadReplay(p string) (*knockoutReplay, error) {
 
 	diff := difficulty.NewDifficulty(5, 5, 5, 5)
 
-	if replay.ScoreInfo != nil && replay.ScoreInfo.Mods != nil && len(replay.ScoreInfo.Mods) > 0 {
-		modsNew := make([]rplpa.ModInfo, 0, len(replay.ScoreInfo.Mods))
-
-		for _, mod := range replay.ScoreInfo.Mods {
-			modsNew = append(modsNew, *mod)
-		}
-
+	var replayModInfos []*rplpa.ModInfo
+	if replay.ScoreInfo != nil {
+		replayModInfos = replay.ScoreInfo.Mods
+	}
+	if modsNew := difficulty.NonNilModInfos(replayModInfos); len(modsNew) > 0 {
 		diff.SetMods2(modsNew)
 	} else {
 		diff.SetMods(difficulty.Modifier(replay.Mods))
