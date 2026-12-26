@@ -7,13 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/bass"
-	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/platform"
 )
@@ -35,16 +33,23 @@ func startAudio(audioFPS float64) {
 		panic(err)
 	}
 
-	inputName := "-"
+	audioFilters := strings.TrimSpace(settings.Recording.AudioFilters)
 
-	if runtime.GOOS != "windows" {
-		pipe, err := files.NewNamedPipe(tempDir, "")
-		if err != nil {
-			panic(err)
-		}
+	encOptions, err := settings.Recording.GetAudioOptions().GenerateFFmpegArgs()
+	if err != nil {
+		panic(fmt.Sprintf("encoder \"%s\": %s", settings.Recording.AudioCodec, err))
+	}
 
-		inputName = pipe.Path()
-		audioPipe = pipe
+	procMu.Lock()
+
+	inputName, aborted, err := prepareInputPipeLocked(tempDir, &audioPipe)
+	if aborted {
+		procMu.Unlock()
+		return
+	}
+	if err != nil {
+		procMu.Unlock()
+		panic(err)
 	}
 
 	options := []string{
@@ -60,17 +65,13 @@ func startAudio(audioFPS float64) {
 		"-vn",
 	}
 
-	audioFilters := strings.TrimSpace(settings.Recording.AudioFilters)
 	if len(audioFilters) > 0 {
 		options = append(options, "-af", audioFilters)
 	}
 
 	options = append(options, "-c:a", settings.Recording.AudioCodec, "-strict", "-2")
 
-	encOptions, err := settings.Recording.GetAudioOptions().GenerateFFmpegArgs()
-	if err != nil {
-		panic(fmt.Sprintf("encoder \"%s\": %s", settings.Recording.AudioCodec, err))
-	} else if encOptions != nil {
+	if encOptions != nil {
 		options = append(options, encOptions...)
 	}
 
@@ -78,20 +79,22 @@ func startAudio(audioFPS float64) {
 
 	log.Println("Running ffmpeg with options:", options)
 
-	procMu.Lock()
 	cmdAudio, err = platform.PrepareFFMpeg("ffmpeg", options...)
-	if err != nil {
+	if err != nil || cmdAudio == nil {
+		ap, ac := detachAudioLocked()
 		procMu.Unlock()
-		panic(err)
-	}
-
-	if runtime.GOOS == "windows" {
-		audioPipe, err = cmdAudio.StdinPipe()
+		cleanupFFmpegStart(ap, ac)
 		if err != nil {
-			cmdAudio = nil
-			procMu.Unlock()
 			panic(err)
 		}
+		panic("ffmpeg's audio process could not be prepared")
+	}
+
+	if err = attachInputPipeLocked(cmdAudio, &audioPipe); err != nil {
+		ap, ac := detachAudioLocked()
+		procMu.Unlock()
+		cleanupFFmpegStart(ap, ac)
+		panic(err)
 	}
 
 	if settings.Recording.ShowFFmpegLogs {
@@ -101,11 +104,21 @@ func startAudio(audioFPS float64) {
 
 	err = cmdAudio.Start()
 	if err != nil {
-		cmdAudio = nil
+		ap, ac := detachAudioLocked()
 		procMu.Unlock()
+		cleanupFFmpegStart(ap, ac)
 		panic(fmt.Sprintf("ffmpeg's audio process failed to start! Please check if audio parameters are entered correctly or audio codec is supported by provided container. Error: %s", err))
 	}
+
 	ap := audioPipe
+	if ap == nil {
+		// Defensive: never hand a nil writer to the audio goroutine.
+		_, cmd := detachAudioLocked()
+		procMu.Unlock()
+		cleanupFFmpegStart(nil, cmd)
+		panic("ffmpeg's audio pipe was not created")
+	}
+
 	procMu.Unlock()
 
 	audioBufSize := bass.GetMixerRequiredBufferSize(1 / audioFPS)
@@ -116,34 +129,48 @@ func startAudio(audioFPS float64) {
 		audioPool <- make([]byte, audioBufSize)
 	}
 
-	audioWriteQueue = make(chan []byte, MaxAudioBuffers)
+	queue := make(chan []byte, MaxAudioBuffers)
+	audioWriteQueue = queue
 
-	endSyncAudio = &sync.WaitGroup{}
-	endSyncAudio.Add(1)
+	wg := &sync.WaitGroup{}
+	endSyncAudio = wg
+	wg.Add(1)
 
 	goroutines.RunOS(func() {
-		for data := range audioWriteQueue {
+		defer wg.Done()
+
+		for data := range queue {
 			if _, err := ap.Write(data); err != nil {
+				if isFFmpegAborted() {
+					return
+				}
+
 				panic(fmt.Sprintf("ffmpeg's audio process finished abruptly! Please check if you have enough storage or audio parameters are entered correctly. Error: %s", err))
 			}
 
 			audioPool <- data
 		}
-
-		endSyncAudio.Done()
 	})
 }
 
 func stopAudio() {
 	log.Println("Audio finished! Stopping audio pipe...")
 
-	close(audioWriteQueue)
+	procMu.Lock()
+	q, wg := audioWriteQueue, endSyncAudio
+	if q == nil || wg == nil {
+		procMu.Unlock()
+		log.Println("Audio writer was not started, skipping audio stop.")
+		return
+	}
+	close(q)
+	audioWriteQueue = nil
+	procMu.Unlock()
 
-	endSyncAudio.Wait()
+	wg.Wait()
 
 	procMu.Lock()
-	ap, ac := audioPipe, cmdAudio
-	audioPipe, cmdAudio = nil, nil
+	ap, ac := detachAudioLocked()
 	procMu.Unlock()
 
 	if ap != nil {
