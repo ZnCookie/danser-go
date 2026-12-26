@@ -2150,3 +2150,365 @@ func FuzzFromBytes(f *testing.F) {
 		}
 	})
 }
+
+// wrapRawNode wraps a raw header+payload into an aligned test buffer with a
+// valid Realm file header.
+func wrapRawNode(node []byte) ([]byte, uint64) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+	off := appendAt(buf, node)
+	data := buf.Bytes()
+	binary.LittleEndian.PutUint64(data[0:8], off)
+	copy(data[16:20], "T-DB")
+	data[20] = supportedVersion
+	return data, off
+}
+
+func TestAllocationBudgetAmplification(t *testing.T) {
+	t.Run("zero payload multiply array cannot allocate beyond shared budget", func(t *testing.T) {
+		// nodeAt permits multiply width=0 only for short-string leaves; integer
+		// arrays with width=0,size>0 must still be rejected.
+		data, off := wrapRawNode(makeHeader(false, wtypeMultiply, 0, 0xFFFFFF))
+		if _, _, err := nodeAt(data, off); err != nil {
+			t.Fatalf("nodeAt should defer multiply width=0 handling to leaf readers: %v", err)
+		}
+		if _, err := readArray(data, off); err == nil {
+			t.Fatal("integer readArray must still reject width=0 multiply array")
+		}
+	})
+
+	t.Run("small bit-packed array element budget shared across arrays", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		// A 1-bit packed array of 1M elements occupies only 128 KiB in the file
+		// but decodes to 8 MiB of uint64. With ~40 such nodes (~5 MiB file) the
+		// per-node payload check passes while total decoded uint64 exceeds 256 MiB.
+		elems := make([]uint64, 1<<20)
+		node := bitsNode(1, elems)
+		var offs []uint64
+		for i := 0; i < 40; i++ {
+			offs = append(offs, appendAt(buf, node))
+		}
+		data := buf.Bytes()
+		b := newParseBudget(len(data))
+		allowed := 0
+		for _, off := range offs {
+			if _, err := readArrayB(data, off, b); err != nil {
+				if strings.Contains(err.Error(), "budget") {
+					goto done
+				}
+				t.Fatalf("unexpected non-budget error: %v", err)
+			}
+			allowed++
+		}
+	done:
+		if allowed == len(offs) {
+			t.Fatalf("expected shared slice budget to stop before all 40 large arrays, decoded %d", allowed)
+		}
+	})
+
+	t.Run("short string leaf h.size allocation checked before make", func(t *testing.T) {
+		// Direct width=0 nullable short-string leaf: 0 payload bytes, size huge.
+		// Budget must reject before allocating ~80-byte Value elements per slot.
+		b := &parseBudget{maxCache: 16}
+		b.sliceBytes.Store(1 << 20) // 1 MiB budget
+		b.strBytes.Store(1 << 20)
+		data, off := wrapRawNode(makeHeader(false, wtypeMultiply, 0, 0xFFFFFF))
+		if _, err := readStringLeafModeLimitB(data, off, true, false, 0, false, b); err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected budget error for huge width=0 short string leaf, got %v", err)
+		}
+
+		// Non-nullable width=0 huge leaf likewise bounded.
+		if _, err := readStringLeafModeLimitB(data, off, false, false, 0, false, b); err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected budget error for huge non-nullable width=0 leaf, got %v", err)
+		}
+	})
+
+	t.Run("cross-leaf shared string refs reuse cache and bound new bytes", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		// Two different short string payloads (width 64) referenced by per-row
+		// arrays across many leaves. The shared cache prevents re-copying when
+		// the same node is referenced from many leaves, while distinct strings
+		// are charged against shared strBytes.
+		sA := appendAt(buf, multiplyNode(64, [][]byte{shortSlot(64, strings.Repeat("a", 63))}))
+		sB := appendAt(buf, multiplyNode(64, [][]byte{shortSlot(64, strings.Repeat("b", 63))}))
+		leaf1 := appendAt(buf, bitsNode(32, []uint64{sA, sB, sA, sB}))
+		leaf2 := appendAt(buf, bitsNode(32, []uint64{sB, sA, sB, sA}))
+		data := buf.Bytes()
+
+		b := newParseBudget(len(data))
+		b.strBytes.Store(130) // fits two unique 63-byte strings once, not four uncached copies
+		v1, err := readStringLeafModeLimitB(data, leaf1, false, false, 0, false, b)
+		if err != nil {
+			t.Fatalf("first leaf should succeed using cached second ref: %v", err)
+		}
+		if len(v1) != 4 || v1[0].S == "" || v1[1].S == "" {
+			t.Fatalf("unexpected values: %+v", v1)
+		}
+		// Second leaf hits cache only -> must succeed despite exhausted strBytes.
+		v2, err := readStringLeafModeLimitB(data, leaf2, false, false, 0, false, b)
+		if err != nil || len(v2) != 4 {
+			t.Fatalf("cached refs across leaves should not consume more string bytes: %v", err)
+		}
+
+	})
+
+	t.Run("distinct per-row string refs across leaves hit shared strBytes budget", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		var leafRefs []uint64
+		for i := 0; i < 8; i++ {
+			raw := appendAt(buf, ignoreNode([]byte(strings.Repeat(string(rune('a'+i)), 4096))))
+			leafRefs = append(leafRefs, appendAt(buf, bitsNode(32, []uint64{raw})))
+		}
+		b := newParseBudget(1024)
+		b.strBytes.Store(10000) // fits ~2 unique 4KB strings, not 8
+		allowed := 0
+		for _, lr := range leafRefs {
+			_, err := readStringLeafModeLimitB(buf.Bytes(), lr, false, false, 0, false, b)
+			if err != nil {
+				if strings.Contains(err.Error(), "budget") {
+					break
+				}
+				t.Fatalf("unexpected error: %v", err)
+			}
+			allowed++
+		}
+		if allowed >= len(leafRefs) || allowed == 0 {
+			t.Fatalf("expected shared strBytes to stop between 1 and %d leaves, got %d", len(leafRefs)-1, allowed)
+		}
+	})
+
+	t.Run("UUID list budget checked before decoding full leaf", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		// One large leaf with 800 UUIDs (100 full 129-byte blocks = 12900 bytes).
+		uuids := make([][]byte, 800)
+		for i := range uuids {
+			uuids[i] = make([]byte, 16)
+		}
+		payload := uuidBlockPayload(uuids, nil)
+		leaf := appendAt(buf, fixedBytesNode(payload))
+		data := buf.Bytes()
+		rem := 100 // tiny budget; payload decoding previously built 800 Values first
+		vals, err := readUUIDListLeaf(data, leaf, &rem)
+		if err == nil || !strings.Contains(err.Error(), "budget") || vals != nil {
+			t.Fatalf("expected early budget error before allocating UUID values, got len=%d err=%v", len(vals), err)
+		}
+		if rem != 100 {
+			t.Fatalf("remaining budget mutated on rejected leaf: %d", rem)
+		}
+	})
+}
+
+func TestWidthZeroShortStringLeaves(t *testing.T) {
+	buf := &bytes.Buffer{}
+	buf.Write(make([]byte, fileHeaderSize))
+	w0Size4 := appendAt(buf, makeHeader(false, wtypeMultiply, 0, 4))
+	w0Size0 := appendAt(buf, makeHeader(false, wtypeMultiply, 0, 0))
+	innerBad := appendAt(buf, append([]byte("x"), makeHeader(true, wtypeMultiply, 0, 3)...))
+	_ = innerBad
+	data := buf.Bytes()
+
+	t.Run("nodeAt accepts width zero size positive multiply", func(t *testing.T) {
+		h, payload, err := nodeAt(data, w0Size4)
+		if err != nil || h.width != 0 || h.size != 4 || len(payload) != 0 {
+			t.Fatalf("nodeAt: h=%+v payload=%d err=%v", h, len(payload), err)
+		}
+	})
+
+	t.Run("nullable scalar string column all NULL", func(t *testing.T) {
+		out := make([]Value, 4)
+		if err := decodeStringColumn(data, w0Size4, true, false, out); err != nil {
+			t.Fatalf("decodeStringColumn: %v", err)
+		}
+		for i, v := range out {
+			if !v.IsNull() {
+				t.Fatalf("out[%d] = %+v, want KindNull", i, v)
+			}
+		}
+	})
+
+	t.Run("non-nullable scalar string column all empty string", func(t *testing.T) {
+		vals, err := readStringLeaf(data, w0Size4, false)
+		if err != nil {
+			t.Fatalf("readStringLeaf: %v", err)
+		}
+		if len(vals) != 4 {
+			t.Fatalf("len=%d, want 4", len(vals))
+		}
+		for i, v := range vals {
+			if v.Kind != KindString || v.S != "" {
+				t.Fatalf("vals[%d] = %+v, want KindString empty", i, v)
+			}
+		}
+	})
+
+	t.Run("list of string width zero leaf", func(t *testing.T) {
+		rem := 4
+		vals, err := readStringLeafValuesBudget(data, w0Size4, true, false, &rem)
+		if err != nil || len(vals) != 4 || rem != 0 {
+			t.Fatalf("nullable list: len=%d rem=%d err=%v", len(vals), rem, err)
+		}
+		for _, v := range vals {
+			if !v.IsNull() {
+				t.Fatalf("list element = %+v, want null", v)
+			}
+		}
+		rem = 4
+		vals, err = readStringLeafValuesBudget(data, w0Size4, false, false, &rem)
+		if err != nil || len(vals) != 4 || rem != 0 {
+			t.Fatalf("non-nullable list: len=%d rem=%d err=%v", len(vals), rem, err)
+		}
+		for _, v := range vals {
+			if v.Kind != KindString || v.S != "" {
+				t.Fatalf("list element = %+v, want empty string", v)
+			}
+		}
+	})
+
+	t.Run("limit caps width zero output and size zero returns empty", func(t *testing.T) {
+		vals, err := readStringLeafModeLimit(data, w0Size4, true, false, 2, false)
+		if err != nil || len(vals) != 2 {
+			t.Fatalf("limit=2: len=%d err=%v", len(vals), err)
+		}
+		vals, err = readStringLeaf(data, w0Size0, true)
+		if err != nil || len(vals) != 0 {
+			t.Fatalf("size=0: len=%d err=%v", len(vals), err)
+		}
+	})
+
+	t.Run("end-to-end FromBytes and lazy Row.Get for all-null string column", func(t *testing.T) {
+		fb := &bytes.Buffer{}
+		fb.Write(make([]byte, fileHeaderSize))
+		nullLeaf := appendAt(fb, makeHeader(false, wtypeMultiply, 0, 3))
+		emptyLeaf := appendAt(fb, makeHeader(false, wtypeMultiply, 0, 3))
+		cluster := appendAt(fb, bitsNode(32, []uint64{7, nullLeaf, emptyLeaf})) // 3 rows tagged
+		typRef := appendAt(fb, bitsNode(8, []uint64{uint64(TypeString), uint64(TypeString)}))
+		nameRef := appendAt(fb, multiplyNode(32, [][]byte{shortSlot(32, "NullableS"), shortSlot(32, "EmptyS")}))
+		attrRef := appendAt(fb, bitsNode(8, []uint64{uint64(AttrNullable), 0}))
+		keyRef := appendAt(fb, bitsNode(32, []uint64{
+			decodeColKeyVal(0, TypeString, AttrNullable),
+			decodeColKeyVal(1, TypeString, 0),
+		}))
+		specRef := appendAt(fb, bitsNode(16, []uint64{typRef, nameRef, attrRef, 0, 0, keyRef}))
+		tableTop := appendAt(fb, bitsNode(16, []uint64{specRef, 0, cluster, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+		groupNames := appendAt(fb, multiplyNode(32, [][]byte{shortSlot(32, "class_W0")}))
+		groupTables := appendAt(fb, bitsNode(32, []uint64{tableTop}))
+		groupRef := appendAt(fb, bitsNode(32, []uint64{groupNames, groupTables}))
+		fdata := fb.Bytes()
+		binary.LittleEndian.PutUint64(fdata[0:8], groupRef)
+		copy(fdata[16:20], "T-DB")
+		fdata[20] = supportedVersion
+
+		f, err := FromBytes(fdata)
+		if err != nil {
+			t.Fatalf("FromBytes: %v", err)
+		}
+		tbl := f.Table("class_W0")
+		if tbl == nil || tbl.RowCount() != 3 {
+			t.Fatalf("table=%v rows=%d", tbl, tbl.RowCount())
+		}
+		for i := 0; i < 3; i++ {
+			r, err := tbl.Row(i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v, err := r.Get("NullableS"); err != nil || !v.IsNull() {
+				t.Fatalf("row %d NullableS = %+v err=%v", i, v, err)
+			}
+			if s, err := r.String("EmptyS"); err != nil || s != "" {
+				t.Fatalf("row %d EmptyS = %q err=%v", i, s, err)
+			}
+		}
+	})
+}
+
+func TestCompactAndIgnoreStringBudgetSharing(t *testing.T) {
+	t.Run("many compact leaves sharing same blob reuse cache without recopying", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		// 1 compact string entry of ~64 KiB (one string element, repeated via refs).
+		blobBytes := bytes.Repeat([]byte("x"), 64<<10)
+		blob := appendAt(buf, ignoreNode(append(blobBytes, 0)))
+		offs := appendAt(buf, bitsNode(32, []uint64{uint64(len(blobBytes) + 1)}))
+
+		// Build a string B+tree whose children are many distinct compact leaf
+		// nodes (distinct file offsets so duplicate-node guards do not fire)
+		// all pointing to the SAME offsets/blob pair. Note h.size must be 2 or 3
+		// for compact refs detection, so width 32 refs of len 2 are used.
+		const numLeaves = 64 // 64 x 64 KiB = 4 MiB if recopied per leaf
+		children := []uint64{bptreeCompactMeta}
+		for i := 0; i < numLeaves; i++ {
+			children = append(children, appendAt(buf, bitsNode(32, []uint64{offs, blob})))
+		}
+		children = append(children, (uint64(numLeaves)<<1)|1)
+		root := appendAt(buf, bitsInnerNode32(children))
+		data := buf.Bytes()
+
+		// Budget fits only 2 blobs' worth of string copies (128 KiB); without a
+		// cross-leaf compact cache all 64 leaves (4 MiB) would exceed strBytes.
+		b := newParseBudget(len(data))
+		b.strBytes.Store(128 << 10)
+		out := make([]Value, numLeaves)
+		if err := decodeStringColumnB(data, root, true, false, out, b); err != nil {
+			t.Fatalf("shared compact blob decoded repeatedly instead of cached: %v", err)
+		}
+		for i, v := range out {
+			if v.Kind != KindString || len(v.S) != len(blobBytes) {
+				t.Fatalf("out[%d] len=%d kind=%v", i, len(v.S), v.Kind)
+			}
+		}
+	})
+
+	t.Run("distinct compact blobs charged against strBytes before copying", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		var children []uint64
+		children = append(children, bptreeCompactMeta)
+		const numBlobs = 16
+		for i := 0; i < numBlobs; i++ {
+			chunk := bytes.Repeat([]byte{byte('a' + i)}, 16<<10)
+			blob := appendAt(buf, ignoreNode(chunk))
+			offs := appendAt(buf, bitsNode(32, []uint64{uint64(len(chunk))}))
+			children = append(children, appendAt(buf, bitsNode(32, []uint64{offs, blob})))
+		}
+		children = append(children, (uint64(numBlobs)<<1)|1)
+		root := appendAt(buf, bitsInnerNode32(children))
+		data := buf.Bytes()
+
+		b := newParseBudget(len(data))
+		b.strBytes.Store(64 << 10) // fits 4 x 16 KiB, far short of 16
+		out := make([]Value, numBlobs)
+		err := decodeStringColumnB(data, root, false, false, out, b)
+		if err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected strBytes budget rejection for many distinct compact blobs, got %v", err)
+		}
+	})
+
+	t.Run("direct wtypeIgnore leaf string copies charged to strBytes", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		buf.Write(make([]byte, fileHeaderSize))
+		ignoreRef := appendAt(buf, ignoreNode(bytes.Repeat([]byte("q"), 32<<10)))
+		data := buf.Bytes()
+
+		b := newParseBudget(len(data))
+		b.strBytes.Store(10 << 10) // 10 KiB < 32 KiB single string
+		if _, err := readStringLeafModeLimitB(data, ignoreRef, false, false, 0, false, b); err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected direct wtypeIgnore leaf to exceed strBytes budget, got %v", err)
+		}
+
+		// With sufficient budget it decodes, and repeated reads via ref cache do not re-charge.
+		b2 := newParseBudget(len(data))
+		b2.strBytes.Store(40 << 10)
+		if _, err := readStringLeafModeLimitB(data, ignoreRef, false, false, 0, false, b2); err != nil {
+			t.Fatalf("first read: %v", err)
+		}
+		for i := 0; i < 10; i++ {
+			if _, err := readStringLeafModeLimitB(data, ignoreRef, false, false, 0, false, b2); err != nil {
+				t.Fatalf("cached read %d should not consume strBytes: %v", i, err)
+			}
+		}
+	})
+}

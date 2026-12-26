@@ -40,6 +40,9 @@ type File struct {
 	tableByName map[string]*Table
 	totalRows   uint64
 	listBudget  atomic.Int64
+	// parseBudget is shared by parseGroup/parseTable and lazily decoded columns.
+	// Its atomic counters and mutex-protected refCache are safe for concurrent use.
+	parseBudget *parseBudget
 }
 
 // Open reads a Realm file from disk without modifying it. If a live writer
@@ -156,6 +159,7 @@ func FromBytes(data []byte) (*File, error) {
 	}
 	f := &File{data: data, topRef: topRef, Version: version, tableByName: make(map[string]*Table)}
 	f.listBudget.Store(int64(defaultListBudget(len(data))))
+	f.parseBudget = newParseBudget(len(data))
 	if err := f.parseGroup(); err != nil {
 		return nil, err
 	}
@@ -180,18 +184,18 @@ func (f *File) ResolveLink(tableName string, key uint64) (Row, error) {
 }
 
 func (f *File) parseGroup() error {
-	group, err := readArray(f.data, f.topRef)
+	group, err := readArrayB(f.data, f.topRef, f.parseBudget)
 	if err != nil {
 		return fmt.Errorf("read group: %w", err)
 	}
 	if len(group) < 2 {
 		return fmt.Errorf("group array too small (%d entries)", len(group))
 	}
-	names, err := readStringLeaf(f.data, group[0], false)
+	names, err := readStringLeafModeLimitB(f.data, group[0], false, false, 0, false, f.parseBudget)
 	if err != nil {
 		return fmt.Errorf("read table names: %w", err)
 	}
-	refs, err := readArray(f.data, group[1])
+	refs, err := readArrayB(f.data, group[1], f.parseBudget)
 	if err != nil {
 		return fmt.Errorf("read table refs: %w", err)
 	}
@@ -269,7 +273,7 @@ func (t *Table) ColumnIndex(name string) int {
 }
 
 func (f *File) parseTable(name string, tableRef uint64) (*Table, error) {
-	top, err := readArray(f.data, tableRef)
+	top, err := readArrayB(f.data, tableRef, f.parseBudget)
 	if err != nil {
 		return nil, fmt.Errorf("read table top: %w", err)
 	}
@@ -278,26 +282,26 @@ func (f *File) parseTable(name string, tableRef uint64) (*Table, error) {
 	}
 	specRef := top[0]
 	clusterRoot := top[2]
-	spec, err := readArray(f.data, specRef)
+	spec, err := readArrayB(f.data, specRef, f.parseBudget)
 	if err != nil {
 		return nil, fmt.Errorf("read spec: %w", err)
 	}
 	if len(spec) < 6 {
 		return nil, fmt.Errorf("spec too small (%d entries)", len(spec))
 	}
-	typeInts, err := readArray(f.data, spec[0])
+	typeInts, err := readArrayB(f.data, spec[0], f.parseBudget)
 	if err != nil {
 		return nil, fmt.Errorf("read spec types: %w", err)
 	}
-	attrInts, err := readArray(f.data, spec[2])
+	attrInts, err := readArrayB(f.data, spec[2], f.parseBudget)
 	if err != nil {
 		return nil, fmt.Errorf("read spec attrs: %w", err)
 	}
-	keyInts, err := readArray(f.data, spec[5])
+	keyInts, err := readArrayB(f.data, spec[5], f.parseBudget)
 	if err != nil {
 		return nil, fmt.Errorf("read spec keys: %w", err)
 	}
-	nameVals, err := readStringLeaf(f.data, spec[1], false)
+	nameVals, err := readStringLeafModeLimitB(f.data, spec[1], false, false, 0, false, f.parseBudget)
 	if err != nil {
 		return nil, fmt.Errorf("read spec column names: %w", err)
 	}
@@ -369,7 +373,7 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 		return err
 	}
 	if h.inner {
-		elems, err := readNodeElems(f.data, ref, true)
+		elems, err := readNodeElemsB(f.data, ref, true, f.parseBudget)
 		if err != nil {
 			return err
 		}
@@ -389,7 +393,7 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 		hasKeys := elems[0] != 0
 		var keys []uint64
 		if hasKeys {
-			keys, err = readArray(f.data, elems[0])
+			keys, err = readArrayB(f.data, elems[0], f.parseBudget)
 			if err != nil {
 				return fmt.Errorf("inner cluster keys: %w", err)
 			}
@@ -427,7 +431,7 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 		}
 		return nil
 	}
-	cluster, err := readArray(f.data, ref)
+	cluster, err := readArrayB(f.data, ref, f.parseBudget)
 	if err != nil {
 		return err
 	}
@@ -462,7 +466,7 @@ func (f *File) collectRows(t *Table, ref uint64, keyOffset uint64, depth int, vi
 		}
 	} else if head != 0 {
 		// General form: element 0 is a ref to the relative key array.
-		keys, err := readArrayPrefix(f.data, head, maxClusterLeafRows, true)
+		keys, err := readArrayPrefixB(f.data, head, maxClusterLeafRows, true, f.parseBudget)
 		if err != nil {
 			return fmt.Errorf("cluster keys: %w", err)
 		}
@@ -501,7 +505,7 @@ func (t *Table) columnValues(f *File, cluster uint64, colIdx int) ([]Value, erro
 	}
 	t.mu.Unlock()
 
-	clusterArr, err := readArray(f.data, cluster)
+	clusterArr, err := readArrayB(f.data, cluster, f.parseBudget)
 	if err != nil {
 		return nil, fmt.Errorf("column %q: %w", t.Columns[colIdx].Name, err)
 	}
@@ -516,7 +520,11 @@ func (t *Table) columnValues(f *File, cluster uint64, colIdx int) ([]Value, erro
 		// Fallback for manually constructed Table values without clusterRows.
 		clusterRowCount = len(t.locations)
 	}
-	values, err := decodeColumnBudget(f.data, slotRef, col, clusterRowCount, &f.listBudget)
+	b := f.parseBudget
+	if b == nil {
+		b = newParseBudget(len(f.data))
+	}
+	values, err := decodeColumnBudgetB(f.data, slotRef, col, clusterRowCount, &f.listBudget, b)
 	if err != nil {
 		return nil, err
 	}

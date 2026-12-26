@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // Kind identifies the type of a decoded cell value.
@@ -87,12 +88,22 @@ func (v Value) Timestamp() (time.Time, bool) {
 func decodeColumn(data []byte, slotRef uint64, col Column, rows int) ([]Value, error) {
 	var budget atomic.Int64
 	budget.Store(int64(defaultListBudget(len(data))))
-	return decodeColumnBudget(data, slotRef, col, rows, &budget)
+	return decodeColumnBudgetB(data, slotRef, col, rows, &budget, newParseBudget(len(data)))
 }
 
 func decodeColumnBudget(data []byte, slotRef uint64, col Column, rows int, listBudget *atomic.Int64) ([]Value, error) {
+	return decodeColumnBudgetB(data, slotRef, col, rows, listBudget, nil)
+}
+
+func decodeColumnBudgetB(data []byte, slotRef uint64, col Column, rows int, listBudget *atomic.Int64, b *parseBudget) ([]Value, error) {
 	if slotRef == 0 || rows == 0 {
 		return nil, nil
+	}
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	if err := b.takeSliceBytes(uint64(rows) * uint64(unsafe.Sizeof(Value{}))); err != nil {
+		return nil, fmt.Errorf("column %q: %w", col.Name, err)
 	}
 	out := make([]Value, rows)
 	for i := range out {
@@ -108,7 +119,7 @@ func decodeColumnBudget(data []byte, slotRef uint64, col Column, rows int, listB
 	case col.Attr&AttrList != 0:
 		// v24 collection links are TypeLink columns carrying AttrList; there is
 		// no separate LinkList column type (wire value 13 is unassigned).
-		err = decodeListColumn(data, slotRef, col, out, listBudget)
+		err = decodeListColumnB(data, slotRef, col, out, listBudget, b)
 	case col.Type == typeMixed:
 		err = errors.New("unsupported column type Mixed")
 	case col.Type == typeDecimal:
@@ -120,9 +131,9 @@ func decodeColumnBudget(data []byte, slotRef uint64, col Column, rows int, listB
 	case col.Type == TypeTimestamp:
 		err = decodeTimestampColumn(data, slotRef, out)
 	case col.Type == TypeUUID:
-		err = decodeUUIDColumn(data, slotRef, out)
+		err = decodeUUIDColumnB(data, slotRef, out, b)
 	case col.Type == TypeString || col.Type == TypeBinary:
-		err = decodeStringColumn(data, slotRef, nullable, col.Type == TypeBinary, out)
+		err = decodeStringColumnB(data, slotRef, nullable, col.Type == TypeBinary, out, b)
 	default:
 		err = decodeScalarColumn(data, slotRef, col.Type, nullable, out)
 	}
@@ -134,19 +145,26 @@ func decodeColumnBudget(data []byte, slotRef uint64, col Column, rows int, listB
 
 // collectLeafRefs returns leaf node refs in order from a leaf or B+ tree inner node.
 func collectLeafRefs(data []byte, ref uint64, depth int) ([]uint64, error) {
+	return collectLeafRefsB(data, ref, depth, nil)
+}
+
+func collectLeafRefsB(data []byte, ref uint64, depth int, b *parseBudget) ([]uint64, error) {
 	maxLeaves := len(data) / nodeHeaderSize
 	if maxLeaves < 1 {
 		maxLeaves = 1
 	}
 	visited := make(map[uint64]struct{})
 	var leaves []uint64
-	if err := collectLeafRefsWalk(data, ref, depth, visited, &leaves, maxLeaves); err != nil {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	if err := collectLeafRefsWalkB(data, ref, depth, visited, &leaves, maxLeaves, b); err != nil {
 		return nil, err
 	}
 	return leaves, nil
 }
 
-func collectLeafRefsWalk(data []byte, ref uint64, depth int, visited map[uint64]struct{}, leaves *[]uint64, maxLeaves int) error {
+func collectLeafRefsWalkB(data []byte, ref uint64, depth int, visited map[uint64]struct{}, leaves *[]uint64, maxLeaves int, b *parseBudget) error {
 	if ref == 0 {
 		return errors.New("null node reference")
 	}
@@ -157,6 +175,9 @@ func collectLeafRefsWalk(data []byte, ref uint64, depth int, visited map[uint64]
 		return fmt.Errorf("duplicate node reference at %#x", ref)
 	}
 	visited[ref] = struct{}{}
+	if err := b.takeSliceBytes(nodeHeaderSize + 64); err != nil {
+		return err
+	}
 	h, _, err := nodeAt(data, ref)
 	if err != nil {
 		return err
@@ -168,7 +189,7 @@ func collectLeafRefsWalk(data []byte, ref uint64, depth int, visited map[uint64]
 		*leaves = append(*leaves, ref)
 		return nil
 	}
-	elems, err := readNodeElems(data, ref, true)
+	elems, err := readNodeElemsB(data, ref, true, b)
 	if err != nil {
 		return err
 	}
@@ -186,7 +207,7 @@ func collectLeafRefsWalk(data []byte, ref uint64, depth int, visited map[uint64]
 		if child == 0 {
 			continue
 		}
-		if err := collectLeafRefsWalk(data, child, depth+1, visited, leaves, maxLeaves); err != nil {
+		if err := collectLeafRefsWalkB(data, child, depth+1, visited, leaves, maxLeaves, b); err != nil {
 			return err
 		}
 	}
@@ -336,7 +357,8 @@ func signedFromUint(v uint64, bits uint8) int64 {
 // a 2-ref array [seconds, nanoseconds]. Seconds is an ArrayIntNull (null
 // sentinel at element 0), nanoseconds an ArrayInteger.
 func decodeTimestampColumn(data []byte, ref uint64, out []Value) error {
-	leaves, err := collectLeafRefs(data, ref, 0)
+	b := newParseBudget(len(data))
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return err
 	}
@@ -345,7 +367,7 @@ func decodeTimestampColumn(data []byte, ref uint64, out []Value) error {
 		if idx >= len(out) {
 			break
 		}
-		written, err := decodeTimestampLeaf(data, leaf, out[idx:])
+		written, err := decodeTimestampLeafB(data, leaf, out[idx:], b)
 		if err != nil {
 			return err
 		}
@@ -355,7 +377,14 @@ func decodeTimestampColumn(data []byte, ref uint64, out []Value) error {
 }
 
 func decodeTimestampLeaf(data []byte, leaf uint64, out []Value) (int, error) {
-	refs, err := readArray(data, leaf)
+	return decodeTimestampLeafB(data, leaf, out, nil)
+}
+
+func decodeTimestampLeafB(data []byte, leaf uint64, out []Value, b *parseBudget) (int, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	refs, err := readArrayB(data, leaf, b)
 	if err != nil {
 		return 0, err
 	}
@@ -369,11 +398,11 @@ func decodeTimestampLeaf(data []byte, leaf uint64, out []Value) (int, error) {
 	} else {
 		return 0, nil
 	}
-	secs, err := readArrayPrefix(data, refs[0], secLimit, false)
+	secs, err := readArrayPrefixB(data, refs[0], secLimit, false, b)
 	if err != nil {
 		return 0, fmt.Errorf("timestamp seconds: %w", err)
 	}
-	nanos, err := readArrayPrefix(data, refs[1], nanoLimit, false)
+	nanos, err := readArrayPrefixB(data, refs[1], nanoLimit, false, b)
 	if err != nil {
 		return 0, fmt.Errorf("timestamp nanoseconds: %w", err)
 	}
@@ -435,6 +464,15 @@ const (
 // slots. A full block is 129 bytes; the final block holds only the present
 // slots. Null slots still occupy their 16 data bytes but decode to KindNull.
 func parseUUIDLeafPayload(payload []byte, leaf uint64) ([]Value, error) {
+	return parseUUIDLeafPayloadB(payload, leaf, nil, nil)
+}
+
+func parseUUIDLeafPayloadB(payload []byte, leaf uint64, remBudget *int, strBudget *parseBudget) ([]Value, error) {
+	// Reject before allocating when even the most compact packing (8 UUIDs per
+	// 129-byte block) would exceed the remaining element budget.
+	if remBudget != nil && uint64(len(payload)) > uint64(*remBudget)*uint64(uuidBlockSize) {
+		return nil, errors.New("list element budget exceeded")
+	}
 	var vals []Value
 	pos := 0
 	for pos < len(payload) {
@@ -458,6 +496,9 @@ func parseUUIDLeafPayload(payload []byte, leaf uint64) ([]Value, error) {
 				return nil, fmt.Errorf("UUID leaf at %#x: invalid block element count %d", leaf, k)
 			}
 		}
+		if remBudget != nil && len(vals)+k > *remBudget {
+			return nil, errors.New("list element budget exceeded")
+		}
 		for j := 0; j < k; j++ {
 			isNull := bitmap&(1<<uint(j)) != 0
 			dataOff := blockStart + 1 + j*uuidElementSize
@@ -468,6 +509,11 @@ func parseUUIDLeafPayload(payload []byte, leaf uint64) ([]Value, error) {
 			if isNull {
 				vals = append(vals, nullValue())
 			} else {
+				if strBudget != nil {
+					if err := strBudget.takeStrBytes(32, maxStrBudgetBytes); err != nil {
+						return nil, err
+					}
+				}
 				vals = append(vals, Value{Kind: KindUUID, S: hex.EncodeToString(raw)})
 			}
 		}
@@ -501,7 +547,14 @@ func uuidLeafPayload(data []byte, leaf uint64) (nodeHeader, []byte, error) {
 // decodeUUIDColumn reads an ArrayUUID/ArrayUUIDNull column (leaf or B+ tree) in
 // the real ArrayFixedBytes block layout.
 func decodeUUIDColumn(data []byte, ref uint64, out []Value) error {
-	leaves, err := collectLeafRefs(data, ref, 0)
+	return decodeUUIDColumnB(data, ref, out, nil)
+}
+
+func decodeUUIDColumnB(data []byte, ref uint64, out []Value, b *parseBudget) error {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return err
 	}
@@ -517,7 +570,7 @@ func decodeUUIDColumn(data []byte, ref uint64, out []Value) error {
 		if len(payload) == 0 {
 			continue
 		}
-		vals, err := parseUUIDLeafPayload(payload, leaf)
+		vals, err := parseUUIDLeafPayloadB(payload, leaf, nil, b)
 		if err != nil {
 			return err
 		}
@@ -536,7 +589,14 @@ func decodeUUIDColumn(data []byte, ref uint64, out []Value) error {
 }
 
 func decodeStringColumn(data []byte, ref uint64, nullable, isBinary bool, out []Value) error {
-	leaves, err := collectLeafRefs(data, ref, 0)
+	return decodeStringColumnB(data, ref, nullable, isBinary, out, nil)
+}
+
+func decodeStringColumnB(data []byte, ref uint64, nullable, isBinary bool, out []Value, b *parseBudget) error {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return err
 	}
@@ -545,7 +605,7 @@ func decodeStringColumn(data []byte, ref uint64, nullable, isBinary bool, out []
 		if idx >= len(out) {
 			break
 		}
-		vals, err := readStringLeafModeLimit(data, leaf, nullable, isBinary, len(out)-idx, false)
+		vals, err := readStringLeafModeLimitB(data, leaf, nullable, isBinary, len(out)-idx, false, b)
 		if err != nil {
 			return err
 		}
@@ -569,6 +629,13 @@ func readStringLeafMode(data []byte, ref uint64, nullable, isBinary bool) ([]Val
 }
 
 func readStringLeafModeLimit(data []byte, ref uint64, nullable, isBinary bool, limit int, strict bool) ([]Value, error) {
+	return readStringLeafModeLimitB(data, ref, nullable, isBinary, limit, strict, nil)
+}
+
+func readStringLeafModeLimitB(data []byte, ref uint64, nullable, isBinary bool, limit int, strict bool, b *parseBudget) ([]Value, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
 	if ref == 0 {
 		return nil, nil
 	}
@@ -579,24 +646,39 @@ func readStringLeafModeLimit(data []byte, ref uint64, nullable, isBinary bool, l
 	switch h.wtype {
 	case wtypeMultiply:
 		// Inline short strings: fixed-width slots with tail-byte length encoding.
-		if h.width == 0 && h.size == 0 {
-			return nil, nil
-		}
-		if h.width == 0 {
-			return nil, fmt.Errorf("short string slot width is zero at %#x", ref)
-		}
-		count := uint32(h.size)
+		count := uint64(h.size)
 		if limit > 0 {
-			if strict && uint64(count) > uint64(limit) {
+			if strict && count > uint64(limit) {
 				return nil, errors.New("list element budget exceeded")
 			}
-			if uint64(count) > uint64(limit) {
-				count = uint32(limit)
+			if count > uint64(limit) {
+				count = uint64(limit)
 			}
 		}
-		vals := make([]Value, 0, count)
-		for i := uint32(0); i < count; i++ {
-			slot, err := readMultiplyElem(payload, uint64(i), h.width)
+		if h.width == 0 {
+			// ArrayStringShort encodes all-NULL (nullable) or all-empty
+			// (non-nullable) leaves as width=0 with size = element count.
+			if err := b.takeSliceBytes(count * uint64(unsafe.Sizeof(Value{}))); err != nil {
+				return nil, err
+			}
+			vals := make([]Value, count)
+			if nullable {
+				for i := range vals {
+					vals[i] = nullValue()
+				}
+			} else {
+				for i := range vals {
+					vals[i] = Value{Kind: KindString, S: ""}
+				}
+			}
+			return vals, nil
+		}
+		if err := b.takeSliceBytes(count * uint64(unsafe.Sizeof(Value{}))); err != nil {
+			return nil, err
+		}
+		vals := make([]Value, 0, int(count))
+		for i := uint64(0); i < count; i++ {
+			slot, err := readMultiplyElem(payload, i, h.width)
 			if err != nil {
 				return nil, err
 			}
@@ -615,25 +697,40 @@ func readStringLeafModeLimit(data []byte, ref uint64, nullable, isBinary bool, l
 		if strict && limit > 0 && limit < 1 {
 			return nil, errors.New("list element budget exceeded")
 		}
+		key := strRefKey{ref: ref, nullable: nullable, isBinary: isBinary}
+		if cached, ok := b.cachedString(key); ok {
+			if err := b.takeSliceBytes(uint64(unsafe.Sizeof(Value{}))); err != nil {
+				return nil, err
+			}
+			return []Value{cached}, nil
+		}
 		raw := payload
 		if !isBinary {
 			raw = trimNUL(raw)
 		}
-		return []Value{{Kind: KindString, S: string(raw)}}, nil
+		if err := b.takeStrBytes(uint64(len(raw)), int64(uint64(len(data))*4)); err != nil {
+			return nil, fmt.Errorf("string leaf at %#x: %w", ref, err)
+		}
+		v := Value{Kind: KindString, S: string(raw)}
+		b.storeString(key, v)
+		if err := b.takeSliceBytes(uint64(unsafe.Sizeof(Value{}))); err != nil {
+			return nil, err
+		}
+		return []Value{v}, nil
 	case wtypeBits:
 		// Compact string leaf is always a 2- or 3-ref array; read it fully only
 		// when small, otherwise bound by limit before allocating.
 		var refs []uint64
 		if h.size == 2 || h.size == 3 {
-			refs, err = readArray(data, ref)
+			refs, err = readArrayB(data, ref, b)
 			if err != nil {
 				return nil, err
 			}
 			if isCompactStringRefs(data, refs) {
-				return readCompactStringsModeLimit(data, refs, nullable, isBinary, limit, strict)
+				return readCompactStringsModeLimitB(data, refs, nullable, isBinary, limit, strict, b)
 			}
 		} else {
-			refs, err = readArrayPrefix(data, ref, uint64(limit), strict)
+			refs, err = readArrayPrefixB(data, ref, uint64(limit), strict, b)
 			if err != nil {
 				if errors.Is(err, errArrayLimitExceeded) {
 					return nil, errArrayLimitExceeded
@@ -648,18 +745,20 @@ func readStringLeafModeLimit(data []byte, ref uint64, nullable, isBinary bool, l
 			refs = refs[:limit]
 		}
 		// Per-row refs to raw string nodes (wtypeIgnore or wtypeMultiply).
-		// Cache repeated refs and cap newly allocated bytes so shared refs
+		// Cache repeated refs across leaves and charge newly copied string
+		// bytes against the shared budget so shared refs across many leaves
 		// cannot amplify into excessive memory allocations.
-		maxBytes := uint64(len(data)) * 4
-		var allocBytes uint64
-		refCache := make(map[uint64]Value)
+		if err := b.takeSliceBytes(uint64(len(refs)) * uint64(unsafe.Sizeof(Value{}))); err != nil {
+			return nil, err
+		}
 		vals := make([]Value, 0, len(refs))
 		for _, sr := range refs {
 			if sr == 0 {
 				vals = append(vals, nullValue())
 				continue
 			}
-			if cached, ok := refCache[sr]; ok {
+			key := strRefKey{ref: sr, nullable: nullable, isBinary: isBinary}
+			if cached, ok := b.cachedString(key); ok {
 				vals = append(vals, cached)
 				continue
 			}
@@ -674,10 +773,9 @@ func readStringLeafModeLimit(data []byte, ref uint64, nullable, isBinary bool, l
 				if !isBinary {
 					raw = trimNUL(raw)
 				}
-				if uint64(len(raw)) > maxBytes || allocBytes > maxBytes-uint64(len(raw)) {
-					return nil, fmt.Errorf("string leaf at %#x exceeds byte budget (%d)", ref, maxBytes)
+				if err := b.takeStrBytes(uint64(len(raw)), int64(uint64(len(data))*4)); err != nil {
+					return nil, fmt.Errorf("string leaf at %#x: %w", ref, err)
 				}
-				allocBytes += uint64(len(raw))
 				v = Value{Kind: KindString, S: string(raw)}
 			case wtypeMultiply:
 				if sh.size != 1 {
@@ -690,16 +788,15 @@ func readStringLeafModeLimit(data []byte, ref uint64, nullable, isBinary bool, l
 				if isNull {
 					v = nullValue()
 				} else {
-					if uint64(len(s)) > maxBytes || allocBytes > maxBytes-uint64(len(s)) {
-						return nil, fmt.Errorf("string leaf at %#x exceeds byte budget (%d)", ref, maxBytes)
+					if err := b.takeStrBytes(uint64(len(s)), int64(uint64(len(data))*4)); err != nil {
+						return nil, fmt.Errorf("string leaf at %#x: %w", ref, err)
 					}
-					allocBytes += uint64(len(s))
 					v = Value{Kind: KindString, S: s}
 				}
 			default:
 				return nil, fmt.Errorf("unexpected string ref node wtype %d at %#x", sh.wtype, sr)
 			}
-			refCache[sr] = v
+			b.storeString(key, v)
 			vals = append(vals, v)
 		}
 		return vals, nil
@@ -758,7 +855,35 @@ func readCompactStringsMode(data []byte, refs []uint64, nullable, isBinary bool)
 }
 
 func readCompactStringsModeLimit(data []byte, refs []uint64, nullable, isBinary bool, limit int, strict bool) ([]Value, error) {
-	offsets, err := readArrayPrefix(data, refs[0], uint64(limit), strict)
+	return readCompactStringsModeLimitB(data, refs, nullable, isBinary, limit, strict, nil)
+}
+
+func readCompactStringsModeLimitB(data []byte, refs []uint64, nullable, isBinary bool, limit int, strict bool, b *parseBudget) ([]Value, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	var key compactCacheKey
+	if len(refs) >= 2 {
+		key = compactCacheKey{offsets: refs[0], blob: refs[1], nullable: nullable, isBinary: isBinary}
+		if len(refs) == 3 {
+			key.nulls = refs[2]
+		}
+		if cached, ok := b.cachedCompact(key); ok {
+			full := cached
+			if limit > 0 && len(full) > limit {
+				if strict {
+					return nil, errors.New("list element budget exceeded")
+				}
+				full = full[:limit]
+			}
+			return full, nil
+		}
+	}
+	// Decode and cache the full compact string set once per (offsets, blob,
+	// nulls) triple. Callers with limits apply their limit afterwards, while
+	// string bytes are charged against strBytes only on the uncached decode so
+	// many leaves sharing one blob cannot amplify copies across leaves.
+	offsets, err := readArrayPrefixB(data, refs[0], 0, false, b)
 	if err != nil {
 		if errors.Is(err, errArrayLimitExceeded) {
 			return nil, errArrayLimitExceeded
@@ -771,10 +896,13 @@ func readCompactStringsModeLimit(data []byte, refs []uint64, nullable, isBinary 
 	}
 	var nulls []uint64
 	if len(refs) == 3 {
-		nulls, err = readArrayPrefix(data, refs[2], uint64(len(offsets)), false)
+		nulls, err = readArrayPrefixB(data, refs[2], uint64(len(offsets)), false, b)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := b.takeSliceBytes(uint64(len(offsets)) * uint64(unsafe.Sizeof(Value{}))); err != nil {
+		return nil, err
 	}
 	vals := make([]Value, 0, len(offsets))
 	start := uint64(0)
@@ -793,11 +921,24 @@ func readCompactStringsModeLimit(data []byte, refs []uint64, nullable, isBinary 
 			if !isBinary {
 				raw = trimNUL(raw)
 			}
+			if err := b.takeStrBytes(uint64(len(raw)), int64(uint64(len(data))*4)); err != nil {
+				return nil, fmt.Errorf("compact string exceeds budget: %w", err)
+			}
 			vals = append(vals, Value{Kind: KindString, S: string(raw)})
 		}
 		start = endRaw
 	}
-	return vals, nil
+	if len(refs) >= 2 {
+		b.storeCompact(key, vals)
+	}
+	full := vals
+	if limit > 0 && len(full) > limit {
+		if strict {
+			return nil, errors.New("list element budget exceeded")
+		}
+		full = full[:limit]
+	}
+	return full, nil
 }
 
 func trimNUL(b []byte) []byte {
@@ -810,7 +951,14 @@ func trimNUL(b []byte) []byte {
 // decodeListColumn decodes a collection column: one ref per row pointing to a
 // leaf array of elements (or a partitioned compact string layout).
 func decodeListColumn(data []byte, ref uint64, col Column, out []Value, listBudget *atomic.Int64) error {
-	leaves, err := collectLeafRefs(data, ref, 0)
+	return decodeListColumnB(data, ref, col, out, listBudget, nil)
+}
+
+func decodeListColumnB(data []byte, ref uint64, col Column, out []Value, listBudget *atomic.Int64, b *parseBudget) error {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return err
 	}
@@ -825,7 +973,7 @@ func decodeListColumn(data []byte, ref uint64, col Column, out []Value, listBudg
 		if row >= len(out) {
 			return nil
 		}
-		refs, err := readArrayPrefix(data, leaf, uint64(len(out)-row), false)
+		refs, err := readArrayPrefixB(data, leaf, uint64(len(out)-row), false, b)
 		if err != nil {
 			return err
 		}
@@ -847,7 +995,7 @@ func decodeListColumn(data []byte, ref uint64, col Column, out []Value, listBudg
 				remaining = 0
 			}
 			startRemaining := remaining
-			items, err := readListItemsBudget(data, itemRef, col, &remaining)
+			items, err := readListItemsBudgetB(data, itemRef, col, &remaining, b)
 			if err != nil {
 				return fmt.Errorf("row %d: %w", row, err)
 			}
@@ -863,7 +1011,9 @@ func decodeListColumn(data []byte, ref uint64, col Column, out []Value, listBudg
 					}
 				}
 			}
-			cache[itemRef] = items
+			if len(cache) < 4096 {
+				cache[itemRef] = items
+			}
 			out[row] = Value{Kind: KindList, List: items}
 			row++
 		}
@@ -880,14 +1030,21 @@ func readListItems(data []byte, ref uint64, col Column) ([]Value, error) {
 }
 
 func readListItemsBudget(data []byte, ref uint64, col Column, remaining *int) ([]Value, error) {
+	return readListItemsBudgetB(data, ref, col, remaining, nil)
+}
+
+func readListItemsBudgetB(data []byte, ref uint64, col Column, remaining *int, b *parseBudget) ([]Value, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
 	nullable := col.Attr&AttrNullable != 0
 	switch {
 	case col.Type == TypeString || col.Type == TypeBinary:
-		return readStringLeafValuesBudget(data, ref, nullable, col.Type == TypeBinary, remaining)
+		return readStringLeafValuesBudgetB(data, ref, nullable, col.Type == TypeBinary, remaining, b)
 	case col.Type == TypeTimestamp:
-		return readTimestampListLeaf(data, ref, remaining)
+		return readTimestampListLeafB(data, ref, remaining, b)
 	case col.Type == TypeUUID:
-		return readUUIDListLeaf(data, ref, remaining)
+		return readUUIDListLeafB(data, ref, remaining, b)
 	case col.Type == typeMixed:
 		return nil, errors.New("unsupported list element type Mixed")
 	case col.Type == typeDecimal:
@@ -897,18 +1054,25 @@ func readListItemsBudget(data []byte, ref uint64, col Column, remaining *int) ([
 	case col.Type == typeTypedLink:
 		return nil, errors.New("unsupported list element type TypedLink")
 	default:
-		return scalarListLeafBudget(data, ref, col.Type, nullable, remaining)
+		return scalarListLeafBudgetB(data, ref, col.Type, nullable, remaining, b)
 	}
 }
 
 func readTimestampListLeaf(data []byte, ref uint64, remaining *int) ([]Value, error) {
-	leaves, err := collectLeafRefs(data, ref, 0)
+	return readTimestampListLeafB(data, ref, remaining, nil)
+}
+
+func readTimestampListLeafB(data []byte, ref uint64, remaining *int, b *parseBudget) ([]Value, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return nil, err
 	}
 	var vals []Value
 	for _, leaf := range leaves {
-		refs, err := readArray(data, leaf)
+		refs, err := readArrayB(data, leaf, b)
 		if err != nil {
 			return nil, err
 		}
@@ -929,8 +1093,11 @@ func readTimestampListLeaf(data []byte, ref uint64, remaining *int) ([]Value, er
 		if count == 0 {
 			continue
 		}
+		if err := b.takeSliceBytes(uint64(count) * uint64(unsafe.Sizeof(Value{}))); err != nil {
+			return nil, err
+		}
 		sub := make([]Value, count)
-		written, err := decodeTimestampLeaf(data, leaf, sub)
+		written, err := decodeTimestampLeafB(data, leaf, sub, b)
 		if err != nil {
 			return nil, err
 		}
@@ -942,7 +1109,14 @@ func readTimestampListLeaf(data []byte, ref uint64, remaining *int) ([]Value, er
 }
 
 func readUUIDListLeaf(data []byte, ref uint64, remaining *int) ([]Value, error) {
-	leaves, err := collectLeafRefs(data, ref, 0)
+	return readUUIDListLeafB(data, ref, remaining, nil)
+}
+
+func readUUIDListLeafB(data []byte, ref uint64, remaining *int, b *parseBudget) ([]Value, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return nil, err
 	}
@@ -955,12 +1129,12 @@ func readUUIDListLeaf(data []byte, ref uint64, remaining *int) ([]Value, error) 
 		if len(payload) == 0 {
 			continue
 		}
-		sub, err := parseUUIDLeafPayload(payload, leaf)
+		sub, err := parseUUIDLeafPayloadB(payload, leaf, remaining, b)
 		if err != nil {
 			return nil, err
 		}
-		if len(sub) > *remaining {
-			return nil, errors.New("list element budget exceeded")
+		if err := b.takeSliceBytes(uint64(len(sub)) * uint64(unsafe.Sizeof(Value{}))); err != nil {
+			return nil, err
 		}
 		vals = append(vals, sub...)
 		*remaining -= len(sub)
@@ -977,7 +1151,14 @@ func scalarListLeaf(data []byte, ref uint64, typ ColumnType, nullable bool) ([]V
 }
 
 func scalarListLeafBudget(data []byte, ref uint64, typ ColumnType, nullable bool, remaining *int) ([]Value, error) {
-	leaves, err := collectLeafRefs(data, ref, 0)
+	return scalarListLeafBudgetB(data, ref, typ, nullable, remaining, nil)
+}
+
+func scalarListLeafBudgetB(data []byte, ref uint64, typ ColumnType, nullable bool, remaining *int, b *parseBudget) ([]Value, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return nil, err
 	}
@@ -1019,6 +1200,11 @@ func scalarListLeafBudget(data []byte, ref uint64, typ ColumnType, nullable bool
 		}
 		if n > start && n-start > uint64(*remaining) {
 			return nil, errors.New("list element budget exceeded")
+		}
+		if n > start {
+			if err := b.takeSliceBytes((n - start) * uint64(unsafe.Sizeof(Value{}))); err != nil {
+				return nil, err
+			}
 		}
 		for i := start; i < n; i++ {
 			v, err := readElemInt(payload, h, i)
@@ -1065,12 +1251,19 @@ func readStringLeafValues(data []byte, ref uint64) ([]Value, error) {
 }
 
 func readStringLeafValuesBudget(data []byte, ref uint64, nullable, isBinary bool, remaining *int) ([]Value, error) {
+	return readStringLeafValuesBudgetB(data, ref, nullable, isBinary, remaining, nil)
+}
+
+func readStringLeafValuesBudgetB(data []byte, ref uint64, nullable, isBinary bool, remaining *int, b *parseBudget) ([]Value, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
 	h, _, err := nodeAt(data, ref)
 	if err != nil {
 		return nil, err
 	}
 	if !h.inner && h.wtype == wtypeBits && (h.size == 2 || h.size == 3) {
-		refs, err := readArray(data, ref)
+		refs, err := readArrayB(data, ref, b)
 		if err != nil {
 			return nil, err
 		}
@@ -1082,7 +1275,7 @@ func readStringLeafValuesBudget(data []byte, ref uint64, nullable, isBinary bool
 				}
 				return nil, errors.New("list element budget exceeded")
 			}
-			sub, err := readCompactStringsModeLimit(data, refs, nullable, isBinary, *remaining, true)
+			sub, err := readCompactStringsModeLimitB(data, refs, nullable, isBinary, *remaining, true, b)
 			if err != nil {
 				return nil, err
 			}
@@ -1090,7 +1283,7 @@ func readStringLeafValuesBudget(data []byte, ref uint64, nullable, isBinary bool
 			return sub, nil
 		}
 	}
-	leaves, err := collectLeafRefs(data, ref, 0)
+	leaves, err := collectLeafRefsB(data, ref, 0, b)
 	if err != nil {
 		return nil, err
 	}
@@ -1103,7 +1296,7 @@ func readStringLeafValuesBudget(data []byte, ref uint64, nullable, isBinary bool
 			}
 			return nil, errors.New("list element budget exceeded")
 		}
-		sub, err := readStringLeafModeLimit(data, leaf, nullable, isBinary, *remaining, true)
+		sub, err := readStringLeafModeLimitB(data, leaf, nullable, isBinary, *remaining, true, b)
 		if err != nil {
 			return nil, err
 		}

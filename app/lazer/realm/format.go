@@ -10,7 +10,128 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+	"unsafe"
 )
+
+// parseBudget bounds cumulative slice backing-store and copied string byte
+// allocations, and caches decoded per-row string refs. One budget is shared by
+// the whole FromBytes parse and lazily across column decodes on the same File
+// (and per top-level helper call when used standalone) so many small nodes or
+// repeated cross-leaf string refs cannot amplify into unbounded memory.
+type parseBudget struct {
+	sliceBytes   atomic.Int64
+	strBytes     atomic.Int64
+	mu           sync.Mutex
+	refCache     map[strRefKey]Value
+	compactCache map[compactCacheKey][]Value
+	maxCache     int
+}
+
+type compactCacheKey struct {
+	offsets  uint64
+	blob     uint64
+	nulls    uint64
+	nullable bool
+	isBinary bool
+}
+
+type strRefKey struct {
+	ref      uint64
+	nullable bool
+	isBinary bool
+}
+
+const (
+	minSliceBudgetBytes = 128 << 20 // 128 MiB floor for small files
+	maxSliceBudgetBytes = 1 << 30   // 1 GiB ceiling for huge files
+	minStrBudgetBytes   = 64 << 20  // 64 MiB floor for copied string bytes
+	maxStrBudgetBytes   = 512 << 20 // 512 MiB ceiling for copied string bytes
+)
+
+func clampBudget(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func newParseBudget(dataLen int) *parseBudget {
+	maxCache := int(clampBudget(int64(dataLen)/16, 4096, 262144))
+	b := &parseBudget{
+		refCache:     make(map[strRefKey]Value),
+		compactCache: make(map[compactCacheKey][]Value),
+		maxCache:     maxCache,
+	}
+	b.sliceBytes.Store(clampBudget(int64(dataLen)*32, minSliceBudgetBytes, maxSliceBudgetBytes))
+	b.strBytes.Store(clampBudget(int64(dataLen)*8, minStrBudgetBytes, maxStrBudgetBytes))
+	return b
+}
+
+// atomicTake subtracts n from counter, returning false without leaving it
+// negative when n exceeds the remaining budget.
+func atomicTake(c *atomic.Int64, n int64) bool {
+	for {
+		cur := c.Load()
+		if n > cur {
+			return false
+		}
+		if c.CompareAndSwap(cur, cur-n) {
+			return true
+		}
+	}
+}
+
+func (b *parseBudget) takeSliceBytes(n uint64) error {
+	if n > uint64(math.MaxInt64) || !atomicTake(&b.sliceBytes, int64(n)) {
+		return fmt.Errorf("%w (need %d bytes)", errSliceBudgetExceeded, n)
+	}
+	return nil
+}
+
+func (b *parseBudget) takeStrBytes(n uint64, maxBudget int64) error {
+	if n > uint64(math.MaxInt64) || !atomicTake(&b.strBytes, int64(n)) {
+		return fmt.Errorf("string byte budget exceeded (%d)", maxBudget)
+	}
+	return nil
+}
+
+func (b *parseBudget) cachedString(key strRefKey) (Value, bool) {
+	b.mu.Lock()
+	v, ok := b.refCache[key]
+	b.mu.Unlock()
+	return v, ok
+}
+
+func (b *parseBudget) storeString(key strRefKey, v Value) {
+	b.mu.Lock()
+	if len(b.refCache) < b.maxCache {
+		b.refCache[key] = v
+	}
+	b.mu.Unlock()
+}
+
+// cachedCompact returns a previously decoded full compact string slice. The
+// backing array is shared and must only be read by callers.
+func (b *parseBudget) cachedCompact(key compactCacheKey) ([]Value, bool) {
+	b.mu.Lock()
+	v, ok := b.compactCache[key]
+	b.mu.Unlock()
+	return v, ok
+}
+
+func (b *parseBudget) storeCompact(key compactCacheKey, v []Value) {
+	b.mu.Lock()
+	if len(b.compactCache) < b.maxCache {
+		b.compactCache[key] = v
+	}
+	b.mu.Unlock()
+}
 
 const (
 	fileHeaderSize   = 24
@@ -195,7 +316,10 @@ func nodeAt(data []byte, off uint64) (nodeHeader, []byte, error) {
 		}
 		need = (uint64(h.size)*uint64(h.width) + 7) / 8
 	case wtypeMultiply:
-		if (h.width == 0 || h.width > 64) && h.size != 0 {
+		// Width 0 with size > 0 is legal for ArrayStringShort (nullable: all
+		// NULL, non-nullable: all empty strings); integer/multiply readers
+		// enforce their own non-zero width requirements below.
+		if h.width > 64 && h.size != 0 {
 			return nodeHeader{}, nil, fmt.Errorf("node at %#x: invalid multiply width %d", off, h.width)
 		}
 		need = uint64(h.size) * uint64(h.width)
@@ -282,28 +406,49 @@ const maxZeroWidthBitsElems = 65536
 
 var errArrayLimitExceeded = errors.New("list element budget exceeded")
 
+var errSliceBudgetExceeded = errors.New("allocation element budget exceeded")
+
 // readArray reads a leaf array of unsigned integers. Inner nodes are rejected.
 func readArray(data []byte, off uint64) ([]uint64, error) {
-	return readNodeElemsPrefix(data, off, false, 0, false)
+	return readArrayB(data, off, nil)
+}
+
+func readArrayB(data []byte, off uint64, b *parseBudget) ([]uint64, error) {
+	return readNodeElemsPrefixB(data, off, false, 0, false, b)
 }
 
 // readArrayPrefix reads up to limit elements from a leaf integer array. When
 // strict is true, an array whose declared size exceeds limit is rejected
 // before allocating.
 func readArrayPrefix(data []byte, off uint64, limit uint64, strict bool) ([]uint64, error) {
-	return readNodeElemsPrefix(data, off, false, limit, strict)
+	return readArrayPrefixB(data, off, limit, strict, nil)
+}
+
+func readArrayPrefixB(data []byte, off uint64, limit uint64, strict bool, b *parseBudget) ([]uint64, error) {
+	return readNodeElemsPrefixB(data, off, false, limit, strict, b)
 }
 
 // readNodeElems reads an array's integer elements; allowInner is true for
 // B+ tree / cluster inner nodes.
 func readNodeElems(data []byte, off uint64, allowInner bool) ([]uint64, error) {
-	return readNodeElemsPrefix(data, off, allowInner, 0, false)
+	return readNodeElemsB(data, off, allowInner, nil)
+}
+
+func readNodeElemsB(data []byte, off uint64, allowInner bool, b *parseBudget) ([]uint64, error) {
+	return readNodeElemsPrefixB(data, off, allowInner, 0, false, b)
 }
 
 // readNodeElemsPrefix reads up to limit elements (all elements when limit == 0)
 // from an integer array node. When strict is true and limit > 0, declaring more
 // than limit elements returns an error before any slice allocation.
 func readNodeElemsPrefix(data []byte, off uint64, allowInner bool, limit uint64, strict bool) ([]uint64, error) {
+	return readNodeElemsPrefixB(data, off, allowInner, limit, strict, nil)
+}
+
+func readNodeElemsPrefixB(data []byte, off uint64, allowInner bool, limit uint64, strict bool, b *parseBudget) ([]uint64, error) {
+	if b == nil {
+		b = newParseBudget(len(data))
+	}
 	if off == 0 {
 		return nil, errors.New("null array reference")
 	}
@@ -334,6 +479,9 @@ func readNodeElemsPrefix(data []byte, off uint64, allowInner bool, limit uint64,
 					count = limit
 				}
 			}
+			if err := b.takeSliceBytes(count * uint64(unsafe.Sizeof(uint64(0)))); err != nil {
+				return nil, fmt.Errorf("array at %#x: %w", off, err)
+			}
 			return make([]uint64, count), nil
 		}
 		if uint64(h.size) > uint64(len(payload))*8/uint64(h.width) {
@@ -347,6 +495,9 @@ func readNodeElemsPrefix(data []byte, off uint64, allowInner bool, limit uint64,
 			if count > limit {
 				count = limit
 			}
+		}
+		if err := b.takeSliceBytes(count * uint64(unsafe.Sizeof(uint64(0)))); err != nil {
+			return nil, fmt.Errorf("array at %#x: %w", off, err)
 		}
 		out := make([]uint64, 0, count)
 		for i := uint64(0); i < count; i++ {
@@ -373,6 +524,9 @@ func readNodeElemsPrefix(data []byte, off uint64, allowInner bool, limit uint64,
 			if count > limit {
 				count = limit
 			}
+		}
+		if err := b.takeSliceBytes(count * uint64(unsafe.Sizeof(uint64(0)))); err != nil {
+			return nil, fmt.Errorf("array at %#x: %w", off, err)
 		}
 		out := make([]uint64, 0, count)
 		for i := uint64(0); i < count; i++ {
