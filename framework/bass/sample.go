@@ -33,6 +33,9 @@ type SampleChannel struct {
 
 type Sample struct {
 	bassSample C.DWORD
+	// generation records the BASS instance epoch this HSAMPLE belongs to and is
+	// only read under bassMu (inside withInitRLock/withMixerRLock).
+	generation uint64
 }
 
 var (
@@ -103,8 +106,12 @@ func stopSampleLocked(channel *SampleChannel, bassReady bool) {
 		return
 	}
 
+	// Channels are added to the mixer with BASS_MIXER_CHAN_AUTOFREE
+	// (BASS_STREAM_AUTOFREE), so BASS automatically frees the source HSTREAM
+	// when it is removed from the mixer. Calling BASS_ChannelFree afterwards
+	// would double-release the handle (and could free an unrelated stream if
+	// the handle was reused). Only explicit removal is performed here.
 	C.BASS_Mixer_ChannelRemove(channel.channel)
-	C.BASS_ChannelFree(channel.channel)
 }
 
 func NewSample(path string) *Sample {
@@ -127,6 +134,7 @@ func NewSampleData(data []byte) *Sample {
 	sample := new(Sample)
 
 	withInitRLock(func() {
+		sample.generation = bassEpoch
 		if len(data) < 1024 { // If we have useless data, create ~10ms empty sample, simpler solution than creating a flag and checking it later
 			sample.bassSample = C.BASS_SampleCreate(1024, 44100, 2, 32, C.BASS_SAMPLE_OVER_POS)
 
@@ -142,6 +150,9 @@ func NewSampleData(data []byte) *Sample {
 func (sample *Sample) GetLength() float64 {
 	var length float64
 	withInitRLock(func() {
+		if sample == nil || sample.bassSample == 0 || sample.generation != bassEpoch {
+			return
+		}
 		length = float64(C.BASS_ChannelBytes2Seconds(sample.bassSample, C.BASS_ChannelGetLength(sample.bassSample, C.BASS_POS_BYTE)))
 	})
 	return length
@@ -170,13 +181,17 @@ func (sample *Sample) PlayVLoop(volume float64) *SampleChannel {
 // in between StopLoops' cleanup and its return. Lock order: bassMu (held by
 // withMixerRLock) -> loopMu.
 func (sample *Sample) playSampleChannel(volume, balance float64, setPan, loop bool) *SampleChannel {
-	channel := &SampleChannel{source: sample.bassSample}
+	channel := &SampleChannel{source: sample.bassSample, freed: true}
 
 	if channel.source == 0 {
 		return channel
 	}
 
 	withMixerRLock(func(mixer C.HSTREAM) {
+		if sample.generation != bassEpoch {
+			// HSAMPLE belongs to a previous BASS instance already freed by Close.
+			return
+		}
 		// Hold loopMu for every channel creation so channel.channel,
 		// generation and freed are always written under loopMu as well.
 		loopMu.Lock()
@@ -186,6 +201,7 @@ func (sample *Sample) playSampleChannel(volume, balance float64, setPan, loop bo
 		channel.channel = C.BASS_SampleGetChannel(channel.source, C.BASS_SAMCHAN_STREAM|C.BASS_STREAM_DECODE)
 
 		if channel.channel == 0 {
+			channel.freed = true
 			return
 		}
 
@@ -207,6 +223,7 @@ func (sample *Sample) playSampleChannel(volume, balance float64, setPan, loop bo
 			return
 		}
 
+		channel.freed = false
 		if loop {
 			loopingStreams[channel] = 1
 		}
@@ -310,4 +327,32 @@ func PlaySample(channel *SampleChannel) {
 
 		C.BASS_Mixer_ChannelFlags(channel.channel, 0, C.BASS_MIXER_CHAN_PAUSE)
 	})
+}
+
+// rawChannelHandleForTest returns sc.channel as uint32 for handle-level probes.
+func rawChannelHandleForTest(sc *SampleChannel) uint32 {
+	if sc == nil {
+		return 0
+	}
+	loopMu.Lock()
+	defer loopMu.Unlock()
+	return uint32(sc.channel)
+}
+
+// probeRawHandleForTest queries BASS directly for a raw HSTREAM handle value
+// (captured before stop) so tests verify actual BASS handle release rather than
+// only Go-side bookkeeping flags. Must be called without concurrent BASS calls.
+func probeRawHandleForTest(h uint32) (active int, errCode int) {
+	if h == 0 {
+		return 0, -1
+	}
+	bassMu.RLock()
+	defer bassMu.RUnlock()
+	active = int(C.BASS_ChannelIsActive(C.HSTREAM(h)))
+	errCode = int(C.BASS_ErrorGetCode())
+	return active, errCode
+}
+
+func bassHandleErrorCodeForTest() int {
+	return int(C.BASS_ERROR_HANDLE)
 }
