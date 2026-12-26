@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	stdctx "context"
 	"strconv"
 	"strings"
 
@@ -15,11 +16,12 @@ type lazerReplayPopup struct {
 	*popup
 	l *launcher
 
-	entries  []lazerReplayEntry
-	filtered []lazerReplayEntry
-	loading  bool
-	loadErr  error
-	loadSeq  uint64
+	entries    []lazerReplayEntry
+	filtered   []lazerReplayEntry
+	loading    bool
+	loadErr    error
+	loadSeq    uint64
+	loadCancel stdctx.CancelFunc
 
 	searchStr   string
 	comboOpened bool
@@ -27,6 +29,7 @@ type lazerReplayPopup struct {
 	selecting      bool
 	selectErr      error
 	selectSeq      uint64
+	selectCancel   stdctx.CancelFunc
 	closeRequested bool
 }
 
@@ -38,6 +41,7 @@ func newLazerReplayPopup(l *launcher) *lazerReplayPopup {
 
 	p.internalDraw = p.drawLazerReplayPopup
 	p.setCloseListener(func() {
+		p.cancelLoads()
 		p.loadSeq++
 		p.selectSeq++
 		p.loading = false
@@ -46,6 +50,17 @@ func newLazerReplayPopup(l *launcher) *lazerReplayPopup {
 	})
 
 	return p
+}
+
+func (p *lazerReplayPopup) cancelLoads() {
+	if p.loadCancel != nil {
+		p.loadCancel()
+		p.loadCancel = nil
+	}
+	if p.selectCancel != nil {
+		p.selectCancel()
+		p.selectCancel = nil
+	}
 }
 
 func (p *lazerReplayPopup) refreshFiltered() {
@@ -64,13 +79,17 @@ func (p *lazerReplayPopup) load(realmPath string) {
 	p.loading = true
 	p.loadSeq++
 	p.selectSeq++
+	p.cancelLoads()
 	seq := p.loadSeq
+	loadCtx, loadCancel := stdctx.WithCancel(p.l.bgContext())
+	p.loadCancel = loadCancel
+	cacheRoot := p.l.lazerCacheRoot()
 
 	goroutines.Run(func() {
-		entries, err := loadLazerReplayEntries(realmPath)
+		entries, err := loadLazerReplayEntriesContext(loadCtx, realmPath, cacheRoot)
 
 		goroutines.CallNonBlockMain(func() {
-			if seq != p.loadSeq {
+			if seq != p.loadSeq || loadCtx.Err() != nil {
 				return
 			}
 
@@ -93,6 +112,10 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 		p.selectErr = errLazerNoLocalReplay
 		return
 	}
+	if !entry.Available() {
+		p.selectErr = errLazerBeatmapUnavailable
+		return
+	}
 
 	realmPath := p.l.currentLazerRealmPath()
 	cacheRoot := p.l.lazerCacheRoot()
@@ -109,6 +132,11 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 	}
 	p.selectSeq++
 	seq := p.selectSeq
+	if p.selectCancel != nil {
+		p.selectCancel()
+	}
+	selectCtx, selectCancel := stdctx.WithCancel(p.l.bgContext())
+	p.selectCancel = selectCancel
 	loadSeq := p.l.lazerLoadSeq
 	p.selecting = true
 	p.selectErr = nil
@@ -155,7 +183,7 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 					p.l.lazerMatMu.Unlock()
 				}
 				if ok {
-					err = materializeLazerSet(src, cacheRoot)
+					err = materializeLazerSet(selectCtx, src, cacheRoot)
 					if err == nil {
 						materializedDir = matched.Dir
 					}
@@ -164,7 +192,7 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 		}
 
 		goroutines.CallNonBlockMain(func() {
-			if seq != p.selectSeq {
+			if seq != p.selectSeq || selectCtx.Err() != nil {
 				return
 			}
 
@@ -305,27 +333,59 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 
 		clipper := imgui.NewListClipper()
 		defer clipper.Destroy()
+
+		rowIDs := make([]string, len(p.filtered))
+		usedIDs := make(map[string]bool, len(p.filtered))
+		for idx := range p.filtered {
+			base := ""
+			if p.filtered[idx].Score.ID != "" {
+				base = sanitizeImGuiID(p.filtered[idx].Score.ID)
+			}
+			if base == "" {
+				base = "idx" + strconv.Itoa(idx)
+			}
+			id := base
+			for n := 1; usedIDs[id]; n++ {
+				id = base + "_" + strconv.Itoa(n)
+			}
+			usedIDs[id] = true
+			rowIDs[idx] = id
+		}
+
 		clipper.Begin(int32(len(p.filtered)))
 		for clipper.Step() {
 			for i := int(clipper.DisplayStart()); i < int(clipper.DisplayEnd()); i++ {
 				e := &p.filtered[i]
+				avail := e.Available()
 
 				imgui.TableNextRow()
 				imgui.TableNextColumn()
+
+				if !avail {
+					imgui.BeginDisabled()
+				}
 
 				label := sanitizeImGuiLabel(e.displayPlayer())
 				if label == "" {
 					label = "-"
 				}
-				if imgui.SelectableBoolV(label+"##lazerreplay"+strconv.Itoa(i), false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
+				if imgui.SelectableBoolV(label+"##lazerreplay"+rowIDs[i], false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
 					p.selectEntry(*e)
 				}
+				hovered := imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled)
 
 				textColumn(e.mapTitle())
 				textColumn(e.displayScore())
 				textColumn(e.displayAccuracy())
 				textColumn(e.displayCombo())
 				textColumn(e.displayMods())
+
+				if !avail {
+					imgui.EndDisabled()
+					if hovered {
+						setTooltip(i18n.T("The beatmap for this Lazer replay is not available"))
+					}
+				}
 			}
 		}
 

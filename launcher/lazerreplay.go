@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"cmp"
+	stdctx "context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -407,8 +408,6 @@ func buildLazerReplayEntries(scores []lazer.Score, beatmaps []lazer.Beatmap) []l
 			md5 = bm.MD5Hash
 		} else if sc.ReplayInfo != nil && sc.ReplayInfo.BeatmapMD5 != "" {
 			md5 = sc.ReplayInfo.BeatmapMD5
-		} else if len(sc.BeatmapHash) == 32 {
-			md5 = sc.BeatmapHash
 		}
 
 		entry := lazerReplayEntry{
@@ -430,11 +429,29 @@ func buildLazerReplayEntries(scores []lazer.Score, beatmaps []lazer.Beatmap) []l
 	return entries
 }
 
-// loadLazerReplayEntries reads the local score list and beatmap metadata from
-// the configured client.realm. It does not modify the lazer installation.
-func loadLazerReplayEntries(realmPath string) ([]lazerReplayEntry, error) {
+func (e lazerReplayEntry) Available() bool {
+	return e.Beatmap != nil
+}
+
+const maxFallbackOSRParses = 256
+
+// loadLazerReplayEntries reads the local score list and loadable beatmap
+// metadata from the configured client.realm. Entries are matched against the
+// exact beatmap set the launcher can load, so unavailable maps yield entries
+// with Beatmap == nil (Available() == false). Does not modify lazer.
+func loadLazerReplayEntries(realmPath, cacheRoot string) ([]lazerReplayEntry, error) {
+	return loadLazerReplayEntriesContext(stdctx.Background(), realmPath, cacheRoot)
+}
+
+func loadLazerReplayEntriesContext(ctx stdctx.Context, realmPath, cacheRoot string) ([]lazerReplayEntry, error) {
 	if strings.TrimSpace(realmPath) == "" {
 		return nil, errLazerRealmNotConfigured
+	}
+	if ctx == nil {
+		ctx = stdctx.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	store, err := lazer.Open(realmPath, "")
@@ -447,12 +464,73 @@ func loadLazerReplayEntries(realmPath string) ([]lazerReplayEntry, error) {
 		return nil, err
 	}
 
-	beatmaps, err := store.BeatmapsWithOptions(true, false, false)
+	_, loadable, err := buildLazerBeatmapsFromStore(store, realmPath, cacheRoot)
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	return buildLazerReplayEntries(scores, beatmaps), nil
+	if _, err := backfillLazerReplayMD5s(ctx, scores, loadable); err != nil {
+		return nil, err
+	}
+
+	return buildLazerReplayEntries(scores, loadable), nil
+}
+
+// backfillLazerReplayMD5s fills missing ReplayInfo from local .osr files for
+// scores whose BeatmapHash does not already match a loadable map. At most
+// maxFallbackOSRParses files are parsed per call. Returns number parsed.
+func backfillLazerReplayMD5s(ctx stdctx.Context, scores []lazer.Score, loadable []lazer.Beatmap) (int, error) {
+	if ctx == nil {
+		ctx = stdctx.Background()
+	}
+
+	byHash := make(map[string]struct{}, len(loadable))
+	byMD5 := make(map[string]struct{}, len(loadable))
+	for i := range loadable {
+		if loadable[i].Hash != "" {
+			byHash[strings.ToLower(loadable[i].Hash)] = struct{}{}
+		}
+		if loadable[i].MD5Hash != "" {
+			byMD5[strings.ToLower(loadable[i].MD5Hash)] = struct{}{}
+		}
+	}
+
+	parses := 0
+	for i := range scores {
+		sc := &scores[i]
+		if !strings.EqualFold(sc.RulesetShort, "osu") || !sc.Replay.Exists || sc.Replay.Filename == "" || !strings.EqualFold(filepath.Ext(sc.Replay.Filename), ".osr") {
+			continue
+		}
+		if sc.ReplayInfo != nil {
+			continue
+		}
+		if sc.BeatmapHash != "" {
+			key := strings.ToLower(sc.BeatmapHash)
+			_, hitHash := byHash[key]
+			_, hitMD5 := byMD5[key]
+			if hitHash || hitMD5 {
+				continue
+			}
+		}
+		if sc.Replay.Path == "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return parses, err
+		}
+		if parses >= maxFallbackOSRParses {
+			break
+		}
+		parses++
+		info, parseErr := lazer.ParseReplayInfo(sc.Replay.Path)
+		if parseErr == nil && info != nil {
+			sc.ReplayInfo = info
+		}
+	}
+	return parses, nil
 }
 
 // replayLookupMD5 resolves the beatmap MD5 to match for a replay, preferring
@@ -482,7 +560,7 @@ func (l *launcher) findLazerBeatmapForReplay(entry lazerReplayEntry, replay *kno
 }
 
 func (l *launcher) configureSelectedLazerReplay(entry lazerReplayEntry, replay *knockoutReplay, bMap *beatmap.BeatMap) {
-	l.activateBeatmapSource(true)
+	l.activateBeatmapSource(true, false)
 	launcherConfig.CurrentMode = Replay
 	l.bld.replayPath = entry.Score.Replay.Path
 	l.bld.setMap(bMap)

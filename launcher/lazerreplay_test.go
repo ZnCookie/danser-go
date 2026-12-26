@@ -125,11 +125,11 @@ func TestBuildLazerReplayEntriesBeatmapHashMD5AndFallback(t *testing.T) {
 	if entries[1].Beatmap == nil || entries[1].MD5 != md5Hash {
 		t.Errorf("MD5 BeatmapHash match = (%v, %q), want match with %q", entries[1].Beatmap, entries[1].MD5, md5Hash)
 	}
-	if entries[2].Beatmap != nil || entries[2].MD5 != unmatchedMD5 {
-		t.Errorf("nil ReplayInfo fallback = (%v, %q), want (nil, %q)", entries[2].Beatmap, entries[2].MD5, unmatchedMD5)
+	if entries[2].Beatmap != nil || entries[2].MD5 != "" {
+		t.Errorf("nil ReplayInfo fallback = (%v, %q), want (nil, \"\")", entries[2].Beatmap, entries[2].MD5)
 	}
-	if entries[3].Beatmap != nil || entries[3].MD5 != unmatchedMD5 {
-		t.Errorf("empty ReplayInfo.BeatmapMD5 fallback = (%v, %q), want (nil, %q)", entries[3].Beatmap, entries[3].MD5, unmatchedMD5)
+	if entries[3].Beatmap != nil || entries[3].MD5 != "" {
+		t.Errorf("empty ReplayInfo.BeatmapMD5 fallback = (%v, %q), want (nil, \"\")", entries[3].Beatmap, entries[3].MD5)
 	}
 }
 
@@ -258,7 +258,7 @@ func TestLazerReplayEntryFormatting(t *testing.T) {
 func TestLoadLazerReplayEntriesErrors(t *testing.T) {
 	isolateLauncherConfig(t)
 
-	if _, err := loadLazerReplayEntries(""); err == nil {
+	if _, err := loadLazerReplayEntries("", t.TempDir()); err == nil {
 		t.Error("expected error for empty realm path")
 	}
 	dir := t.TempDir()
@@ -269,10 +269,10 @@ func TestLoadLazerReplayEntriesErrors(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "files"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadLazerReplayEntries(realm); err == nil {
+	if _, err := loadLazerReplayEntries(realm, t.TempDir()); err == nil {
 		t.Error("expected error for invalid realm file")
 	}
-	if _, err := loadLazerReplayEntries(filepath.Join(dir, "missing.realm")); err == nil {
+	if _, err := loadLazerReplayEntries(filepath.Join(dir, "missing.realm"), t.TempDir()); err == nil {
 		t.Error("expected error for missing realm file")
 	}
 }
@@ -316,11 +316,12 @@ func makeReplayTestLauncher(t *testing.T) (*launcher, *beatmap.BeatMap, string) 
 	lazerMap.BaseDir = filepath.Join(env.DataDir(), "lazer-cache", "beatmap-sets", "abc")
 
 	l := &launcher{
-		bld:            newBuilder(),
-		currentConfig:  cfg,
-		stableBeatmaps: []*beatmap.BeatMap{stable},
-		lazerBeatmaps:  []*beatmap.BeatMap{lazerMap},
-		lazerMapsRealm: realmPath,
+		bld:              newBuilder(),
+		currentConfig:    cfg,
+		stableBeatmaps:   []*beatmap.BeatMap{stable},
+		stableMapsLoaded: true,
+		lazerBeatmaps:    []*beatmap.BeatMap{lazerMap},
+		lazerMapsRealm:   realmPath,
 	}
 	launcherConfig.ShowLazerMaps = false
 	l.applyBeatmapSource(nil)
@@ -357,6 +358,7 @@ func selectLazerReplayForTest(l *launcher, entry lazerReplayEntry) error {
 
 func TestSelectLazerReplaySwitchesSourceAndBuildsArgs(t *testing.T) {
 	l, lazerMap, realmPath := makeReplayTestLauncher(t)
+	seedPersistedShowLazerMaps(t, false)
 	osrPath := filepath.Join(t.TempDir(), "score.osr")
 	writeSyntheticOSR(t, osrPath, lazerMap.MD5)
 
@@ -368,8 +370,8 @@ func TestSelectLazerReplaySwitchesSourceAndBuildsArgs(t *testing.T) {
 		t.Fatalf("selectLazerReplayForTest: %v", err)
 	}
 
-	if !launcherConfig.ShowLazerMaps || launcherConfig.CurrentMode != Replay {
-		t.Errorf("ShowLazerMaps/mode = %v/%v, want true/Replay", launcherConfig.ShowLazerMaps, launcherConfig.CurrentMode)
+	if !l.activeLazerSource || launcherConfig.ShowLazerMaps || persistedShowLazerMaps(t) || launcherConfig.CurrentMode != Replay {
+		t.Errorf("source/mode = active:%v pref:%v persisted:%v mode:%v, want active true, pref/persisted false, mode Replay", l.activeLazerSource, launcherConfig.ShowLazerMaps, persistedShowLazerMaps(t), launcherConfig.CurrentMode)
 	}
 	if l.beatmaps[0] != lazerMap || l.bld.currentMap != lazerMap {
 		t.Errorf("active/current map not Lazer: active=%v current=%v", l.beatmaps, l.bld.currentMap)
@@ -679,8 +681,8 @@ func TestApplySelectedLazerReplayMainDoesNotBlock(t *testing.T) {
 	if err := l.applySelectedLazerReplayMain(entry, replay); err != nil {
 		t.Fatalf("applySelectedLazerReplayMain() returned error %v, want nil without blocking", err)
 	}
-	if !launcherConfig.ShowLazerMaps || launcherConfig.CurrentMode != Replay || l.bld.currentMap != lazerMap {
-		t.Fatalf("replay selection state not applied: showLazer=%v mode=%v map=%v", launcherConfig.ShowLazerMaps, launcherConfig.CurrentMode, l.bld.currentMap)
+	if !l.activeLazerSource || launcherConfig.ShowLazerMaps || launcherConfig.CurrentMode != Replay || l.bld.currentMap != lazerMap {
+		t.Fatalf("replay selection state not applied: active=%v pref=%v mode=%v map=%v", l.activeLazerSource, launcherConfig.ShowLazerMaps, launcherConfig.CurrentMode, l.bld.currentMap)
 	}
 }
 
@@ -782,7 +784,7 @@ func TestLoadLazerReplayEntriesRealDB(t *testing.T) {
 	if realmPath == "" {
 		t.Skip("set DANSER_LAZER_REALM to run real database replay check")
 	}
-	entries, err := loadLazerReplayEntries(realmPath)
+	entries, err := loadLazerReplayEntries(realmPath, t.TempDir())
 	if err != nil {
 		t.Fatalf("loadLazerReplayEntries(%q): %v", realmPath, err)
 	}

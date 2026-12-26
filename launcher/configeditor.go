@@ -1146,6 +1146,14 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 				}
 			}
 
+			if okCS && cFunc == "SkinOptions" && lb == base && strings.HasPrefix(base, settings.LazerSkinPrefix) {
+				useLazerSkins := settings.Skin.UseLazerSkins
+				if editor.current != nil && editor.current.Skin != nil {
+					useLazerSkins = editor.current.Skin.UseLazerSkins
+				}
+				lb = formatFallbackSkinLabel(base, useLazerSkins)
+			}
+
 			if _, okSearch := d.Tag.Lookup("search"); okSearch {
 				mWidth := imgui.CalcItemWidth() - imgui.CurrentStyle().FramePadding().X*2
 

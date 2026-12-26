@@ -24,11 +24,12 @@ func setupWatcher(file string, callback func(event fsnotify.Event)) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	w := watcher
 
 	goroutines.Run(func() {
 		for {
 			select {
-			case event, ok := <-watcher.Events:
+			case event, ok := <-w.Events:
 				if !ok {
 					return
 				}
@@ -38,7 +39,7 @@ func setupWatcher(file string, callback func(event fsnotify.Event)) {
 				if callback != nil {
 					callback(event)
 				}
-			case err, ok := <-watcher.Errors:
+			case err, ok := <-w.Errors:
 				if !ok {
 					return
 				}

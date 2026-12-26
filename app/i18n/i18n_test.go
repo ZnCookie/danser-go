@@ -388,3 +388,34 @@ func TestDetectEnvLanguageLCMessagesStrict(t *testing.T) {
 		})
 	}
 }
+
+func TestLazerSkinLabelTranslations(t *testing.T) {
+	origLang := GetConfiguredLanguage()
+	t.Cleanup(func() { SetLanguage(origLang) })
+
+	cases := []struct {
+		key    string
+		args   []any
+		zhWant string
+	}{
+		{"%s (Lazer)", []any{"MySkin"}, "MySkin (Lazer 皮肤)"},
+		{"%s (Lazer, %s)", []any{"MySkin", "abcd1234"}, "MySkin (Lazer 皮肤, abcd1234)"},
+		{"%s (Lazer, hidden)", []any{"MySkin"}, "MySkin (Lazer 皮肤, 已隐藏)"},
+		{"%s (Lazer, unavailable)", []any{"MySkin"}, "MySkin (Lazer 皮肤, 不可用)"},
+	}
+
+	SetLanguage(LangZhCN)
+	for _, tc := range cases {
+		if _, ok := zhUI[tc.key]; !ok {
+			t.Errorf("zhUI missing key %q", tc.key)
+		}
+		if got := Tf(tc.key, tc.args...); got != tc.zhWant {
+			t.Errorf("Chinese Tf(%q) = %q, want %q", tc.key, got, tc.zhWant)
+		}
+	}
+
+	SetLanguage(LangEn)
+	if got := Tf("%s (Lazer, hidden)", "MySkin"); got != "MySkin (Lazer, hidden)" {
+		t.Errorf("English Tf fallback = %q, want %q", got, "MySkin (Lazer, hidden)")
+	}
+}

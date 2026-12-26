@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	stdctx "context"
 	"sync"
 	"time"
 
@@ -44,7 +45,8 @@ type timePopup struct {
 	lastStart int32
 	lastEnd   int32
 
-	ensureMaterialized func(*beatmap.BeatMap) error
+	ensureMaterialized func(stdctx.Context, *beatmap.BeatMap) error
+	graphCancel        stdctx.CancelFunc
 
 	loadMu     sync.Mutex
 	loadActive int
@@ -151,6 +153,9 @@ func newTimePopup(bld *builder) *timePopup {
 	}
 
 	mP.internalDraw = mP.drawTimeMenu
+	mP.setCloseListener(func() {
+		mP.cancelGraphLoad()
+	})
 
 	settings.Gameplay.StrainGraph.XPosition = 0
 	settings.Gameplay.StrainGraph.YPosition = 0
@@ -165,6 +170,13 @@ func newTimePopup(bld *builder) *timePopup {
 	settings.Gameplay.StrainGraph.Outline.InnerOpacity = 1
 
 	return mP
+}
+
+func (m *timePopup) cancelGraphLoad() {
+	if m.graphCancel != nil {
+		m.graphCancel()
+		m.graphCancel = nil
+	}
 }
 
 func (m *timePopup) drawTimeMenu() {
@@ -224,68 +236,90 @@ func (m *timePopup) drawTimeMenu() {
 	sliderIntReset(i18n.T("Audio offset"), &m.bld.offset, -300, 300, "%dms")
 }
 
+func (m *timePopup) loadStrainGraphAsync(bMap *beatmap.BeatMap) {
+	m.cancelGraphLoad()
+	m.sGraph = nil
+	m.graphMap = nil
+	m.graphSeq++
+
+	if bMap == nil {
+		m.graphStatus = "No map selected"
+		return
+	}
+
+	m.graphStatus = "Loading graph..."
+	graphCtx, graphCancel := stdctx.WithCancel(stdctx.Background())
+	m.graphCancel = graphCancel
+	graphMap := cloneBeatmapForStrainGraph(bMap)
+	diffCalc := performance.GetDifficultyCalculator()
+	seq := m.graphSeq
+	ensureMat := m.ensureMaterialized
+
+	m.beginLoad()
+	goroutines.Run(func() {
+		var (
+			peaks  api.StrainPeaks
+			failed bool
+		)
+		func() {
+			defer m.endLoad()
+			defer func() {
+				if err := recover(); err != nil { //TODO: Technically should be fixed but unexpected parsing problem won't crash whole process
+					failed = true
+				}
+			}()
+
+			if graphCtx.Err() != nil {
+				return
+			}
+			if ensureMat != nil {
+				if err := ensureMat(graphCtx, bMap); err != nil {
+					failed = graphCtx.Err() == nil
+					return
+				}
+			}
+			if graphCtx.Err() != nil {
+				return
+			}
+
+			beatmap.ParseTimingPointsAndPauses(graphMap)
+			if graphCtx.Err() != nil {
+				return
+			}
+			beatmap.ParseObjects(graphMap, true, false)
+			if len(graphMap.HitObjects) == 0 {
+				failed = true
+				return
+			}
+			if graphCtx.Err() != nil {
+				return
+			}
+
+			peaks = diffCalc.CalculateStrainPeaks(graphMap, graphMap.Diff)
+		}()
+
+		if graphCtx.Err() != nil {
+			return
+		}
+		goroutines.CallNonBlockMain(func() {
+			if graphCtx.Err() != nil || m.graphSeq != seq || m.timeCMap != bMap {
+				return
+			}
+			if failed {
+				m.graphStatus = "Failed to load"
+				return
+			}
+			m.graphMap = graphMap
+			m.peaks = peaks
+			m.graphStatus = ""
+		})
+	})
+}
+
 func (m *timePopup) drawStrainGraph() {
 	if m.timeCMap != m.bld.currentMap {
-		m.sGraph = nil
-		m.graphMap = nil
 		m.timeCMap = m.bld.currentMap
-		m.graphSeq++
-
-		if m.timeCMap == nil {
-			m.graphStatus = "No map selected"
-		} else {
-			m.graphStatus = "Loading graph..."
-			bMap := m.timeCMap
-			graphMap := cloneBeatmapForStrainGraph(bMap)
-			diffCalc := performance.GetDifficultyCalculator()
-			seq := m.graphSeq
-			ensureMat := m.ensureMaterialized
-
-			m.beginLoad()
-			goroutines.Run(func() {
-				var (
-					peaks  api.StrainPeaks
-					failed bool
-				)
-				func() {
-					defer m.endLoad()
-					defer func() {
-						if err := recover(); err != nil { //TODO: Technically should be fixed but unexpected parsing problem won't crash whole process
-							failed = true
-						}
-					}()
-
-					if ensureMat != nil {
-						if err := ensureMat(bMap); err != nil {
-							failed = true
-							return
-						}
-					}
-
-					beatmap.ParseTimingPointsAndPauses(graphMap)
-					beatmap.ParseObjects(graphMap, true, false)
-					if len(graphMap.HitObjects) == 0 {
-						failed = true
-						return
-					}
-
-					peaks = diffCalc.CalculateStrainPeaks(graphMap, graphMap.Diff)
-				}()
-
-				goroutines.CallNonBlockMain(func() {
-					if m.graphSeq != seq || m.timeCMap != bMap {
-						return
-					}
-					if failed {
-						m.graphStatus = "Failed to load"
-						return
-					}
-					m.graphMap = graphMap
-					m.peaks = peaks
-					m.graphStatus = ""
-				})
-			})
-		}
+		m.loadStrainGraphAsync(m.timeCMap)
 	}
 
 	sHeight := 70

@@ -7,8 +7,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/app/skin"
@@ -25,36 +27,41 @@ type lazerSkinCacheKey struct {
 	exists    bool
 	modTime   time.Time
 	size      int64
+	lang      string
 }
+
+var activeLazerSkinProvider atomic.Pointer[lazerSkinOptionsProvider]
 
 // lazerSkinOptionsProvider supplies combo options for skin settings when
 // UseLazerSkins is enabled. Both successes and failures are cached by realm
-// path, existence, mtime, and size so the settings editor does not reopen the
-// Realm file or spam logs on every frame. os.Stat calls are throttled and
-// Realm reads execute off the ImGui main thread.
+// path, existence, mtime, size, and language so the settings editor does not
+// reopen the Realm file or spam logs on every frame. os.Stat calls are
+// throttled and both stat and Realm reads execute off the ImGui main thread.
 type lazerSkinOptionsProvider struct {
 	getConfig func() *settings.Config
 	now       func() time.Time
 	loadSkins func(realmPath string) ([]lazer.Skin, error)
 
-	mu            sync.Mutex
-	key           lazerSkinCacheKey
-	hasCache      bool
-	cachedOptions []string
-	valid         bool
-	lastErr       string
-	lastErrAt     time.Time
-	lastStatLogAt time.Time
+	mu             sync.Mutex
+	key            lazerSkinCacheKey
+	hasCache       bool
+	cachedOptions  []string
+	lastKnownNames map[string]string
+	valid          bool
+	lastErr        string
+	lastErrAt      time.Time
+	lastStatLogAt  time.Time
 
-	loading    bool
-	loadingKey lazerSkinCacheKey
-	gen        uint64
+	loading          bool
+	loadingRealmPath string
+	gen              uint64
 
 	hasStat       bool
 	lastRealmPath string
 	lastStatCheck time.Time
 	lastStatKey   lazerSkinCacheKey
 	lastStatErr   error
+	statInFlight  bool
 }
 
 // buildLazerSkinOptions converts lazer Skin rows into combo entries of the form
@@ -62,6 +69,11 @@ type lazerSkinOptionsProvider struct {
 // Names containing "##" or trailing "#" are sanitized for ImGui, and duplicate
 // display names (case-insensitive) are disambiguated with a short ID suffix.
 func buildLazerSkinOptions(skins []lazer.Skin) []string {
+	opts, _ := buildLazerSkinOptionsWithNames(skins)
+	return opts
+}
+
+func buildLazerSkinOptionsWithNames(skins []lazer.Skin) ([]string, map[string]string) {
 	type skinEntry struct {
 		id      string
 		name    string
@@ -107,16 +119,19 @@ func buildLazerSkinOptions(skins []lazer.Skin) []string {
 	}
 
 	opts := make([]string, 0, len(eligible)+1)
+	names := make(map[string]string, len(eligible))
 	for _, entry := range eligible {
-		label := entry.name + " (Lazer)"
+		label := i18n.Tf("%s (Lazer)", entry.name)
 		if nameCounts[entry.lowName] > 1 {
 			suffix := entry.shortID
 			if shortCounts[entry.lowName+"\x00"+strings.ToLower(entry.shortID)] > 1 {
 				suffix = entry.id
 			}
-			label = entry.name + " (Lazer, " + suffix + ")"
+			label = i18n.Tf("%s (Lazer, %s)", entry.name, suffix)
 		}
-		opts = append(opts, settings.LazerSkinPrefix+entry.id+"|"+label)
+		val := settings.LazerSkinPrefix + entry.id
+		opts = append(opts, val+"|"+label)
+		names[val] = entry.name
 	}
 
 	slices.SortFunc(opts, func(a, b string) int {
@@ -135,7 +150,37 @@ func buildLazerSkinOptions(skins []lazer.Skin) []string {
 		return strings.Compare(va, vb)
 	})
 
-	return append([]string{"default"}, opts...)
+	return append([]string{"default"}, opts...), names
+}
+
+// formatFallbackSkinLabel formats a selected lazer: skin value that is not in
+// the current combo candidates so the editor never shows a bare 32-char ID.
+func (p *lazerSkinOptionsProvider) formatFallbackSkinLabel(val string, useLazerSkins bool) string {
+	display := ""
+	if p != nil {
+		p.mu.Lock()
+		display = p.lastKnownNames[val]
+		p.mu.Unlock()
+	}
+	if display == "" {
+		id := strings.TrimPrefix(val, settings.LazerSkinPrefix)
+		if len(id) > 8 {
+			id = id[:8]
+		}
+		display = id
+		if display == "" {
+			display = val
+		}
+	}
+
+	if !useLazerSkins {
+		return i18n.Tf("%s (Lazer, hidden)", display)
+	}
+	return i18n.Tf("%s (Lazer, unavailable)", display)
+}
+
+func formatFallbackSkinLabel(val string, useLazerSkins bool) string {
+	return activeLazerSkinProvider.Load().formatFallbackSkinLabel(val, useLazerSkins)
 }
 
 func defaultLoadLazerSkins(realmPath string) ([]lazer.Skin, error) {
@@ -160,37 +205,21 @@ func (p *lazerSkinOptionsProvider) fetchSkins(realmPath string) ([]lazer.Skin, e
 	return defaultLoadLazerSkins(realmPath)
 }
 
-func (p *lazerSkinOptionsProvider) statRealmLocked(realmPath string) (lazerSkinCacheKey, error) {
-	now := p.nowTime()
-	if p.hasStat && p.lastRealmPath == realmPath && now.Sub(p.lastStatCheck) < skinStatThrottle {
-		return p.lastStatKey, p.lastStatErr
-	}
-
-	p.lastRealmPath = realmPath
-	p.lastStatCheck = now
-	p.hasStat = true
-
+func statLazerRealm(realmPath string, lang string) (lazerSkinCacheKey, error) {
+	key := lazerSkinCacheKey{realmPath: realmPath, lang: lang}
 	info, err := os.Stat(realmPath)
 	if err != nil {
-		p.lastStatKey = lazerSkinCacheKey{realmPath: realmPath}
-		p.lastStatErr = err
-		return p.lastStatKey, err
+		return key, err
 	}
 	if !info.Mode().IsRegular() {
 		err = fmt.Errorf("realm path %q is not a regular file", realmPath)
-		p.lastStatKey = lazerSkinCacheKey{realmPath: realmPath}
-		p.lastStatErr = err
-		return p.lastStatKey, err
+		return key, err
 	}
 
-	p.lastStatKey = lazerSkinCacheKey{
-		realmPath: realmPath,
-		exists:    true,
-		modTime:   info.ModTime(),
-		size:      info.Size(),
-	}
-	p.lastStatErr = nil
-	return p.lastStatKey, nil
+	key.exists = true
+	key.modTime = info.ModTime()
+	key.size = info.Size()
+	return key, nil
 }
 
 func (p *lazerSkinOptionsProvider) cacheErrorLocked(key lazerSkinCacheKey, errMsg string) {
@@ -235,32 +264,41 @@ func (p *lazerSkinOptionsProvider) applyRefreshResultLocked(key lazerSkinCacheKe
 
 	p.key = key
 	p.hasCache = true
-	p.cachedOptions = buildLazerSkinOptions(skins)
+	opts, names := buildLazerSkinOptionsWithNames(skins)
+	p.cachedOptions = opts
 	p.valid = true
 	p.lastErr = ""
+	if p.lastKnownNames == nil {
+		p.lastKnownNames = make(map[string]string, len(names))
+	}
+	for id, name := range names {
+		p.lastKnownNames[id] = name
+	}
 }
 
 // refreshSync synchronously reloads and caches Lazer skin options for realmPath.
 // Used directly by deterministic unit tests.
 func (p *lazerSkinOptionsProvider) refreshSync(realmPath string) ([]string, bool) {
 	p.mu.Lock()
+	activeLazerSkinProvider.Store(p)
 	if strings.TrimSpace(realmPath) == "" {
 		p.gen++
 		p.loading = false
 		p.hasStat = false
-		p.cacheErrorLocked(lazerSkinCacheKey{realmPath: realmPath}, "osu!lazer database path is not configured")
+		p.cacheErrorLocked(lazerSkinCacheKey{realmPath: realmPath, lang: i18n.GetLanguage()}, "osu!lazer database path is not configured")
 		p.mu.Unlock()
 		return nil, false
 	}
 
 	info, err := os.Stat(realmPath)
 	if err != nil {
+		lang := i18n.GetLanguage()
 		p.gen++
 		p.loading = false
 		p.lastRealmPath = realmPath
 		p.lastStatCheck = p.nowTime()
 		p.hasStat = true
-		p.lastStatKey = lazerSkinCacheKey{realmPath: realmPath}
+		p.lastStatKey = lazerSkinCacheKey{realmPath: realmPath, lang: lang}
 		p.lastStatErr = err
 		p.cacheErrorLocked(p.lastStatKey, "cannot stat realm: "+err.Error())
 		p.mu.Unlock()
@@ -272,6 +310,7 @@ func (p *lazerSkinOptionsProvider) refreshSync(realmPath string) ([]string, bool
 		exists:    true,
 		modTime:   info.ModTime(),
 		size:      info.Size(),
+		lang:      i18n.GetLanguage(),
 	}
 	p.lastRealmPath = realmPath
 	p.lastStatCheck = p.nowTime()
@@ -311,14 +350,64 @@ func (p *lazerSkinOptionsProvider) refreshSync(realmPath string) ([]string, bool
 	return nil, false
 }
 
+// runRefreshWorker performs os.Stat and, on cache miss, fetchSkins off the main
+// thread. p.mu is never held while calling os.Stat or fetchSkins.
+func (p *lazerSkinOptionsProvider) runRefreshWorker(gen uint64, realmPath string) {
+	defer func() {
+		p.mu.Lock()
+		p.statInFlight = false
+		p.loading = false
+		p.mu.Unlock()
+	}()
+
+	lang := i18n.GetLanguage()
+	key, statErr := statLazerRealm(realmPath, lang)
+
+	p.mu.Lock()
+	if p.gen != gen {
+		p.mu.Unlock()
+		return
+	}
+
+	p.lastRealmPath = realmPath
+	p.lastStatCheck = p.nowTime()
+	p.hasStat = true
+	p.lastStatKey = key
+	p.lastStatErr = statErr
+
+	if statErr != nil {
+		p.cacheErrorLocked(key, "cannot stat realm: "+statErr.Error())
+		p.mu.Unlock()
+		return
+	}
+
+	if p.cacheHitLocked(key) {
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+
+	skins, loadErr := p.fetchSkins(realmPath)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gen != gen {
+		return
+	}
+	// Refresh language in case it changed while skins were loading.
+	key.lang = i18n.GetLanguage()
+	p.applyRefreshResultLocked(key, skins, loadErr)
+}
+
 // options returns nil, false when Lazer skins are disabled or unavailable, so
 // the settings factory falls back to the stable Skins directory listing.
-// On cache miss or stale realm metadata, it refreshes asynchronously without
-// blocking the ImGui frame.
+// On cache miss or stale realm metadata, it dispatches os.Stat and reload to a
+// background thread and immediately returns the current cache or ["default"].
 func (p *lazerSkinOptionsProvider) options() ([]string, bool) {
 	if p == nil || p.getConfig == nil {
 		return nil, false
 	}
+	activeLazerSkinProvider.Store(p)
 
 	cfg := p.getConfig()
 	if cfg == nil || cfg.Skin == nil || !cfg.Skin.UseLazerSkins {
@@ -332,48 +421,41 @@ func (p *lazerSkinOptionsProvider) options() ([]string, bool) {
 		p.gen++
 		p.loading = false
 		p.hasStat = false
-		p.cacheErrorLocked(lazerSkinCacheKey{realmPath: realmPath}, "osu!lazer database path is not configured")
+		p.cacheErrorLocked(lazerSkinCacheKey{realmPath: realmPath, lang: i18n.GetLanguage()}, "osu!lazer database path is not configured")
 		return nil, false
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	key, err := p.statRealmLocked(realmPath)
-	if err != nil {
+	if p.loading && p.loadingRealmPath != realmPath {
 		p.gen++
 		p.loading = false
-		p.cacheErrorLocked(key, "cannot stat realm: "+err.Error())
-		return nil, false
 	}
 
-	if p.cacheHitLocked(key) {
-		if p.loading {
-			p.gen++
-			p.loading = false
+	now := p.nowTime()
+	lang := i18n.GetLanguage()
+
+	if p.hasStat && p.lastRealmPath == realmPath && now.Sub(p.lastStatCheck) < skinStatThrottle {
+		key := p.lastStatKey
+		key.lang = lang
+		if p.cacheHitLocked(key) {
+			if p.valid {
+				return p.cachedOptions, true
+			}
+			return nil, false
 		}
-		if p.valid {
-			return p.cachedOptions, true
-		}
-		return nil, false
 	}
 
-	if !p.loading || p.loadingKey != key {
+	if !p.statInFlight {
 		p.gen++
 		gen := p.gen
+		p.statInFlight = true
 		p.loading = true
-		p.loadingKey = key
+		p.loadingRealmPath = realmPath
 
 		goroutines.RunOS(func() {
-			skins, loadErr := p.fetchSkins(realmPath)
-
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if p.gen != gen {
-				return
-			}
-			p.loading = false
-			p.applyRefreshResultLocked(key, skins, loadErr)
+			p.runRefreshWorker(gen, realmPath)
 		})
 	}
 

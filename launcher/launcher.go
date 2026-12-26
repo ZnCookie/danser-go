@@ -3,6 +3,7 @@ package launcher
 import (
 	"bufio"
 	"cmp"
+	stdctx "context"
 	"errors"
 	"fmt"
 	"io"
@@ -138,7 +139,19 @@ type launcher struct {
 	lazerBgPaths          map[string]string
 	lazerMaterializedSets map[string]bool
 	lazerMatInFlight      map[string][]func(error)
+	lazerMatOrder         []string
+	lazerMatCtx           stdctx.Context
+	lazerMatCancel        stdctx.CancelFunc
 	lazerMatGen           uint64
+	bgCtx                 stdctx.Context
+	bgCancel              stdctx.CancelFunc
+	activeLazerSource     bool
+
+	stableMapsLoaded    bool
+	stableLoadPending   bool
+	stableLoadCallbacks []func()
+	pendingDropNames    []string
+	droppedFilesHandler func([]string)
 
 	configList    []string
 	currentConfig *settings.Config
@@ -211,6 +224,25 @@ type launcher struct {
 	configScrolling bool
 }
 
+var (
+	launcherCloseMu      sync.Mutex
+	launcherMainLoopMu   sync.Mutex
+	launcherMainLoopDone chan struct{}
+)
+
+func (l *launcher) bgContext() stdctx.Context {
+	if l != nil && l.bgCtx != nil {
+		return l.bgCtx
+	}
+	return stdctx.Background()
+}
+
+func (l *launcher) cancelBg() {
+	if l != nil && l.bgCancel != nil {
+		l.bgCancel()
+	}
+}
+
 func StartLauncher() {
 	defer func() {
 		var err any
@@ -227,8 +259,11 @@ func StartLauncher() {
 
 	cTime := time.Now()
 
+	bgCtx, bgCancel := stdctx.WithCancel(stdctx.Background())
 	launcher := &launcher{
 		bld:          newBuilder(),
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
 		popupStack:   make([]iPopup, 0),
 		winter:       (cTime.Month() == 12 && cTime.Day() >= 6) || (cTime.Month() < 2),
 		christmas:    cTime.Month() == 12 && cTime.Day() >= 6,
@@ -236,6 +271,7 @@ func StartLauncher() {
 		lazerSession: lazer.NewSessionCache(env.DataDir()),
 	}
 	setLauncherSession(launcher.lazerSession)
+	setLauncherSignalHook(launcher.signalShutdown)
 	setLauncherCleanupHook(launcher.disposeBeforeSessionCleanup)
 	launcher.lazerSkins = &lazerSkinOptionsProvider{
 		getConfig: func() *settings.Config { return launcher.currentConfig },
@@ -264,9 +300,22 @@ func StartLauncher() {
 			}
 		}()
 
+		loopDone := make(chan struct{})
+		launcherMainLoopMu.Lock()
+		launcherMainLoopDone = loopDone
+		launcherMainLoopMu.Unlock()
+		defer func() {
+			launcherMainLoopMu.Lock()
+			if launcherMainLoopDone == loopDone {
+				launcherMainLoopDone = nil
+			}
+			launcherMainLoopMu.Unlock()
+			close(loopDone)
+		}()
+
 		goroutines.CallMain(launcher.startContext)
 
-		for !gcontext.ShouldClose() {
+		for !gcontext.ShouldClose() && !launcher.shuttingDown.Load() {
 			goroutines.CallMain(func() {
 				if !gcontext.IsMinimized() {
 					if !gcontext.IsFocused() {
@@ -284,6 +333,9 @@ func StartLauncher() {
 		}
 	})
 
+	launcherCloseMu.Lock()
+	defer launcherCloseMu.Unlock()
+
 	if launcher.selectWindow != nil {
 		launcher.selectWindow.stopPreview()
 	}
@@ -298,20 +350,41 @@ func StartLauncher() {
 }
 
 func closeHandler(err any, stackTrace []string) {
-	if err != nil {
-		log.Println("panic:", err)
-
-		for _, s := range stackTrace {
-			log.Println(s)
-		}
-
-		cleanupLauncherSessions()
-		showMessage(mError, i18n.T("Launcher crashed with message:\n %s"), err)
-
-		os.Exit(1)
+	if err == nil {
+		log.Println("Exiting normally.")
+		return
 	}
 
-	log.Println("Exiting normally.")
+	launcherCloseMu.Lock()
+	defer launcherCloseMu.Unlock()
+
+	log.Println("panic:", err)
+
+	for _, s := range stackTrace {
+		log.Println(s)
+	}
+
+	signalLauncherShutdown()
+	gcontext.SetShouldClose(true)
+
+	launcherMainLoopMu.Lock()
+	loopDone := launcherMainLoopDone
+	launcherMainLoopMu.Unlock()
+
+	mainStopped := true
+	if loopDone != nil && !gcontext.IsMainThread() {
+		select {
+		case <-loopDone:
+			mainStopped = true
+		case <-time.After(1500 * time.Millisecond):
+			mainStopped = false
+		}
+	}
+
+	cleanupLauncherSessionsMode(mainStopped)
+	showMessage(mError, i18n.T("Launcher crashed with message:\n %s"), err)
+
+	os.Exit(1)
 }
 
 func (l *launcher) startContext() {
@@ -419,9 +492,12 @@ func (l *launcher) startContext() {
 	goroutines.RunOS(func() {
 		l.setSplashText(i18n.T("Initializing..."))
 
+		lazer.CleanupOrphanCaches(env.DataDir(), 24*time.Hour)
+
 		settings.DefaultsFactory.EncoderOptions() // preload to avoid pauses
 
-		res := l.loadBeatmaps(initRealmPath, initCacheRoot, initShowLazer, initSkipMapUpdate)
+		initLoadStable := !initShowLazer || strings.TrimSpace(initRealmPath) == ""
+		res := l.loadBeatmaps(initRealmPath, initCacheRoot, initShowLazer, initSkipMapUpdate, initLoadStable)
 
 		goroutines.CallMain(func() {
 			if initSeq == l.lazerLoadSeq {
@@ -429,17 +505,7 @@ func (l *launcher) startContext() {
 			}
 
 			gcontext.RegisterListener(func(event gcontext.DropEvent) {
-				if l.isDanserRunning() || !l.mapsLoaded || l.isLazerReplayPopupOpen() || l.isSettingsEditorOpen() {
-					return
-				}
-
-				if strings.HasSuffix(event.Names[0], ".osz") {
-					l.loadOSZs(event.Names)
-				} else if len(event.Names) > 1 {
-					l.trySelectReplaysFromPaths(event.Names)
-				} else {
-					l.trySelectReplayFromPath(event.Names[0])
-				}
+				l.handleDropEventNames(event.Names)
 			})
 
 			gcontext.RegisterListener(func(_ gcontext.CloseEvent) {
@@ -448,8 +514,9 @@ func (l *launcher) startContext() {
 
 					goroutines.Run(func() {
 						if showMessage(mQuestion, "%s", i18n.T("Recording is in progress, do you want to exit?")) {
-							l.killDanser(cmd)
-							waitAndCleanupChild(childSession, done, 3*time.Second)
+							if l.killDanser(cmd) {
+								waitAndCleanupChild(childSession, done, 3*time.Second)
+							}
 
 							gcontext.SetShouldClose(true)
 						}
@@ -457,6 +524,7 @@ func (l *launcher) startContext() {
 				} else {
 					l.shuttingDown.Store(true)
 					l.cancelPendingWatchLaunch()
+					l.cancelBg()
 				}
 			})
 		})
@@ -509,6 +577,7 @@ func (l *launcher) getSplashText() string {
 
 type beatmapLoadResult struct {
 	stableBeatmaps []*beatmap.BeatMap
+	stableLoaded   bool
 	realmPath      string
 	showLazer      bool
 	lazerIdx       lazerBeatmapIndex
@@ -519,12 +588,10 @@ func shouldShowStableDBError(showLazer bool, realmPath string) bool {
 	return !showLazer || strings.TrimSpace(realmPath) == ""
 }
 
-// loadBeatmaps performs pure I/O loading of stable and (when enabled) Lazer
-// beatmap lists. Callers must commit the returned result on the main thread
-// via commitBeatmapLoadResult.
-func (l *launcher) loadBeatmaps(realmPath, cacheRoot string, showLazer, skipMapUpdate bool) beatmapLoadResult {
-	database.Close()
-
+// loadBeatmaps performs pure I/O loading of stable (only when loadStable is
+// true) and (when showLazer is enabled) Lazer beatmap lists. Callers must commit
+// the returned result on the main thread via commitBeatmapLoadResult.
+func (l *launcher) loadBeatmaps(realmPath, cacheRoot string, showLazer, skipMapUpdate, loadStable bool) beatmapLoadResult {
 	l.setSplashText(i18n.T("Loading maps...\nThis may take a while..."))
 
 	res := beatmapLoadResult{
@@ -533,53 +600,56 @@ func (l *launcher) loadBeatmaps(realmPath, cacheRoot string, showLazer, skipMapU
 		showLazer:      showLazer,
 	}
 
-	err := database.Init()
-	if err != nil {
-		if shouldShowStableDBError(showLazer, realmPath) {
-			showMessage(mError, i18n.T("Failed to initialize database! Error: %s\nMake sure Song's folder does exist or change it to the correct directory in settings."), err)
+	if loadStable {
+		database.Close()
+
+		err := database.Init()
+		if err != nil {
+			if shouldShowStableDBError(showLazer, realmPath) {
+				showMessage(mError, i18n.T("Failed to initialize database! Error: %s\nMake sure Song's folder does exist or change it to the correct directory in settings."), err)
+			} else {
+				log.Println("Skipping Stable database initialization while using osu!lazer maps:", err)
+			}
 		} else {
-			log.Println("Skipping Stable database initialization while using osu!lazer maps:", err)
-		}
-	} else {
-		bSplash := i18n.T("Loading maps...\nThis may take a while...\n\n")
+			bSplash := i18n.T("Loading maps...\nThis may take a while...\n\n")
 
-		beatmaps := database.LoadBeatmaps(skipMapUpdate, func(stage database.ImportStage, processed, target int) {
-			switch stage {
-			case database.Discovery:
-				l.setSplashText(bSplash + i18n.T("Searching for .osu files...\n\n"))
-			case database.Comparison:
-				l.setSplashText(bSplash + i18n.T("Comparing files with database...\n\n"))
-			case database.Cleanup:
-				l.setSplashText(bSplash + i18n.T("Removing leftover maps from database...\n\n"))
-			case database.Import:
+			beatmaps := database.LoadBeatmaps(skipMapUpdate, func(stage database.ImportStage, processed, target int) {
+				switch stage {
+				case database.Discovery:
+					l.setSplashText(bSplash + i18n.T("Searching for .osu files...\n\n"))
+				case database.Comparison:
+					l.setSplashText(bSplash + i18n.T("Comparing files with database...\n\n"))
+				case database.Cleanup:
+					l.setSplashText(bSplash + i18n.T("Removing leftover maps from database...\n\n"))
+				case database.Import:
+					percent := float64(processed) / float64(target) * 100
+					l.setSplashText(bSplash + i18n.Tf("Importing maps...\n%d / %d\n%.0f%%", processed, target, percent))
+				case database.Finished:
+					l.setSplashText(bSplash + i18n.T("Finished!\n\n"))
+				}
+			})
+
+			slices.SortFunc(beatmaps, func(a, b *beatmap.BeatMap) int {
+				return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			})
+
+			bSplash = i18n.T("Calculating Star Rating...\nThis may take a while...\n\n\n")
+
+			l.setSplashText(bSplash + "\n")
+
+			database.UpdateStarRating(beatmaps, func(processed, target int, message string) {
 				percent := float64(processed) / float64(target) * 100
-				l.setSplashText(bSplash + i18n.Tf("Importing maps...\n%d / %d\n%.0f%%", processed, target, percent))
-			case database.Finished:
-				l.setSplashText(bSplash + i18n.T("Finished!\n\n"))
-			}
-		})
+				text := bSplash + fmt.Sprintf("%d / %d\n%.0f%%", processed, target, percent)
 
-		slices.SortFunc(beatmaps, func(a, b *beatmap.BeatMap) int {
-			return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
-		})
+				if message != "" {
+					text += "\n" + i18n.T(message)
+				}
+				l.setSplashText(text)
+			})
 
-		bSplash = i18n.T("Calculating Star Rating...\nThis may take a while...\n\n\n")
-
-		l.setSplashText(bSplash + "\n")
-
-		database.UpdateStarRating(beatmaps, func(processed, target int, message string) {
-			percent := float64(processed) / float64(target) * 100
-			text := bSplash + fmt.Sprintf("%d / %d\n%.0f%%", processed, target, percent)
-
-			if message != "" {
-				text += "\n" + i18n.T(message)
-			}
-			l.setSplashText(text)
-		})
-
-		res.stableBeatmaps = append(res.stableBeatmaps, beatmaps...)
-
-		//database.Close()
+			res.stableBeatmaps = append(res.stableBeatmaps, beatmaps...)
+		}
+		res.stableLoaded = true
 	}
 
 	if showLazer {
@@ -594,11 +664,61 @@ func (l *launcher) loadBeatmaps(realmPath, cacheRoot string, showLazer, skipMapU
 	return res
 }
 
+// ensureStableMapsLoaded runs Stable DB loading once off the main thread and
+// invokes all queued callbacks on the main thread afterwards. Must be called
+// on the main thread.
+func (l *launcher) ensureStableMapsLoaded(after func()) {
+	if l.stableMapsLoaded {
+		if after != nil {
+			after()
+		}
+		return
+	}
+
+	if after != nil {
+		l.stableLoadCallbacks = append(l.stableLoadCallbacks, after)
+	}
+	if l.stableLoadPending {
+		return
+	}
+
+	l.stableLoadPending = true
+	l.mapsLoaded = false
+	closeWatcher()
+	l.setSplashText(i18n.T("Loading maps...\nThis may take a while..."))
+
+	skipMapUpdate := launcherConfig.SkipMapUpdate
+	goroutines.RunOS(func() {
+		res := l.loadBeatmaps("", "", false, skipMapUpdate, true)
+
+		goroutines.CallNonBlockMain(func() {
+			l.stableLoadPending = false
+			if res.stableLoaded {
+				l.stableBeatmaps = res.stableBeatmaps
+				l.stableMapsLoaded = true
+				l.setupWatcher()
+			}
+			l.mapsLoaded = true
+			cbs := l.stableLoadCallbacks
+			l.stableLoadCallbacks = nil
+			for _, cb := range cbs {
+				if cb != nil {
+					cb()
+				}
+			}
+		})
+	})
+}
+
 // commitBeatmapLoadResult publishes results produced by loadBeatmaps onto
 // launcher state. Must be called on the main thread.
 func (l *launcher) commitBeatmapLoadResult(res beatmapLoadResult) {
-	l.stableBeatmaps = res.stableBeatmaps
 	l.lazerRealmPath = res.realmPath
+	if res.stableLoaded {
+		l.stableBeatmaps = res.stableBeatmaps
+		l.stableMapsLoaded = true
+		l.setupWatcher()
+	}
 
 	if res.showLazer {
 		if res.lazerErr != nil {
@@ -612,10 +732,19 @@ func (l *launcher) commitBeatmapLoadResult(res beatmapLoadResult) {
 	}
 
 	l.applyBeatmapSource(res.lazerErr)
-	l.setupWatcher()
 	l.reconcileSelectedMap()
 	l.syncSelectWindow()
 	l.mapsLoaded = true
+
+	if res.showLazer && res.lazerErr != nil && !l.stableMapsLoaded {
+		// Startup Lazer load failed before Stable was ever loaded: fall back to
+		// Stable via a background lazy load rather than showing an empty list.
+		l.ensureStableMapsLoaded(func() {
+			l.applyBeatmapSource(res.lazerErr)
+			l.reconcileSelectedMap()
+			l.syncSelectWindow()
+		})
+	}
 }
 
 func (l *launcher) loadLatestReplay() {
@@ -943,6 +1072,8 @@ func (l *launcher) drawMain() {
 			l.reloadMaps(nil)
 		}
 	}
+
+	l.flushPendingDrops()
 }
 
 func (l *launcher) drawSplash() {
@@ -1018,7 +1149,7 @@ func (l *launcher) drawControls() {
 		if imgui.ButtonV(i18n.T("Time/Offset")+"##timeoffset", vec2(-1, imgui.TextLineHeight()*2)) {
 			if l.timeMenu == nil {
 				l.timeMenu = newTimePopup(l.bld)
-				l.timeMenu.ensureMaterialized = l.ensureLazerBeatmapMaterialized
+				l.timeMenu.ensureMaterialized = l.ensureLazerBeatmapMaterializedContext
 
 				l.timeMenu.setCloseListener(func() {
 					if l.bld.currentMap != nil && l.bld.currentMap.LocalOffset != int(l.bld.offset.value) {
@@ -1206,31 +1337,33 @@ func (l *launcher) trySelectReplaysFromPaths(p []string) {
 		showMessage(mError, i18n.T("There were errors opening replays:\n%s"), errorCollection)
 	}
 
-	if replays != nil && len(replays) > 0 {
-		found := false
+	if len(replays) > 0 {
+		applySelection := func() bool {
+			found := false
 
-		for _, replay := range replays {
-			if bMap, ok := l.findMapByMD5(replay.parsedReplay.BeatmapMD5); ok {
-				launcherConfig.CurrentMode = Knockout
-				l.bld.setMap(bMap)
-				l.ensureLazerBeatmapMaterializedAsync(bMap, func(err error) {
-					if err != nil {
-						log.Printf("Failed to materialize beatmap for replay: %v", err)
-						return
-					}
-					if l.bld.currentMap == bMap {
-						l.prevMap = nil
-					}
-				})
+			for _, replay := range replays {
+				if bMap, ok := l.findMapByMD5(replay.parsedReplay.BeatmapMD5); ok {
+					launcherConfig.CurrentMode = Knockout
+					l.bld.setMap(bMap)
+					l.ensureLazerBeatmapMaterializedAsync(bMap, func(err error) {
+						if err != nil {
+							log.Printf("Failed to materialize beatmap for replay: %v", err)
+							return
+						}
+						if l.bld.currentMap == bMap {
+							l.prevMap = nil
+						}
+					})
 
-				found = true
-				break
+					found = true
+					break
+				}
 			}
-		}
 
-		if !found {
-			showMessage(mError, "%s", i18n.T("Replays use an unknown map. Please download the map beforehand."))
-		} else {
+			if !found {
+				return false
+			}
+
 			var finalReplays []*knockoutReplay
 
 			for _, replay := range replays {
@@ -1245,11 +1378,28 @@ func (l *launcher) trySelectReplaysFromPaths(p []string) {
 
 			l.bld.knockoutReplays = finalReplays
 			l.knockoutManager = newKnockoutManagerPopup(l.bld)
+			return true
 		}
+
+		if applySelection() {
+			return
+		}
+		if !l.stableMapsLoaded {
+			l.ensureStableMapsLoaded(func() {
+				if !applySelection() {
+					showMessage(mError, "%s", i18n.T("Replays use an unknown map. Please download the map beforehand."))
+				}
+			})
+			return
+		}
+		showMessage(mError, "%s", i18n.T("Replays use an unknown map. Please download the map beforehand."))
 	}
 }
 
 func (l *launcher) trySelectReplay(replay *knockoutReplay) {
+	if replay == nil || replay.parsedReplay == nil {
+		return
+	}
 	if bMap, ok := l.findMapByMD5(replay.parsedReplay.BeatmapMD5); ok {
 		launcherConfig.CurrentMode = Replay
 		l.bld.replayPath = replay.path
@@ -1265,6 +1415,13 @@ func (l *launcher) trySelectReplay(replay *knockoutReplay) {
 			}
 		})
 
+		return
+	}
+
+	if !l.stableMapsLoaded {
+		l.ensureStableMapsLoaded(func() {
+			l.trySelectReplay(replay)
+		})
 		return
 	}
 
@@ -1492,7 +1649,8 @@ func (l *launcher) drawLazerSourceToggle() {
 		imgui.BeginDisabled()
 	}
 
-	changed := imgui.Checkbox(i18n.T("Show Lazer maps")+"##showlazermaps", &launcherConfig.ShowLazerMaps)
+	show := l.activeLazerSource
+	changed := imgui.Checkbox(i18n.T("Show Lazer maps")+"##showlazermaps", &show)
 
 	if !hasPath {
 		imgui.EndDisabled()
@@ -1502,7 +1660,7 @@ func (l *launcher) drawLazerSourceToggle() {
 	}
 
 	if changed && l.mapsLoaded {
-		l.switchBeatmapSource(launcherConfig.ShowLazerMaps)
+		l.switchBeatmapSource(show)
 	}
 
 	if l.lazerMapsErr != nil {
@@ -2327,16 +2485,21 @@ func (l *launcher) clearActiveChild(cmd *exec.Cmd) bool {
 	return l.clearActiveChildLocked(cmd)
 }
 
-func waitAndCleanupChild(childSession *lazer.SessionCache, done chan struct{}, timeout time.Duration) {
+func waitAndCleanupChild(childSession *lazer.SessionCache, done chan struct{}, timeout time.Duration) bool {
 	if done != nil {
 		select {
 		case <-done:
 		case <-time.After(timeout):
+			if childSession != nil {
+				log.Printf("Child process did not exit within %v; skipping session cache cleanup for %s", timeout, childSession.Root())
+			}
+			return false
 		}
 	}
 	if childSession != nil {
 		_ = childSession.Cleanup()
 	}
+	return true
 }
 
 func (l *launcher) beginPendingWatchLaunch() chan struct{} {
@@ -2615,6 +2778,55 @@ func (l *launcher) openPopup(p iPopup) {
 	l.popupStack = append(l.popupStack, p)
 }
 
+const maxPendingDropNames = 64
+
+func (l *launcher) dropsBlocked() bool {
+	return !l.mapsLoaded || l.isDanserRunning() || l.isLazerReplayPopupOpen() || l.isSettingsEditorOpen()
+}
+
+func (l *launcher) handleDropEventNames(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	if l.dropsBlocked() {
+		l.pendingDropNames = append(l.pendingDropNames, append([]string(nil), names...)...)
+		if len(l.pendingDropNames) > maxPendingDropNames {
+			trimmed := make([]string, maxPendingDropNames)
+			copy(trimmed, l.pendingDropNames[len(l.pendingDropNames)-maxPendingDropNames:])
+			l.pendingDropNames = trimmed
+		}
+		return
+	}
+	l.handleDroppedFiles(append([]string(nil), names...))
+}
+
+func (l *launcher) flushPendingDrops() bool {
+	if len(l.pendingDropNames) == 0 || l.dropsBlocked() {
+		return false
+	}
+	names := l.pendingDropNames
+	l.pendingDropNames = nil
+	l.handleDroppedFiles(names)
+	return true
+}
+
+func (l *launcher) handleDroppedFiles(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	if l.droppedFilesHandler != nil {
+		l.droppedFilesHandler(names)
+		return
+	}
+	if strings.HasSuffix(names[0], ".osz") {
+		l.loadOSZs(names)
+	} else if len(names) > 1 {
+		l.trySelectReplaysFromPaths(names)
+	} else {
+		l.trySelectReplayFromPath(names[0])
+	}
+}
+
 func (l *launcher) loadOSZs(names []string) {
 	closeWatcher()
 	l.beatmapDirUpdated = false
@@ -2661,9 +2873,10 @@ func (l *launcher) reloadMaps(after func()) {
 	cacheRoot := l.lazerCacheRoot()
 	showLazer := launcherConfig.ShowLazerMaps
 	skipMapUpdate := launcherConfig.SkipMapUpdate
+	loadStable := !showLazer || strings.TrimSpace(realmPath) == "" || l.stableMapsLoaded
 
 	goroutines.RunOS(func() {
-		res := l.loadBeatmaps(realmPath, cacheRoot, showLazer, skipMapUpdate)
+		res := l.loadBeatmaps(realmPath, cacheRoot, showLazer, skipMapUpdate, loadStable)
 
 		// Add to main thread scheduler to avoid race conditions
 		goroutines.CallNonBlockMain(func() {

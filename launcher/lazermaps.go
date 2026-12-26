@@ -2,9 +2,11 @@ package launcher
 
 import (
 	"cmp"
+	stdctx "context"
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -41,6 +43,7 @@ var (
 var (
 	launcherSessionMu     sync.Mutex
 	activeLauncherSession *lazer.SessionCache
+	activeLauncherSignal  func()
 	activeLauncherHook    func()
 )
 
@@ -56,6 +59,24 @@ func setLauncherCleanupHook(fn func()) {
 	launcherSessionMu.Unlock()
 }
 
+func setLauncherSignalHook(fn func()) {
+	launcherSessionMu.Lock()
+	activeLauncherSignal = fn
+	launcherSessionMu.Unlock()
+}
+
+// signalLauncherShutdown only triggers atomic state and context cancellation,
+// so it is safe to call from a crashing background goroutine.
+func signalLauncherShutdown() {
+	launcherSessionMu.Lock()
+	signal := activeLauncherSignal
+	launcherSessionMu.Unlock()
+
+	if signal != nil {
+		signal()
+	}
+}
+
 var closeLauncherAudio = bass.Close
 
 // cleanupLauncherSessions releases background readers, BASS audio handles, and
@@ -63,12 +84,30 @@ var closeLauncherAudio = bass.Close
 // clean up their own session caches on exit (and the launcher's Wait goroutine
 // cleans up as a fallback after Wait returns).
 func cleanupLauncherSessions() {
+	cleanupLauncherSessionsMode(true)
+}
+
+func cleanupLauncherSessionsMode(mainStopped bool) {
 	launcherSessionMu.Lock()
+	signal := activeLauncherSignal
 	hook := activeLauncherHook
+	activeLauncherSignal = nil
 	activeLauncherHook = nil
 	ls := activeLauncherSession
 	activeLauncherSession = nil
 	launcherSessionMu.Unlock()
+
+	if signal != nil {
+		signal()
+	}
+
+	if !mainStopped {
+		log.Println("Main loop did not exit before timeout; skipping background disposal and session cache removal")
+		if closeLauncherAudio != nil {
+			closeLauncherAudio()
+		}
+		return
+	}
 
 	if hook != nil {
 		hook()
@@ -162,15 +201,28 @@ func buildLazerBeatmaps(realmPath, cacheRoot string) (lazerBeatmapIndex, error) 
 		return lazerBeatmapIndex{}, err
 	}
 
+	idx, _, err := buildLazerBeatmapsFromStore(store, realmPath, cacheRoot)
+	return idx, err
+}
+
+// buildLazerBeatmapsFromStore builds the UI index and returns the exact slice of
+// loadable lazer.Beatmap records backing it (non-hidden, non-deleted, mode 0,
+// present and parseable .osu). Replay matching uses this same set so the replay
+// list never offers maps that selection cannot load.
+func buildLazerBeatmapsFromStore(store *lazer.Store, realmPath, cacheRoot string) (lazerBeatmapIndex, []lazer.Beatmap, error) {
 	raw, err := store.BeatmapSummaries(true, false)
 	if err != nil {
-		return lazerBeatmapIndex{}, err
+		return lazerBeatmapIndex{}, nil, err
 	}
 
 	maps := make([]*beatmap.BeatMap, 0, len(raw))
+	loadable := make([]lazer.Beatmap, 0, len(raw))
 	sets := make(map[string]lazerSetSource, len(raw))
 	bgPaths := make(map[string]string, len(raw))
 	for _, bm := range raw {
+		if bm.Hidden {
+			continue
+		}
 		bMap, err := lazer.LoadBeatmapSummary(cacheRoot, bm)
 		if err != nil {
 			log.Printf("Skipping osu!lazer beatmap %q (%s): %v", bm.DifficultyName, bm.OSU.Filename, err)
@@ -178,6 +230,7 @@ func buildLazerBeatmaps(realmPath, cacheRoot string) (lazerBeatmapIndex, error) 
 		}
 
 		maps = append(maps, bMap)
+		loadable = append(loadable, bm)
 		if _, exists := sets[bMap.Dir]; !exists {
 			sets[bMap.Dir] = lazerSetSource{
 				realmPath: realmPath,
@@ -198,10 +251,17 @@ func buildLazerBeatmaps(realmPath, cacheRoot string) (lazerBeatmapIndex, error) 
 		maps:    maps,
 		sets:    sets,
 		bgPaths: bgPaths,
-	}, nil
+	}, loadable, nil
 }
 
-func materializeLazerSet(src lazerSetSource, cacheRoot string) error {
+func materializeLazerSet(ctx stdctx.Context, src lazerSetSource, cacheRoot string) error {
+	if ctx == nil {
+		ctx = stdctx.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	store, err := lazer.Open(src.realmPath, "")
 	if err != nil {
 		return err
@@ -215,8 +275,26 @@ func materializeLazerSet(src lazerSetSource, cacheRoot string) error {
 		return fmt.Errorf("osu!lazer beatmap set %q not found", src.setID)
 	}
 
-	_, err = lazer.MaterializeBeatmapSet(cacheRoot, *set)
+	_, err = lazer.MaterializeBeatmapSetContext(ctx, cacheRoot, *set)
 	return err
+}
+
+func (l *launcher) resetLazerMatGenLocked() {
+	if l.lazerMatCancel != nil {
+		l.lazerMatCancel()
+	}
+	l.lazerMatCtx, l.lazerMatCancel = stdctx.WithCancel(l.bgContext())
+	l.lazerMaterializedSets = make(map[string]bool)
+	l.lazerMatInFlight = nil
+	l.lazerMatOrder = nil
+	l.lazerMatGen++
+}
+
+func (l *launcher) lazerMatContextLocked() stdctx.Context {
+	if l.lazerMatCtx != nil {
+		return l.lazerMatCtx
+	}
+	return l.bgContext()
 }
 
 func (l *launcher) setLazerBeatmapIndex(realmPath string, idx lazerBeatmapIndex) {
@@ -227,9 +305,7 @@ func (l *launcher) setLazerBeatmapIndex(realmPath string, idx lazerBeatmapIndex)
 	l.lazerMatMu.Lock()
 	l.lazerSetSources = idx.sets
 	l.lazerBgPaths = idx.bgPaths
-	l.lazerMaterializedSets = make(map[string]bool)
-	l.lazerMatInFlight = nil
-	l.lazerMatGen++
+	l.resetLazerMatGenLocked()
 	l.lazerMatMu.Unlock()
 }
 
@@ -240,10 +316,85 @@ func (l *launcher) clearLazerBeatmaps() {
 	l.lazerMatMu.Lock()
 	l.lazerSetSources = nil
 	l.lazerBgPaths = nil
-	l.lazerMaterializedSets = nil
-	l.lazerMatInFlight = nil
-	l.lazerMatGen++
+	l.resetLazerMatGenLocked()
 	l.lazerMatMu.Unlock()
+}
+
+const maxLauncherMaterializedSets = 16
+
+func (l *launcher) noteLazerSetMaterializedLocked(setDir string) {
+	if l.lazerMaterializedSets == nil {
+		l.lazerMaterializedSets = make(map[string]bool)
+	}
+	for i, d := range l.lazerMatOrder {
+		if d == setDir {
+			l.lazerMatOrder = append(l.lazerMatOrder[:i], l.lazerMatOrder[i+1:]...)
+			break
+		}
+	}
+	l.lazerMatOrder = append(l.lazerMatOrder, setDir)
+	l.lazerMaterializedSets[setDir] = true
+}
+
+func (l *launcher) protectedLazerSetDirs() map[string]bool {
+	protected := make(map[string]bool)
+	add := func(m *beatmap.BeatMap) {
+		if m != nil && m.BaseDir != "" && m.Dir != "" {
+			protected[m.Dir] = true
+		}
+	}
+	if l.bld != nil {
+		add(l.bld.currentMap)
+	}
+	if l.selectWindow != nil {
+		add(l.selectWindow.prevMap)
+		add(l.selectWindow.pendingPreviewMap)
+	}
+	if l.timeMenu != nil {
+		add(l.timeMenu.timeCMap)
+	}
+	return protected
+}
+
+// evictLazerSets removes the oldest unprotected materialized sets above the
+// retention limit. It runs on the main thread (or in tests on one goroutine) so
+// reading current preview/map pointers is race-free; os.RemoveAll runs after
+// releasing lazerMatMu.
+func (l *launcher) evictLazerSets() {
+	protected := l.protectedLazerSetDirs()
+
+	l.lazerMatMu.Lock()
+	for dir := range l.lazerMatInFlight {
+		protected[dir] = true
+	}
+
+	var evicted []string
+	for len(l.lazerMatOrder) > maxLauncherMaterializedSets {
+		removed := false
+		for i, dir := range l.lazerMatOrder {
+			if protected[dir] {
+				continue
+			}
+			l.lazerMatOrder = append(l.lazerMatOrder[:i], l.lazerMatOrder[i+1:]...)
+			delete(l.lazerMaterializedSets, dir)
+			evicted = append(evicted, dir)
+			removed = true
+			break
+		}
+		if !removed {
+			break
+		}
+	}
+	l.lazerMatMu.Unlock()
+
+	if len(evicted) > 0 {
+		cacheRoot := l.lazerCacheRoot()
+		for _, dir := range evicted {
+			if err := os.RemoveAll(filepath.Join(cacheRoot, "beatmap-sets", dir)); err != nil {
+				log.Printf("Failed to evict Lazer materialized set %s: %v", dir, err)
+			}
+		}
+	}
 }
 
 func (l *launcher) markLazerSetMaterialized(setDir string) {
@@ -252,11 +403,9 @@ func (l *launcher) markLazerSetMaterialized(setDir string) {
 	}
 
 	l.lazerMatMu.Lock()
-	if l.lazerMaterializedSets == nil {
-		l.lazerMaterializedSets = make(map[string]bool)
-	}
-	l.lazerMaterializedSets[setDir] = true
+	l.noteLazerSetMaterializedLocked(setDir)
 	l.lazerMatMu.Unlock()
+	l.evictLazerSets()
 }
 
 func (l *launcher) markLazerSetMaterializedIfGen(setDir string, gen uint64) {
@@ -266,12 +415,10 @@ func (l *launcher) markLazerSetMaterializedIfGen(setDir string, gen uint64) {
 
 	l.lazerMatMu.Lock()
 	if l.lazerMatGen == gen {
-		if l.lazerMaterializedSets == nil {
-			l.lazerMaterializedSets = make(map[string]bool)
-		}
-		l.lazerMaterializedSets[setDir] = true
+		l.noteLazerSetMaterializedLocked(setDir)
 	}
 	l.lazerMatMu.Unlock()
+	l.evictLazerSets()
 }
 
 // resolveBeatmapBgPath resolves bMap.Bg safely within bMap's directory via
@@ -322,8 +469,18 @@ func (l *launcher) isLazerSetMaterialized(bMap *beatmap.BeatMap) bool {
 }
 
 func (l *launcher) ensureLazerBeatmapMaterialized(bMap *beatmap.BeatMap) error {
+	return l.ensureLazerBeatmapMaterializedContext(l.bgContext(), bMap)
+}
+
+func (l *launcher) ensureLazerBeatmapMaterializedContext(ctx stdctx.Context, bMap *beatmap.BeatMap) error {
 	if bMap == nil || bMap.BaseDir == "" {
 		return nil
+	}
+	if ctx == nil {
+		ctx = stdctx.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	l.lazerMatMu.Lock()
@@ -339,16 +496,13 @@ func (l *launcher) ensureLazerBeatmapMaterialized(bMap *beatmap.BeatMap) error {
 		return nil
 	}
 
-	if err := materializeLazerSet(src, l.lazerCacheRoot()); err != nil {
+	if err := materializeLazerSet(ctx, src, l.lazerCacheRoot()); err != nil {
 		return err
 	}
 
 	l.lazerMatMu.Lock()
 	if l.lazerMatGen == gen {
-		if l.lazerMaterializedSets == nil {
-			l.lazerMaterializedSets = make(map[string]bool)
-		}
-		l.lazerMaterializedSets[bMap.Dir] = true
+		l.noteLazerSetMaterializedLocked(bMap.Dir)
 	}
 	l.lazerMatMu.Unlock()
 	return nil
@@ -400,22 +554,20 @@ func (l *launcher) ensureLazerBeatmapMaterializedAsync(bMap *beatmap.BeatMap, on
 	}
 	l.lazerMatInFlight[bMap.Dir] = callbacks
 	gen := l.lazerMatGen
+	matCtx := l.lazerMatContextLocked()
 	setDir := bMap.Dir
 	l.lazerMatMu.Unlock()
 
 	cacheRoot := l.lazerCacheRoot()
 
 	goroutines.RunOS(func() {
-		err := materializeLazerSet(src, cacheRoot)
+		err := materializeLazerSet(matCtx, src, cacheRoot)
 
 		l.lazerMatMu.Lock()
 		var cbs []func(error)
 		if l.lazerMatGen == gen {
 			if err == nil {
-				if l.lazerMaterializedSets == nil {
-					l.lazerMaterializedSets = make(map[string]bool)
-				}
-				l.lazerMaterializedSets[setDir] = true
+				l.noteLazerSetMaterializedLocked(setDir)
 			}
 			cbs = l.lazerMatInFlight[setDir]
 			delete(l.lazerMatInFlight, setDir)
@@ -427,6 +579,7 @@ func (l *launcher) ensureLazerBeatmapMaterializedAsync(bMap *beatmap.BeatMap, on
 		}
 
 		goroutines.CallNonBlockMain(func() {
+			l.evictLazerSets()
 			for _, cb := range cbs {
 				cb(err)
 			}
@@ -443,6 +596,7 @@ func (l *launcher) currentLazerRealmPath() string {
 // selection is preserved by MD5 or cleared when unavailable.
 func (l *launcher) applyBeatmapSource(loadErr error) {
 	if launcherConfig.ShowLazerMaps && loadErr == nil && l.lazerBeatmaps != nil {
+		l.activeLazerSource = true
 		l.beatmaps = l.lazerBeatmaps
 		l.bld.lazerRealm = l.lazerMapsRealm
 		return
@@ -463,10 +617,8 @@ func (l *launcher) applyBeatmapSource(loadErr error) {
 
 		if notConfigured {
 			launcherConfig.ShowLazerMaps = false
+			l.lazerMapsErr = nil
 			saveLauncherConfig()
-			if loadErr != nil {
-				l.lazerMapsErr = loadErr
-			}
 		} else if loadErr != nil {
 			// Configured but this load failed: preserve the toggle and its
 			// persisted state, and surface the error for the launcher UI.
@@ -477,6 +629,7 @@ func (l *launcher) applyBeatmapSource(loadErr error) {
 		// or clearing one, and still fall back to Stable below.
 	}
 
+	l.activeLazerSource = false
 	l.beatmaps = l.stableBeatmaps
 	l.bld.lazerRealm = ""
 }
@@ -535,27 +688,30 @@ func (l *launcher) resetSelectedMap() {
 	l.prevMap = nil
 }
 
-// activateBeatmapSource switches to an already-loaded source without rebuilding
-// any beatmap lists. It is used when a replay matches a map from the inactive
-// source. Must be called on the main thread.
-func (l *launcher) activateBeatmapSource(showLazer bool) {
+// activateBeatmapSource switches the active session source to an already-loaded
+// list without rebuilding beatmap lists. When persist is false (temporary replay
+// selection), launcherConfig.ShowLazerMaps and launcher.json are left untouched.
+// Must be called on the main thread.
+func (l *launcher) activateBeatmapSource(showLazer bool, persist bool) {
 	if l.selectWindow != nil {
 		l.selectWindow.stopPreview()
 	}
 	if l.mapsLoaded {
 		l.lazerLoadSeq++
 	}
+	l.activeLazerSource = showLazer
 	if showLazer {
-		launcherConfig.ShowLazerMaps = true
 		l.beatmaps = l.lazerBeatmaps
 		l.bld.lazerRealm = l.lazerMapsRealm
 	} else {
-		launcherConfig.ShowLazerMaps = false
 		l.beatmaps = l.stableBeatmaps
 		l.bld.lazerRealm = ""
 	}
 
-	saveLauncherConfig()
+	if persist {
+		launcherConfig.ShowLazerMaps = showLazer
+		saveLauncherConfig()
+	}
 
 	l.syncSelectWindow()
 }
@@ -574,10 +730,10 @@ func (l *launcher) findMapByMD5(md5 string) (*beatmap.BeatMap, bool) {
 		}
 	}
 
-	if launcherConfig.ShowLazerMaps {
+	if l.activeLazerSource {
 		for _, bMap := range l.stableBeatmaps {
 			if strings.EqualFold(bMap.MD5, md5) {
-				l.activateBeatmapSource(false)
+				l.activateBeatmapSource(false, false)
 				return bMap, true
 			}
 		}
@@ -586,7 +742,7 @@ func (l *launcher) findMapByMD5(md5 string) (*beatmap.BeatMap, bool) {
 
 	for _, bMap := range l.lazerBeatmaps {
 		if strings.EqualFold(bMap.MD5, md5) {
-			l.activateBeatmapSource(true)
+			l.activateBeatmapSource(true, false)
 			return bMap, true
 		}
 	}
@@ -616,6 +772,15 @@ func (l *launcher) switchBeatmapSource(showLazer bool) {
 
 	if !showLazer {
 		l.lazerMapsErr = nil
+		if !l.stableMapsLoaded {
+			l.activeLazerSource = false
+			l.ensureStableMapsLoaded(func() {
+				l.applyBeatmapSource(nil)
+				l.reconcileSelectedMap()
+				l.syncSelectWindow()
+			})
+			return
+		}
 		l.applyBeatmapSource(nil)
 		l.reconcileSelectedMap()
 		l.syncSelectWindow()
@@ -668,12 +833,19 @@ func (l *launcher) switchBeatmapSource(showLazer bool) {
 	})
 }
 
+func (l *launcher) signalShutdown() {
+	l.shuttingDown.Store(true)
+	l.cancelPendingWatchLaunch()
+	l.cancelBg()
+}
+
 func (l *launcher) disposeBeforeSessionCleanup() {
 	if l == nil {
 		return
 	}
 	l.shuttingDown.Store(true)
 	l.cancelPendingWatchLaunch()
+	l.cancelBg()
 	if l.selectWindow != nil {
 		l.selectWindow.stopPreview()
 	}

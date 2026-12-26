@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	stdctx "context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,6 +11,67 @@ import (
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/rulesets/osu/performance"
 )
+
+func TestTimePopupCancelsPreviousGraphLoadOnSwitch(t *testing.T) {
+	m := &timePopup{
+		popup:       newPopup("Time/Offset Menu", popMedium),
+		graphStatus: "No map selected",
+	}
+
+	started1 := make(chan struct{})
+	canceled1 := make(chan struct{})
+	started2 := make(chan struct{})
+	canceled2 := make(chan struct{})
+
+	m.ensureMaterialized = func(ctx stdctx.Context, b *beatmap.BeatMap) error {
+		switch b.MD5 {
+		case "map-1":
+			close(started1)
+			<-ctx.Done()
+			close(canceled1)
+		case "map-2":
+			close(started2)
+			<-ctx.Done()
+			close(canceled2)
+		}
+		return ctx.Err()
+	}
+
+	b1 := beatmap.NewBeatMap()
+	b1.MD5 = "map-1"
+	b2 := beatmap.NewBeatMap()
+	b2.MD5 = "map-2"
+
+	m.timeCMap = b1
+	m.loadStrainGraphAsync(b1)
+	select {
+	case <-started1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first graph load did not start")
+	}
+
+	// Switching map must cancel the in-flight graph context immediately.
+	m.timeCMap = b2
+	m.loadStrainGraphAsync(b2)
+	select {
+	case <-canceled1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("switching map did not cancel previous graphCtx")
+	}
+
+	select {
+	case <-started2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second graph load did not start")
+	}
+	m.cancelGraphLoad()
+	select {
+	case <-canceled2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelGraphLoad did not cancel active graphCtx")
+	}
+	m.waitPendingLoads(time.Second)
+}
 
 func TestTimePopupOpenRetriesFailedGraphAndWaitPendingLoads(t *testing.T) {
 	bMap := beatmap.NewBeatMap()

@@ -66,6 +66,7 @@ danser-cli <参数>
 * `-md5=hash` - 覆盖其他谱面搜索参数，按指定 MD5 哈希值查找 `.osu` 文件
 * `-id=433005` - 覆盖其他谱面搜索参数，按指定 BeatmapID（注意不是 BeatmapSetID）查找 `.osu` 文件
 * `-lazerRealm="/path/to/osu!lazer/client.realm"` - 从 osu!lazer 的只读 `client.realm` 数据库加载谱面，不使用 Stable 的 `Songs` 目录及 danser 自身的谱面数据库（需配合 `-md5` 或 `-id` 查找谱面，也可配合 `-replay` 按回放中的 MD5 查找）。会直接读取 `client.realm` 同级的 `files/` 目录，并将所选谱面集（及所选 Lazer 皮肤）按需缓存到 `<danser 数据目录>/lazer-cache` 下的临时会话目录，在程序退出时自动清理（不会写回 Lazer 目录、Stable 目录或 danser 数据库）。在启动器主界面勾选「显示 Lazer 谱面」（或通过「选择 Lazer 回放」选择回放）时会自动传递此参数。
+  在启动器中配置了 `client.realm` 路径并勾选「显示 Lazer 谱面」时，danser **不会**在启动阶段扫描 Stable 谱面数据库；仅在切回 Stable 谱面或在已加载谱面中未找到回放对应谱面时按需加载（从而避免纯 Lazer 模式下写 Stable 数据库）。请**不要**手动修改 `lazer-cache/` 目录内的文件：物化后的媒体文件可能是与 osu!lazer 只读源 `files/` 共用同一 inode 的硬链接（原地修改会写穿 Lazer 源文件），且 `lazer-cache` 内容会由 danser 自动驱逐和回收清理。
 * `-cursors=2` - 镜像拼贴（Mirror Collage）使用的镜像光标数量
 * `-tag=2` - 接力（TAG）模式使用的光标数量
 * `-speed=1.5` - 音乐播放速度；设为 1.5 等同于 DoubleTime 效果（在 `-play` 模式下若同时启用变速模组则会忽略此项）

@@ -38,10 +38,11 @@ func newTestLauncherWithSources(realmPath string) (*launcher, *beatmap.BeatMap, 
 	lazer.Length = 1000
 
 	l := &launcher{
-		bld:            newBuilder(),
-		stableBeatmaps: []*beatmap.BeatMap{stable},
-		lazerBeatmaps:  []*beatmap.BeatMap{lazer},
-		lazerMapsRealm: realmPath,
+		bld:              newBuilder(),
+		stableBeatmaps:   []*beatmap.BeatMap{stable},
+		stableMapsLoaded: true,
+		lazerBeatmaps:    []*beatmap.BeatMap{lazer},
+		lazerMapsRealm:   realmPath,
 	}
 
 	return l, stable, lazer
@@ -119,44 +120,47 @@ func TestReconcileSelectedMapOnSourceSwitch(t *testing.T) {
 
 func TestFindMapByMD5SwitchesSource(t *testing.T) {
 	isolateLauncherConfig(t)
+	seedPersistedShowLazerMaps(t, true)
 
 	realmPath := filepath.Join(t.TempDir(), "client.realm")
 	l, stable, lazer := newTestLauncherWithSources(realmPath)
 
-	launcherConfig.ShowLazerMaps = true
 	l.applyBeatmapSource(nil)
 
 	bMap, ok := l.findMapByMD5("STABLE-MD5")
 	if !ok || bMap != stable {
 		t.Fatalf("findMapByMD5(stable) = (%v, %v), want stable", bMap, ok)
 	}
-	if launcherConfig.ShowLazerMaps || l.beatmaps[0] != stable || l.bld.lazerRealm != "" {
-		t.Errorf("stable source not activated: ShowLazerMaps=%v beatmaps=%v realm=%q", launcherConfig.ShowLazerMaps, l.beatmaps, l.bld.lazerRealm)
+	if l.activeLazerSource || l.beatmaps[0] != stable || l.bld.lazerRealm != "" {
+		t.Errorf("stable source not activated: activeLazerSource=%v beatmaps=%v realm=%q", l.activeLazerSource, l.beatmaps, l.bld.lazerRealm)
+	}
+	if !launcherConfig.ShowLazerMaps || !persistedShowLazerMaps(t) {
+		t.Errorf("temporary cross-source lookup must not change persisted ShowLazerMaps: cfg=%v disk=%v", launcherConfig.ShowLazerMaps, persistedShowLazerMaps(t))
 	}
 
 	bMap, ok = l.findMapByMD5("lazer-md5")
 	if !ok || bMap != lazer {
 		t.Fatalf("findMapByMD5(lazer) = (%v, %v), want lazer", bMap, ok)
 	}
-	if !launcherConfig.ShowLazerMaps || l.beatmaps[0] != lazer || l.bld.lazerRealm != realmPath {
-		t.Errorf("Lazer source not activated: ShowLazerMaps=%v beatmaps=%v realm=%q", launcherConfig.ShowLazerMaps, l.beatmaps, l.bld.lazerRealm)
+	if !l.activeLazerSource || l.beatmaps[0] != lazer || l.bld.lazerRealm != realmPath {
+		t.Errorf("Lazer source not activated: activeLazerSource=%v beatmaps=%v realm=%q", l.activeLazerSource, l.beatmaps, l.bld.lazerRealm)
 	}
 
 	if bMap, ok := l.findMapByMD5("missing-md5"); ok || bMap != nil {
 		t.Errorf("findMapByMD5(missing) = (%v, %v), want (nil, false)", bMap, ok)
 	}
-	if !launcherConfig.ShowLazerMaps {
+	if !l.activeLazerSource {
 		t.Error("unknown MD5 should not change the active source")
 	}
 }
 
 func TestTrySelectReplayAcrossSources(t *testing.T) {
 	isolateLauncherConfig(t)
+	seedPersistedShowLazerMaps(t, true)
 
 	realmPath := filepath.Join(t.TempDir(), "client.realm")
 	l, stable, lazer := newTestLauncherWithSources(realmPath)
 
-	launcherConfig.ShowLazerMaps = true
 	l.applyBeatmapSource(nil)
 
 	replay := &knockoutReplay{
@@ -167,8 +171,11 @@ func TestTrySelectReplayAcrossSources(t *testing.T) {
 
 	l.trySelectReplay(replay)
 
-	if launcherConfig.CurrentMode != Replay || launcherConfig.ShowLazerMaps {
-		t.Errorf("mode/lazer = %v/%v, want Replay/false", launcherConfig.CurrentMode, launcherConfig.ShowLazerMaps)
+	if launcherConfig.CurrentMode != Replay || l.activeLazerSource {
+		t.Errorf("mode/lazer = %v/%v, want Replay/false", launcherConfig.CurrentMode, l.activeLazerSource)
+	}
+	if !launcherConfig.ShowLazerMaps || !persistedShowLazerMaps(t) {
+		t.Errorf("temporary replay selection must not persist ShowLazerMaps change: cfg=%v disk=%v", launcherConfig.ShowLazerMaps, persistedShowLazerMaps(t))
 	}
 	if l.bld.currentMap != stable || l.bld.replayPath != replay.path || l.bld.currentReplay == nil {
 		t.Errorf("stable replay not selected: map=%v path=%q replay=%v", l.bld.currentMap, l.bld.replayPath, l.bld.currentReplay)
@@ -183,8 +190,8 @@ func TestTrySelectReplayAcrossSources(t *testing.T) {
 		included:     true,
 	})
 
-	if !launcherConfig.ShowLazerMaps || l.bld.currentMap != lazer {
-		t.Errorf("Lazer replay not selected: ShowLazerMaps=%v map=%v", launcherConfig.ShowLazerMaps, l.bld.currentMap)
+	if !l.activeLazerSource || l.bld.currentMap != lazer {
+		t.Errorf("Lazer replay not selected: activeLazerSource=%v map=%v", l.activeLazerSource, l.bld.currentMap)
 	}
 	if !hasFlagValue(l.bld.getArguments(), "-lazerRealm", realmPath) {
 		t.Errorf("Lazer replay should pass -lazerRealm: %v", l.bld.getArguments())
@@ -270,13 +277,13 @@ func TestSwitchBeatmapSourceCachedAndEmptyRealm(t *testing.T) {
 		t.Errorf("stable source not restored: ShowLazerMaps=%v beatmaps=%v", launcherConfig.ShowLazerMaps, l.beatmaps)
 	}
 
-	// Empty realm path falls back to stable synchronously with an error.
+	// Empty realm path falls back to stable synchronously and clears lazerMapsErr.
 	cfg.General.OsuLazerRealmPath = ""
 	l.switchBeatmapSource(true)
 	if !l.mapsLoaded {
 		t.Error("empty realm switchBeatmapSource(true) should keep mapsLoaded=true")
 	}
-	if launcherConfig.ShowLazerMaps || l.lazerMapsErr == nil || len(l.beatmaps) != 1 || l.beatmaps[0] != stable {
+	if launcherConfig.ShowLazerMaps || l.lazerMapsErr != nil || len(l.beatmaps) != 1 || l.beatmaps[0] != stable {
 		t.Errorf("empty realm fallback failed: ShowLazerMaps=%v err=%v beatmaps=%v", launcherConfig.ShowLazerMaps, l.lazerMapsErr, l.beatmaps)
 	}
 
@@ -435,8 +442,8 @@ func TestApplyBeatmapSourceNotConfiguredDisablesAndPersists(t *testing.T) {
 	if l.bld.lazerRealm != "" {
 		t.Errorf("bld.lazerRealm = %q, want empty after fallback", l.bld.lazerRealm)
 	}
-	if l.lazerMapsErr == nil || !errors.Is(l.lazerMapsErr, errLazerRealmNotConfigured) {
-		t.Errorf("lazerMapsErr = %v, want errLazerRealmNotConfigured", l.lazerMapsErr)
+	if l.lazerMapsErr != nil {
+		t.Errorf("lazerMapsErr = %v, want nil after not-configured fallback", l.lazerMapsErr)
 	}
 }
 
@@ -1383,7 +1390,7 @@ func TestCancelPendingWatchLaunchAndPreviewStop(t *testing.T) {
 	}
 
 	// activateBeatmapSource stops pending preview.
-	l.activateBeatmapSource(false)
+	l.activateBeatmapSource(false, false)
 	if l.selectWindow.pendingPreviewMap != nil || l.selectWindow.previewSeq == 1 {
 		t.Fatalf("activateBeatmapSource did not stop preview: pending=%v seq=%d", l.selectWindow.pendingPreviewMap, l.selectWindow.previewSeq)
 	}

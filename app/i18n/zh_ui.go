@@ -263,4 +263,9 @@ var zhUI = map[string]string{
 	"Can't get version from GitHub: %v":                                                                                               "无法从 GitHub 获取版本信息：%v",
 	"You're using a snapshot version of danser.\nFor newer versions please visit: %s\n\nDo you want to go there?":     "当前使用的是 danser 快照版本。\n如需获取最新版本，请访问：%s\n\n是否要前往？",
 	"You're using an older version of danser.\nYou can download a newer version here: %s\n\nDo you want to go there?": "当前使用的是旧版本 danser。\n可以在此处下载最新版本：%s\n\n是否要前往？",
+
+	"%s (Lazer)":              "%s (Lazer 皮肤)",
+	"%s (Lazer, %s)":          "%s (Lazer 皮肤, %s)",
+	"%s (Lazer, hidden)":      "%s (Lazer 皮肤, 已隐藏)",
+	"%s (Lazer, unavailable)": "%s (Lazer 皮肤, 不可用)",
 }
