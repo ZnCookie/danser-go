@@ -56,6 +56,10 @@ type Circle struct {
 }
 
 func NewCircle(data []string) *Circle {
+	if len(data) < 5 {
+		return nil
+	}
+
 	circle := &Circle{
 		HitObject: commonParse(data, 5),
 	}

@@ -102,9 +102,13 @@ func parseDifficulty(line []string, beatMap *BeatMap) {
 func parseEvents(line []string, beatMap *BeatMap) {
 	switch line[0] {
 	case "Background", "0":
-		beatMap.Bg = strings.Replace(line[2], "\"", "", -1)
+		if len(line) > 2 {
+			beatMap.Bg = strings.Replace(line[2], "\"", "", -1)
+		}
 	case "Break", "2":
-		beatMap.Pauses = append(beatMap.Pauses, NewPause(line))
+		if len(line) > 2 {
+			beatMap.Pauses = append(beatMap.Pauses, NewPause(line))
+		}
 	}
 }
 
@@ -306,7 +310,7 @@ func ParseTimingPointsAndPauses(beatMap *BeatMap) {
 
 		switch currentSection {
 		case "Events":
-			if arr := tokenize(line, ","); len(arr) > 1 && (arr[0] == "2" || arr[0] == "Break") {
+			if arr := tokenize(line, ","); len(arr) > 2 && (arr[0] == "2" || arr[0] == "Break") {
 				beatMap.Pauses = append(beatMap.Pauses, NewPause(arr))
 			}
 		case "TimingPoints":

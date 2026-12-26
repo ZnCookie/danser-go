@@ -71,6 +71,10 @@ type Spinner struct {
 }
 
 func NewSpinner(data []string) *Spinner {
+	if len(data) < 6 {
+		return nil
+	}
+
 	spinner := &Spinner{
 		HitObject: commonParse(data, 6),
 	}
