@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/framework/goroutines"
 )
 
@@ -56,5 +57,36 @@ func TestBackgroundDisposeWithTimeoutResults(t *testing.T) {
 	bg := &Background{}
 	if !bg.DisposeWithTimeout(time.Second) {
 		t.Error("idle Background DisposeWithTimeout = false, want true")
+	}
+}
+
+func TestBackgroundTracksMainThreadCallbacksAndRejectsPostDisposeLoads(t *testing.T) {
+	bg := &Background{}
+	bg.beginCallback()
+	if ok := bg.DisposeWithTimeout(20 * time.Millisecond); ok {
+		bg.endCallback()
+		t.Fatal("DisposeWithTimeout = true while main-thread callback still pending")
+	}
+
+	doneEnding := make(chan struct{})
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		bg.endCallback()
+		close(doneEnding)
+	}()
+	if ok := bg.DisposeWithTimeout(time.Second); !ok {
+		t.Fatal("DisposeWithTimeout = false after callback completed")
+	}
+	<-doneEnding
+
+	// SetBeatmap after Dispose must not start workers or create storyboards.
+	bMap := beatmap.NewBeatMap()
+	bMap.Bg = "bg.png"
+	bg.SetBeatmap(bMap, true, true)
+
+	bg.loadMu.Lock()
+	defer bg.loadMu.Unlock()
+	if bg.storyboard != nil || bg.loadActive != 0 || bg.cbActive != 0 {
+		t.Fatalf("post-dispose SetBeatmap started work: sb=%v loadActive=%d cbActive=%d", bg.storyboard, bg.loadActive, bg.cbActive)
 	}
 }

@@ -43,3 +43,22 @@ func TestPendingLoadsWaitTimeoutAndConcurrentAdd(t *testing.T) {
 		t.Fatal("final WaitPendingLoads(time.Second) = false, want true")
 	}
 }
+
+func TestRankingTracksMainThreadCallbackLoads(t *testing.T) {
+	beginCallbackLoad()
+	t.Cleanup(func() { endCallbackLoad() })
+	if ok := WaitPendingLoads(20 * time.Millisecond); ok {
+		t.Fatal("WaitPendingLoads = true while main-thread texture upload pending")
+	}
+
+	doneEnding := make(chan struct{})
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		endCallbackLoad()
+		close(doneEnding)
+	}()
+	if ok := WaitPendingLoads(time.Second); !ok {
+		t.Fatal("WaitPendingLoads = false after texture upload callback finished")
+	}
+	<-doneEnding
+}

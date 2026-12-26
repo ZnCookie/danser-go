@@ -79,3 +79,91 @@ func TestDisposeWithTimeoutResultTracking(t *testing.T) {
 		t.Error("waitPlayerDispose after done with disposeOK=true = false, want true")
 	}
 }
+
+func TestWaitPlayerDisposeRetainsFailureAfterCompletion(t *testing.T) {
+	playerMu.Lock()
+	savedPlayer, savedDone := player, playerDisposeDone
+	player = nil
+	playerDisposeDone = nil
+	playerMu.Unlock()
+	playerDisposeOK.Store(false)
+	t.Cleanup(func() {
+		playerMu.Lock()
+		player, playerDisposeDone = savedPlayer, savedDone
+		playerMu.Unlock()
+		playerDisposeOK.Store(false)
+	})
+
+	setPlayer(&p0TimeoutStateStub{ok: false})
+	p, done := takePlayerForDispose()
+	if p == nil || done == nil {
+		t.Fatal("takePlayerForDispose did not take pending player")
+	}
+	ok := disposeState(p)
+	playerDisposeOK.Store(ok)
+	finishPlayerDispose(done)
+
+	if waitPlayerDispose(20 * time.Millisecond) {
+		t.Fatal("waitPlayerDispose after failed disposal returned true (cleared done channel)")
+	}
+
+	// Simulate closeHandler arriving after normal-loop disposal goroutine finished.
+	p2, done2 := takePlayerForDispose()
+	if p2 != nil || done2 != done {
+		t.Fatalf("second takePlayerForDispose = (%v, %v), want (nil, %v)", p2, done2, done)
+	}
+	if waitPlayerDispose(20 * time.Millisecond) {
+		t.Fatal("closeHandler-style waitPlayerDispose masked failed stateStopped result")
+	}
+}
+
+func TestShouldReleaseRuntimeResources(t *testing.T) {
+	cases := []struct{ loop, state, want bool }{
+		{true, true, true},
+		{true, false, false},
+		{false, true, false},
+		{false, false, false},
+	}
+	for _, tc := range cases {
+		if got := shouldReleaseRuntimeResources(tc.loop, tc.state); got != tc.want {
+			t.Errorf("shouldReleaseRuntimeResources(%v, %v) = %v, want %v", tc.loop, tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestTrackActiveLoopRegistersAndCloses(t *testing.T) {
+	activeLoopMu.Lock()
+	prev := activeLoopDone
+	activeLoopDone = nil
+	activeLoopMu.Unlock()
+	t.Cleanup(func() {
+		activeLoopMu.Lock()
+		activeLoopDone = prev
+		activeLoopMu.Unlock()
+	})
+
+	end := trackActiveLoop()
+	activeLoopMu.Lock()
+	registered := activeLoopDone
+	activeLoopMu.Unlock()
+	if registered == nil {
+		t.Fatal("trackActiveLoop did not publish activeLoopDone (needed by mainLoopNormal)")
+	}
+	select {
+	case <-registered:
+		t.Fatal("activeLoopDone closed before loop exit")
+	default:
+	}
+	end()
+	activeLoopMu.Lock()
+	cleared := activeLoopDone
+	activeLoopMu.Unlock()
+	if cleared != nil {
+		t.Fatal("activeLoopDone not cleared after loop cleanup")
+	}
+	select {
+	case <-registered:
+	default:
+		t.Fatal("activeLoopDone channel not closed after loop cleanup")
+	}
+}
