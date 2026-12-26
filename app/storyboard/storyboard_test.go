@@ -59,7 +59,9 @@ func TestNormalizeStoryboardPath(t *testing.T) {
 	}{
 		{`./SB\bg.jpg`, "SB/bg.jpg"},
 		{`  sb/BG.JPG `, "sb/BG.JPG"},
-		{`.\a\.\b.png`, "a/./b.png"},
+		{`.\a\.\b.png`, "a/b.png"},
+		{`sb//sub/../bg.jpg`, "sb/bg.jpg"},
+		{`.`, ""},
 	}
 	for _, tc := range cases {
 		if got := normalizeStoryboardPath(tc.in); got != tc.want {
@@ -67,6 +69,6 @@ func TestNormalizeStoryboardPath(t *testing.T) {
 		}
 	}
 	if !strings.EqualFold(normalizeStoryboardPath(`SB\BG.JPG`), normalizeStoryboardPath(`sb/bg.jpg`)) {
-		t.Error("expected normalized Windows and Lazer background paths to match case-insensitively")
+		t.Error("expected normalized Windows and custom background paths to match case-insensitively")
 	}
 }

@@ -25,25 +25,65 @@ import (
 	"time"
 )
 
-var rankingLoadWG sync.WaitGroup
+var (
+	rankingLoadMu     sync.Mutex
+	rankingLoadActive int
+	rankingLoadZero   chan struct{}
+)
 
-// WaitPendingLoads waits for in-flight asynchronous ranking background reads to
-// finish, bounded by timeout (0 waits indefinitely).
+// BeginPendingLoad records an in-flight asynchronous ranking panel or
+// background load so shutdown cleanup can wait for it without WaitGroup reuse
+// races.
+func BeginPendingLoad() {
+	rankingLoadMu.Lock()
+	if rankingLoadActive == 0 {
+		rankingLoadZero = make(chan struct{})
+	}
+	rankingLoadActive++
+	rankingLoadMu.Unlock()
+}
+
+// EndPendingLoad marks one pending load started by BeginPendingLoad complete.
+func EndPendingLoad() {
+	rankingLoadMu.Lock()
+	if rankingLoadActive > 0 {
+		rankingLoadActive--
+		if rankingLoadActive == 0 && rankingLoadZero != nil {
+			close(rankingLoadZero)
+			rankingLoadZero = nil
+		}
+	}
+	rankingLoadMu.Unlock()
+}
+
+// WaitPendingLoads waits for in-flight asynchronous ranking loads to finish,
+// bounded by timeout (0 waits indefinitely).
 func WaitPendingLoads(timeout time.Duration) {
-	if timeout <= 0 {
-		rankingLoadWG.Wait()
-		return
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		rankingLoadWG.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(timeout):
+	for {
+		rankingLoadMu.Lock()
+		waitCh := rankingLoadZero
+		rankingLoadMu.Unlock()
+		if waitCh == nil {
+			return
+		}
+		if timeout <= 0 {
+			<-waitCh
+			continue
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		select {
+		case <-waitCh:
+		case <-time.After(rem):
+			return
+		}
 	}
 }
 
@@ -106,7 +146,7 @@ func NewRankingPanel(cursor *graphics.Cursor, ruleset *osu.OsuRuleSet, hitError 
 
 		func() {
 			if !settings.RECORD {
-				defer rankingLoadWG.Done()
+				defer EndPendingLoad()
 			}
 
 			bMap := ruleset.GetBeatMap()
@@ -141,7 +181,7 @@ func NewRankingPanel(cursor *graphics.Cursor, ruleset *osu.OsuRuleSet, hitError 
 	if settings.RECORD {
 		bgLoadFunc()
 	} else {
-		rankingLoadWG.Add(1)
+		BeginPendingLoad()
 		go bgLoadFunc()
 	}
 

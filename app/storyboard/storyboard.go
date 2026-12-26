@@ -21,6 +21,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -70,8 +71,12 @@ func getSection(line string) string {
 
 func normalizeStoryboardPath(p string) string {
 	n := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	for strings.HasPrefix(n, "./") {
-		n = strings.TrimPrefix(n, "./")
+	if n == "" {
+		return ""
+	}
+	n = path.Clean(n)
+	if n == "." {
+		return ""
 	}
 	return n
 }
@@ -113,120 +118,128 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 	hasVideo := false
 	hasAudio := false
 
+	var openFile *os.File
+	defer func() {
+		if openFile != nil {
+			_ = openFile.Close()
+		}
+	}()
+
 	for _, fS := range files {
-		func() {
-			file, err := os.Open(fS)
+		file, err := os.Open(fS)
 
-			log.Println("Trying to load storyboard from: ", fS)
+		log.Println("Trying to load storyboard from: ", fS)
 
-			if err != nil {
-				log.Println(err)
-				return
+		if err != nil {
+			log.Println(err)
+			continue
+		}
+		openFile = file
+
+		scanner := files2.NewScannerBuf(file, 10*1024*1024)
+
+		for scanner.Scan() {
+			line := scanner.Text()
+
+			if strings.HasPrefix(line, "//") || strings.TrimSpace(line) == "" {
+				continue
 			}
-			defer file.Close()
 
-			scanner := files2.NewScannerBuf(file, 10*1024*1024)
+			section := getSection(line)
+			if section != "" {
+				currentSection = section
+				continue
+			}
 
-			for scanner.Scan() {
-				line := scanner.Text()
+			switch currentSection {
+			case "General":
+				split := strings.Split(line, ":")
+				if strings.TrimSpace(split[0]) == "WidescreenStoryboard" && strings.TrimSpace(split[1]) == "1" {
+					storyboard.widescreen = true
+				}
+			case "256", "Variables":
+				split := strings.Split(line, "=")
 
-				if strings.HasPrefix(line, "//") || strings.TrimSpace(line) == "" {
-					continue
+				variables = append(variables, [2]string{split[0], split[1]})
+			case "32", "Events":
+				if strings.ContainsRune(line, '$') {
+					for _, v := range variables {
+						line = strings.Replace(line, v[0], v[1], -1)
+					}
 				}
 
-				section := getSection(line)
-				if section != "" {
-					currentSection = section
-					continue
-				}
+				if strings.HasPrefix(line, "Sample") || strings.HasPrefix(line, "5") {
+					spl := strings.Split(line, ",")
 
-				switch currentSection {
-				case "General":
-					split := strings.Split(line, ":")
-					if strings.TrimSpace(split[0]) == "WidescreenStoryboard" && strings.TrimSpace(split[1]) == "1" {
-						storyboard.widescreen = true
-					}
-				case "256", "Variables":
-					split := strings.Split(line, "=")
+					startTime, _ := strconv.ParseFloat(spl[1], 64)
 
-					variables = append(variables, [2]string{split[0], split[1]})
-				case "32", "Events":
-					if strings.ContainsRune(line, '$') {
-						for _, v := range variables {
-							line = strings.Replace(line, v[0], v[1], -1)
-						}
+					volume := 100.0
+					if len(spl) > 4 {
+						volume, _ = strconv.ParseFloat(spl[4], 64)
 					}
 
-					if strings.HasPrefix(line, "Sample") || strings.HasPrefix(line, "5") {
-						spl := strings.Split(line, ",")
+					sample := strings.TrimSpace(strings.ReplaceAll(spl[3], `"`, ""))
 
-						startTime, _ := strconv.ParseFloat(spl[1], 64)
+					if filepath.Ext(sample) == "" {
+						sample += ".wav"
+					}
 
-						volume := 100.0
-						if len(spl) > 4 {
-							volume, _ = strconv.ParseFloat(spl[4], 64)
+					sbSprite := sprite.NewAudioSprite(storyboard.getSample(sample), startTime, volume/100)
+
+					storyboard.addSpriteToLayer(spl[2], sbSprite)
+
+					hasAudio = true
+				} else if settings.Playfield.Background.LoadVideos && (strings.HasPrefix(line, "Video") || strings.HasPrefix(line, "1")) {
+					spl := strings.Split(line, ",")
+
+					fPath, err2 := beatMap.GetRelatedFile(strings.TrimSpace(strings.ReplaceAll(spl[2], `"`, "")))
+					if err2 != nil {
+						continue
+					}
+
+					video := video2.NewVideo(fPath, -1, vector.NewVec2d(320, 240), vector.Centre)
+
+					if video == nil {
+						continue
+					}
+
+					video.SetScaleV(vector.NewVec2d(1, 1).Scl(480.0 / float64(video.Texture.Height)))
+
+					offset, _ := strconv.ParseFloat(spl[1], 64)
+					video.SetStartTime(offset)
+					video.ShowForever(false)
+
+					video.AddTransform(animation.NewSingleTransform(animation.Fade, easing.Linear, video.GetStartTime(), video.GetStartTime()+1000, 0, 1))
+					video.AddTransform(animation.NewSingleTransform(animation.Fade, easing.Linear, video.GetEndTime()-1000, video.GetEndTime(), 1, 0))
+
+					video.ResetValuesToTransforms()
+
+					storyboard.background.Add(video)
+
+					storyboard.videos = append(storyboard.videos, video)
+
+					hasVideo = true
+				} else if settings.Playfield.Background.LoadStoryboards {
+					if strings.HasPrefix(line, "Sprite") || strings.HasPrefix(line, "4") || strings.HasPrefix(line, "Animation") || strings.HasPrefix(line, "6") {
+						if currentSprite != "" {
+							storyboard.loadSprite(currentSprite, commands)
 						}
 
-						sample := strings.TrimSpace(strings.ReplaceAll(spl[3], `"`, ""))
-
-						if filepath.Ext(sample) == "" {
-							sample += ".wav"
-						}
-
-						sbSprite := sprite.NewAudioSprite(storyboard.getSample(sample), startTime, volume/100)
-
-						storyboard.addSpriteToLayer(spl[2], sbSprite)
-
-						hasAudio = true
-					} else if settings.Playfield.Background.LoadVideos && (strings.HasPrefix(line, "Video") || strings.HasPrefix(line, "1")) {
-						spl := strings.Split(line, ",")
-
-						fPath, err2 := beatMap.GetRelatedFile(strings.TrimSpace(strings.ReplaceAll(spl[2], `"`, "")))
-						if err2 != nil {
-							continue
-						}
-
-						video := video2.NewVideo(fPath, -1, vector.NewVec2d(320, 240), vector.Centre)
-
-						if video == nil {
-							continue
-						}
-
-						video.SetScaleV(vector.NewVec2d(1, 1).Scl(480.0 / float64(video.Texture.Height)))
-
-						offset, _ := strconv.ParseFloat(spl[1], 64)
-						video.SetStartTime(offset)
-						video.ShowForever(false)
-
-						video.AddTransform(animation.NewSingleTransform(animation.Fade, easing.Linear, video.GetStartTime(), video.GetStartTime()+1000, 0, 1))
-						video.AddTransform(animation.NewSingleTransform(animation.Fade, easing.Linear, video.GetEndTime()-1000, video.GetEndTime(), 1, 0))
-
-						video.ResetValuesToTransforms()
-
-						storyboard.background.Add(video)
-
-						storyboard.videos = append(storyboard.videos, video)
-
-						hasVideo = true
-					} else if settings.Playfield.Background.LoadStoryboards {
-						if strings.HasPrefix(line, "Sprite") || strings.HasPrefix(line, "4") || strings.HasPrefix(line, "Animation") || strings.HasPrefix(line, "6") {
-							if currentSprite != "" {
-								storyboard.loadSprite(currentSprite, commands)
-							}
-
-							currentSprite = line
-							commands = make([]string, 0)
-						} else if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "_") {
-							commands = append(commands, line)
-						}
+						currentSprite = line
+						commands = make([]string, 0)
+					} else if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "_") {
+						commands = append(commands, line)
 					}
 				}
 			}
+		}
 
-			if currentSprite != "" {
-				storyboard.loadSprite(currentSprite, commands)
-			}
-		}()
+		if currentSprite != "" {
+			storyboard.loadSprite(currentSprite, commands)
+		}
+
+		file.Close()
+		openFile = nil
 	}
 
 	storyboard.hasVisuals = storyboard.numSprites > 0 || hasVideo
@@ -486,6 +499,21 @@ func (storyboard *Storyboard) DisposeWithTimeout(timeout time.Duration) {
 		return
 	}
 
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	remaining := func() time.Duration {
+		if timeout <= 0 {
+			return 0
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return time.Millisecond
+		}
+		return rem
+	}
+
 	storyboard.threadMu.Lock()
 	storyboard.disposed = true
 	if storyboard.threadStop != nil {
@@ -498,11 +526,11 @@ func (storyboard *Storyboard) DisposeWithTimeout(timeout time.Duration) {
 	// unblocks immediately and cannot respawn ffmpeg.
 	for _, s := range storyboard.videos {
 		if vid, ok := s.(*video2.Video); ok {
-			vid.Dispose()
+			vid.DisposeWithTimeout(remaining())
 		}
 	}
 
-	storyboard.stopThread(timeout)
+	storyboard.stopThread(remaining())
 }
 
 func (storyboard *Storyboard) GetFPS() float64 {

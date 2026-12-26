@@ -145,10 +145,11 @@ type Player struct {
 	memTicker *time.Ticker
 	ftGraph   *shape.SteppingGraph
 
-	updateStop atomic.Bool
-	updateDone chan struct{}
-	disposeMu  sync.Mutex
-	disposed   bool
+	updateStop  atomic.Bool
+	updateDone  chan struct{}
+	disposeMu   sync.Mutex
+	disposed    bool
+	disposeDone chan struct{}
 }
 
 func NewPlayer(beatMap *beatmap.BeatMap) *Player {
@@ -1279,15 +1280,34 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) {
 
 	player.disposeMu.Lock()
 	if player.disposed {
+		waitCh := player.disposeDone
 		player.disposeMu.Unlock()
+		if waitCh != nil {
+			if timeout <= 0 {
+				<-waitCh
+			} else {
+				select {
+				case <-waitCh:
+				case <-time.After(timeout):
+				}
+			}
+		}
 		return
 	}
 	player.disposed = true
+	disposeDone := make(chan struct{})
+	player.disposeDone = disposeDone
 	player.updateStop.Store(true)
 	done := player.updateDone
 	bg := player.background
 	mp := player.musicPlayer
+	ticker := player.memTicker
 	player.disposeMu.Unlock()
+	defer close(disposeDone)
+
+	if ticker != nil {
+		ticker.Stop()
+	}
 
 	var deadline time.Time
 	if timeout > 0 {

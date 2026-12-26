@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/platform"
@@ -26,15 +27,16 @@ type VideoDecoder struct {
 	decodingQueue chan Frame
 	readyQueue    chan Frame
 
-	mu       sync.Mutex
-	stopCh   chan struct{}
-	command  *exec.Cmd
-	pipe     io.ReadCloser
-	running  bool
-	disposed bool
-	wg       *sync.WaitGroup
-	finished atomic.Bool
-	format   pixconv.PixFmt
+	mu         sync.Mutex
+	stopCh     chan struct{}
+	eofCh      chan struct{}
+	readerDone chan struct{}
+	command    *exec.Cmd
+	pipe       io.ReadCloser
+	running    bool
+	disposed   bool
+	finished   atomic.Bool
+	format     pixconv.PixFmt
 }
 
 func NewVideoDecoder(filePath string) *VideoDecoder {
@@ -46,7 +48,6 @@ func NewVideoDecoder(filePath string) *VideoDecoder {
 	decoder := &VideoDecoder{
 		filePath: filePath,
 		Metadata: metadata,
-		wg:       &sync.WaitGroup{},
 		format:   pixconv.RGB,
 	}
 
@@ -69,25 +70,53 @@ func NewVideoDecoder(filePath string) *VideoDecoder {
 // Stop terminates any running ffmpeg decoder process and waits for the
 // reader goroutine to exit before reaping the process. It is idempotent.
 func (dec *VideoDecoder) Stop() {
+	dec.StopWithTimeout(0)
+}
+
+// StopWithTimeout terminates any running ffmpeg decoder process and waits up
+// to timeout (0 waits indefinitely) for the reader goroutine to finish.
+func (dec *VideoDecoder) StopWithTimeout(timeout time.Duration) {
 	dec.mu.Lock()
-	defer dec.mu.Unlock()
-	dec.stopLocked()
+	done := dec.beginStopLocked()
+	dec.mu.Unlock()
+	waitReaderDone(done, timeout)
 }
 
 // Dispose permanently stops the decoder and prevents future StartFFmpeg calls
 // from respawning ffmpeg. It is idempotent.
 func (dec *VideoDecoder) Dispose() {
-	dec.mu.Lock()
-	defer dec.mu.Unlock()
-	dec.disposed = true
-	dec.stopLocked()
+	dec.DisposeWithTimeout(0)
 }
 
-func (dec *VideoDecoder) stopLocked() {
+// DisposeWithTimeout permanently stops the decoder and waits up to timeout
+// (0 waits indefinitely) for the reader goroutine to exit.
+func (dec *VideoDecoder) DisposeWithTimeout(timeout time.Duration) {
+	dec.mu.Lock()
+	dec.disposed = true
+	done := dec.beginStopLocked()
+	dec.mu.Unlock()
+	waitReaderDone(done, timeout)
+}
+
+func waitReaderDone(done chan struct{}, timeout time.Duration) {
+	if done == nil {
+		return
+	}
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
+func (dec *VideoDecoder) beginStopLocked() chan struct{} {
 	dec.finished.Store(true)
 
 	if dec.stopCh == nil {
-		return
+		return dec.readerDone
 	}
 
 	close(dec.stopCh)
@@ -95,30 +124,34 @@ func (dec *VideoDecoder) stopLocked() {
 	dec.running = false
 
 	cmd := dec.command
+	done := dec.readerDone
 	dec.command = nil
 	dec.pipe = nil
+	dec.readerDone = nil
 
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
 
-	dec.wg.Wait()
-
-	if cmd != nil {
-		_ = cmd.Wait()
-	}
+	return done
 }
 
 func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 	dec.mu.Lock()
-	defer dec.mu.Unlock()
+	if dec.disposed {
+		dec.mu.Unlock()
+		return
+	}
+	prevDone := dec.beginStopLocked()
+	dec.mu.Unlock()
 
+	waitReaderDone(prevDone, 0)
+
+	dec.mu.Lock()
+	defer dec.mu.Unlock()
 	if dec.disposed {
 		return
 	}
-
-	dec.stopLocked()
-	dec.finished.Store(false)
 
 	var args []string
 
@@ -148,23 +181,19 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 
 	args = append(args, "-")
 
-	var err error
-	dec.command, err = platform.PrepareFFMpeg("ffmpeg", args...)
+	cmd, err := platform.PrepareFFMpeg("ffmpeg", args...)
 	if err != nil {
 		log.Println(err)
+		panic(fmt.Sprintf("Failed to prepare ffmpeg decoder. Error: %s", err))
 	}
 
-	dec.pipe, err = dec.command.StdoutPipe()
+	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		dec.command = nil
-		dec.pipe = nil
 		panic(err)
 	}
 
-	err = dec.command.Start()
+	err = cmd.Start()
 	if err != nil {
-		dec.command = nil
-		dec.pipe = nil
 		if strings.Contains(err.Error(), "127") || strings.Contains(strings.ToLower(err.Error()), "0xc0000135") {
 			panic(fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err))
 		}
@@ -173,24 +202,31 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 	}
 
 	stopCh := make(chan struct{})
+	eofCh := make(chan struct{})
+	readerDone := make(chan struct{})
 	decodingQueue := make(chan Frame, BufferSize)
 	readyQueue := make(chan Frame, BufferSize)
-	pipe := dec.pipe
 
+	dec.command = cmd
+	dec.pipe = pipe
 	dec.stopCh = stopCh
+	dec.eofCh = eofCh
+	dec.readerDone = readerDone
 	dec.running = true
 	dec.decodingQueue = decodingQueue
 	dec.readyQueue = readyQueue
+	dec.finished.Store(false)
 
 	for range BufferSize {
 		decodingQueue <- make([]byte, dec.Metadata.Width*dec.Metadata.Height*3)
 	}
 
-	dec.wg.Add(1)
 	goroutines.RunOS(func() {
 		defer func() {
 			dec.finished.Store(true)
-			dec.wg.Done()
+			close(eofCh)
+			_ = cmd.Wait()
+			close(readerDone)
 		}()
 
 		for {
@@ -213,16 +249,12 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 				_, err1 = io.ReadFull(pipe, frame)
 			} else {
 				_, err1 = io.ReadFull(pipe, readBuffer)
-
-				pixconv.Convert(readBuffer, dec.format, frame, pixconv.RGB, dec.Metadata.Width, dec.Metadata.Height)
+				if err1 == nil {
+					pixconv.Convert(readBuffer, dec.format, frame, pixconv.RGB, dec.Metadata.Width, dec.Metadata.Height)
+				}
 			}
 
 			if err1 != nil {
-				dec.finished.Store(true)
-				select {
-				case <-stopCh:
-				case readyQueue <- frame:
-				}
 				return
 			}
 
@@ -239,6 +271,7 @@ func (dec *VideoDecoder) GetFrame() Frame {
 	dec.mu.Lock()
 	ready := dec.readyQueue
 	stopCh := dec.stopCh
+	eofCh := dec.eofCh
 	dec.mu.Unlock()
 
 	if ready == nil || stopCh == nil {
@@ -250,6 +283,13 @@ func (dec *VideoDecoder) GetFrame() Frame {
 		return frame
 	case <-stopCh:
 		return nil
+	case <-eofCh:
+		select {
+		case frame := <-ready:
+			return frame
+		default:
+			return nil
+		}
 	}
 }
 

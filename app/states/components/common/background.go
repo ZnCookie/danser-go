@@ -50,8 +50,11 @@ type Background struct {
 	parallaxPosition vector.Vector2d
 	parallaxScale    float64
 
-	bgSeq  atomic.Uint64
-	loadWG sync.WaitGroup
+	bgSeq      atomic.Uint64
+	loadMu     sync.Mutex
+	loadActive int
+	loadZero   chan struct{}
+	disposed   bool
 }
 
 func NewBackground(loadDefault bool) *Background {
@@ -86,6 +89,31 @@ func NewBackground(loadDefault bool) *Background {
 	return bg
 }
 
+func (bg *Background) beginLoad() bool {
+	bg.loadMu.Lock()
+	defer bg.loadMu.Unlock()
+	if bg.disposed {
+		return false
+	}
+	if bg.loadActive == 0 {
+		bg.loadZero = make(chan struct{})
+	}
+	bg.loadActive++
+	return true
+}
+
+func (bg *Background) endLoad() {
+	bg.loadMu.Lock()
+	if bg.loadActive > 0 {
+		bg.loadActive--
+		if bg.loadActive == 0 && bg.loadZero != nil {
+			close(bg.loadZero)
+			bg.loadZero = nil
+		}
+	}
+	bg.loadMu.Unlock()
+}
+
 func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStoryboards bool) {
 	seq := bg.bgSeq.Add(1)
 
@@ -96,9 +124,10 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 			colors []color2.Color
 		)
 
+		stale := false
 		func() {
 			if !settings.RECORD {
-				defer bg.loadWG.Done()
+				defer bg.endLoad()
 			}
 
 			if beatMap.Bg == "" {
@@ -114,8 +143,21 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 				}
 			}
 
+			if bg.bgSeq.Load() != seq {
+				stale = true
+				if image != nil {
+					image.Dispose()
+					image = nil
+				}
+				return
+			}
+
 			colors = bg.getColors(image)
 		}()
+
+		if stale {
+			return
+		}
 
 		goroutines.CallNonBlockMain(func() {
 			if bg.bgSeq.Load() != seq {
@@ -143,12 +185,15 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 
 	if settings.RECORD {
 		bgLoadFunc()
-	} else {
-		bg.loadWG.Add(1)
+	} else if bg.beginLoad() {
 		goroutines.Run(bgLoadFunc)
 	}
 
 	if loadStoryboards {
+		if bg.storyboard != nil {
+			bg.storyboard.Dispose()
+			bg.storyboard = nil
+		}
 		bg.storyboard = storyboard.NewStoryboard(beatMap)
 
 		if bg.storyboard == nil {
@@ -480,6 +525,11 @@ func (bg *Background) DisposeWithTimeout(timeout time.Duration) {
 
 	bg.bgSeq.Add(1)
 
+	bg.loadMu.Lock()
+	bg.disposed = true
+	waitCh := bg.loadZero
+	bg.loadMu.Unlock()
+
 	var deadline time.Time
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
@@ -489,7 +539,17 @@ func (bg *Background) DisposeWithTimeout(timeout time.Duration) {
 		bg.storyboard.DisposeWithTimeout(remainingBudget(deadline, timeout))
 	}
 
-	waitGroupTimeout(&bg.loadWG, remainingBudget(deadline, timeout))
+	if waitCh == nil {
+		return
+	}
+	if timeout <= 0 {
+		<-waitCh
+		return
+	}
+	select {
+	case <-waitCh:
+	case <-time.After(remainingBudget(deadline, timeout)):
+	}
 }
 
 func remainingBudget(deadline time.Time, total time.Duration) time.Duration {
@@ -501,22 +561,4 @@ func remainingBudget(deadline time.Time, total time.Duration) time.Duration {
 		return time.Millisecond
 	}
 	return rem
-}
-
-func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) {
-	if timeout <= 0 {
-		wg.Wait()
-		return
-	}
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(timeout):
-	}
 }
