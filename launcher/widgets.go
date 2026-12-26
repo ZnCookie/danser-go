@@ -97,6 +97,23 @@ func (p *popup) setCloseListener(closeListener func()) {
 	p.closeListener = closeListener
 }
 
+// addCloseListener registers a close listener to run in addition to any
+// already-installed close listeners (e.g. cancellation hooks).
+func (p *popup) addCloseListener(closeListener func()) {
+	if closeListener == nil {
+		return
+	}
+	prev := p.closeListener
+	if prev == nil {
+		p.closeListener = closeListener
+		return
+	}
+	p.closeListener = func() {
+		prev()
+		closeListener()
+	}
+}
+
 var openedAbove bool
 
 func resetPopupHierarchyInfo() {

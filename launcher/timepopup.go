@@ -33,6 +33,7 @@ type timePopup struct {
 	timeCMap *beatmap.BeatMap
 	graphMap *beatmap.BeatMap
 	graphSeq uint64
+	graphBg  stdctx.Context
 	peaks    api.StrainPeaks
 	sGraph   *play.StrainGraph
 
@@ -248,7 +249,11 @@ func (m *timePopup) loadStrainGraphAsync(bMap *beatmap.BeatMap) {
 	}
 
 	m.graphStatus = "Loading graph..."
-	graphCtx, graphCancel := stdctx.WithCancel(stdctx.Background())
+	baseCtx := m.graphBg
+	if baseCtx == nil {
+		baseCtx = stdctx.Background()
+	}
+	graphCtx, graphCancel := stdctx.WithCancel(baseCtx)
 	m.graphCancel = graphCancel
 	graphMap := cloneBeatmapForStrainGraph(bMap)
 	diffCalc := performance.GetDifficultyCalculator()

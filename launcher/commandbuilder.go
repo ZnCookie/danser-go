@@ -189,6 +189,12 @@ func (b *builder) getArguments() (args []string) {
 	if currentMode == Replay {
 		args = append(args, "-replay", b.replayPath)
 
+		if b.currentMap != nil && b.currentMap.BaseDir != "" && b.currentMap.MD5 != "" {
+			// Lazer replays may reference a score whose MD5 differs from the
+			// stored replay hash; pass the current Lazer map MD5 as fallback.
+			args = append(args, "-md5", b.currentMap.MD5)
+		}
+
 		if !b.sourceDiff.Equals(b.diff) {
 			bt, _ := json.Marshal(b.diff.ExportMods2())
 

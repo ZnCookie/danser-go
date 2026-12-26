@@ -949,20 +949,7 @@ func (l *launcher) drawImgui() {
 	imgui.PushStyleVarVec2(imgui.StyleVarWindowPadding, vec2(5, 5))
 
 	if l.mapsLoaded && !l.isDanserRunning() && !l.isSettingsEditorOpen() {
-		if realmPath := l.currentLazerRealmPath(); realmPath != l.lazerRealmPath {
-			l.lazerRealmPath = realmPath
-			l.clearLazerBeatmaps()
-			l.lazerMapsErr = nil
-			l.lazerLoadSeq++
-
-			if launcherConfig.ShowLazerMaps {
-				if strings.TrimSpace(realmPath) == "" {
-					l.switchBeatmapSource(false)
-				} else {
-					l.switchBeatmapSource(true)
-				}
-			}
-		}
+		l.handleRealmPathChange()
 	}
 
 	if l.mapsLoaded {
@@ -1150,8 +1137,9 @@ func (l *launcher) drawControls() {
 			if l.timeMenu == nil {
 				l.timeMenu = newTimePopup(l.bld)
 				l.timeMenu.ensureMaterialized = l.ensureLazerBeatmapMaterializedContext
+				l.timeMenu.graphBg = l.bgContext()
 
-				l.timeMenu.setCloseListener(func() {
+				l.timeMenu.addCloseListener(func() {
 					if l.bld.currentMap != nil && l.bld.currentMap.LocalOffset != int(l.bld.offset.value) {
 						l.bld.currentMap.LocalOffset = int(l.bld.offset.value)
 						if l.bld.currentMap.BaseDir == "" {
@@ -2556,7 +2544,7 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 
 	childSession := lazer.NewSessionCache(env.DataDir())
 	cmd := exec.Command(dExec, args...)
-	cmd.Env = withEnvOverride(os.Environ(), lazer.EnvSessionCacheDir, childSession.Root())
+	cmd.Env = withChildSessionEnv(os.Environ(), childSession)
 
 	rFile, oFile, err := os.Pipe()
 	if err != nil {
@@ -2847,7 +2835,7 @@ func (l *launcher) loadOSZs(names []string) {
 	}
 
 	if reload {
-		l.reloadMaps(func() {
+		l.reloadOSZStableMaps(func() {
 			if l.selectWindow == nil {
 				l.selectWindow = l.newSongSelect()
 			}
@@ -2859,6 +2847,36 @@ func (l *launcher) loadOSZs(names []string) {
 	} else {
 		l.setupWatcher()
 	}
+}
+
+// reloadOSZStableMaps refreshes the Stable database/list (importing newly moved
+// .osz files) and, when showLazer is true, also reloads Lazer so any active Lazer
+// selection is preserved. It never skips the Stable load even if Stable was
+// not previously loaded or SkipMapUpdate is enabled.
+func (l *launcher) reloadOSZStableMaps(after func()) {
+	if l.selectWindow != nil {
+		l.selectWindow.stopPreview()
+	}
+	l.mapsLoaded = false
+	l.lazerLoadSeq++
+	seq := l.lazerLoadSeq
+	realmPath := l.currentLazerRealmPath()
+	cacheRoot := l.lazerCacheRoot()
+	showLazer := launcherConfig.ShowLazerMaps && strings.TrimSpace(realmPath) != ""
+	l.setSplashText(i18n.T("Importing beatmaps...\nThis may take a while..."))
+
+	goroutines.RunOS(func() {
+		res := l.loadBeatmaps(realmPath, cacheRoot, showLazer, false, true)
+		goroutines.CallNonBlockMain(func() {
+			if seq != l.lazerLoadSeq {
+				return
+			}
+			l.commitBeatmapLoadResult(res)
+			if after != nil {
+				after()
+			}
+		})
+	})
 }
 
 func (l *launcher) reloadMaps(after func()) {

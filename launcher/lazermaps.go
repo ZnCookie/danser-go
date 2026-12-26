@@ -150,6 +150,13 @@ func withEnvOverride(environ []string, key, value string) []string {
 	return out
 }
 
+// withChildSessionEnv passes both the child's session cache root and the
+// ownership token that lets the child adopt (and later clean up) that root.
+func withChildSessionEnv(environ []string, session *lazer.SessionCache) []string {
+	out := withEnvOverride(environ, lazer.EnvSessionCacheDir, session.Root())
+	return withEnvOverride(out, lazer.EnvSessionCacheToken, session.Token())
+}
+
 type lazerSetSource struct {
 	realmPath string
 	setID     string
@@ -286,7 +293,8 @@ func (l *launcher) resetLazerMatGenLocked() {
 	l.lazerMatCtx, l.lazerMatCancel = stdctx.WithCancel(l.bgContext())
 	l.lazerMaterializedSets = make(map[string]bool)
 	l.lazerMatInFlight = nil
-	l.lazerMatOrder = nil
+	// Keep lazerMatOrder so previously materialized cache directories are still
+	// tracked for eviction above maxLauncherMaterializedSets.
 	l.lazerMatGen++
 }
 
@@ -307,6 +315,7 @@ func (l *launcher) setLazerBeatmapIndex(realmPath string, idx lazerBeatmapIndex)
 	l.lazerBgPaths = idx.bgPaths
 	l.resetLazerMatGenLocked()
 	l.lazerMatMu.Unlock()
+	l.evictLazerSets()
 }
 
 func (l *launcher) clearLazerBeatmaps() {
@@ -318,6 +327,7 @@ func (l *launcher) clearLazerBeatmaps() {
 	l.lazerBgPaths = nil
 	l.resetLazerMatGenLocked()
 	l.lazerMatMu.Unlock()
+	l.evictLazerSets()
 }
 
 const maxLauncherMaterializedSets = 16
@@ -591,6 +601,36 @@ func (l *launcher) currentLazerRealmPath() string {
 	return getLazerRealmPath(l.currentConfig)
 }
 
+// handleRealmPathChange detects an edited or profile-switched realm path and
+// reloads or republishes the appropriate source on the main thread.
+func (l *launcher) handleRealmPathChange() {
+	realmPath := l.currentLazerRealmPath()
+	if realmPath == l.lazerRealmPath {
+		return
+	}
+
+	l.lazerRealmPath = realmPath
+	l.clearLazerBeatmaps()
+	l.lazerMapsErr = nil
+	l.lazerLoadSeq++
+
+	if launcherConfig.ShowLazerMaps {
+		if strings.TrimSpace(realmPath) == "" {
+			l.switchBeatmapSource(false)
+		} else {
+			l.switchBeatmapSource(true)
+		}
+		return
+	}
+
+	// ShowLazerMaps is off, but a temporary Lazer replay source may still be
+	// active (and is now stale after clearLazerBeatmaps). Republish the Stable
+	// source and reconcile/sync selection.
+	l.applyBeatmapSource(nil)
+	l.reconcileSelectedMap()
+	l.syncSelectWindow()
+}
+
 // applyBeatmapSource publishes the active map list and builder realm. Callers
 // on the main thread should follow it with reconcileSelectedMap so an existing
 // selection is preserved by MD5 or cleared when unavailable.
@@ -821,9 +861,23 @@ func (l *launcher) switchBeatmapSource(showLazer bool) {
 			if loadErr != nil {
 				l.clearLazerBeatmaps()
 				l.lazerMapsErr = loadErr
-			} else {
-				l.setLazerBeatmapIndex(realmPath, idx)
+				l.applyBeatmapSource(loadErr)
+				l.reconcileSelectedMap()
+				l.syncSelectWindow()
+				l.mapsLoaded = true
+				if !l.stableMapsLoaded {
+					// Lazer failed while Stable was never loaded: lazily load
+					// Stable in the background and publish the fallback list
+					// once it is available instead of leaving an empty list.
+					l.ensureStableMapsLoaded(func() {
+						l.applyBeatmapSource(loadErr)
+						l.reconcileSelectedMap()
+						l.syncSelectWindow()
+					})
+				}
+				return
 			}
+			l.setLazerBeatmapIndex(realmPath, idx)
 
 			l.applyBeatmapSource(loadErr)
 			l.reconcileSelectedMap()
@@ -853,6 +907,7 @@ func (l *launcher) disposeBeforeSessionCleanup() {
 		l.bg.DisposeWithTimeout(time.Second)
 	}
 	if l.timeMenu != nil {
+		l.timeMenu.cancelGraphLoad()
 		l.timeMenu.waitPendingLoads(time.Second)
 	}
 }
