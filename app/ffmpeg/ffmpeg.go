@@ -20,6 +20,8 @@ import (
 var (
 	output string
 	procMu sync.Mutex
+	// combineFFmpegOutput runs the final mux; variable for unit test seams.
+	combineFFmpegOutput = combine
 
 	// ffmpegAborted is set by AbortFFmpeg and checked by startVideo/startAudio
 	// before they create pipes or spawn encoder processes. Protected by procMu.
@@ -234,9 +236,14 @@ func StopFFmpeg() {
 	stopVideo()
 	stopAudio()
 
+	if isFFmpegAborted() {
+		log.Println("Skipping FFmpeg mux: recording was aborted.")
+		return
+	}
+
 	log.Println("Ffmpeg finished.")
 
-	combine()
+	combineFFmpegOutput()
 }
 
 // AbortFFmpeg terminates any running video/audio ffmpeg processes without

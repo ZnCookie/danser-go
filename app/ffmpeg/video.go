@@ -332,28 +332,10 @@ func startVideo(fps, _w, _h int) {
 	endSyncVideo = wg
 	wg.Add(1)
 
+	pool := freePBOPool
 	goroutines.RunOS(func() {
 		defer wg.Done()
-
-		for pbo := range queue {
-			if _, err2 := vp.Write(pbo.data); err2 != nil {
-				if isFFmpegAborted() {
-					return
-				}
-
-				errorMsg := err2.Error()
-
-				videoErrorWait.Wait()
-
-				if videoError != "" {
-					errorMsg = videoError
-				}
-
-				panic(fmt.Sprintf("ffmpeg's video process finished abruptly! Please check if you have enough storage or video parameters are entered correctly. Error: %s", errorMsg))
-			}
-
-			freePBOPool <- pbo
-		}
+		runVideoWriter(vp, queue, pool, func(msg string) { panic(msg) })
 	})
 }
 
@@ -507,5 +489,28 @@ func checkData(waitForFirst, waitForAll bool) { // I tried to do that on another
 		frameReadQueue = frameReadQueue[1:]
 
 		videoWriteQueue <- pbo
+	}
+}
+
+// runVideoWriter writes queued PBO frames to vp and recycles them. On write
+// error it returns quietly when aborted (abort closes pipes intentionally),
+// otherwise reporting via panicFn. Does not return until queue closes or errors.
+func runVideoWriter(vp io.Writer, queue <-chan *PBO, pool chan<- *PBO, panicFn func(string)) {
+	for pbo := range queue {
+		if _, err2 := vp.Write(pbo.data); err2 != nil {
+			if isFFmpegAborted() {
+				return
+			}
+			errorMsg := err2.Error()
+			if videoErrorWait != nil {
+				videoErrorWait.Wait()
+			}
+			if videoError != "" {
+				errorMsg = videoError
+			}
+			panicFn(fmt.Sprintf("ffmpeg's video process finished abruptly! Please check if you have enough storage or video parameters are entered correctly. Error: %s", errorMsg))
+			return
+		}
+		pool <- pbo
 	}
 }

@@ -136,20 +136,10 @@ func startAudio(audioFPS float64) {
 	endSyncAudio = wg
 	wg.Add(1)
 
+	pool := audioPool
 	goroutines.RunOS(func() {
 		defer wg.Done()
-
-		for data := range queue {
-			if _, err := ap.Write(data); err != nil {
-				if isFFmpegAborted() {
-					return
-				}
-
-				panic(fmt.Sprintf("ffmpeg's audio process finished abruptly! Please check if you have enough storage or audio parameters are entered correctly. Error: %s", err))
-			}
-
-			audioPool <- data
-		}
+		runAudioWriter(ap, queue, pool, func(msg string) { panic(msg) })
 	})
 }
 
@@ -192,4 +182,19 @@ func PushAudio() {
 	bass.ProcessMixer(data)
 
 	audioWriteQueue <- data
+}
+
+// runAudioWriter drains audio buffers into ap and recycles them. Write errors
+// after an abort are ignored quietly; otherwise reported via panicFn.
+func runAudioWriter(ap io.Writer, queue <-chan []byte, pool chan<- []byte, panicFn func(string)) {
+	for data := range queue {
+		if _, err := ap.Write(data); err != nil {
+			if isFFmpegAborted() {
+				return
+			}
+			panicFn(fmt.Sprintf("ffmpeg's audio process finished abruptly! Please check if you have enough storage or audio parameters are entered correctly. Error: %s", err))
+			return
+		}
+		pool <- data
+	}
 }
