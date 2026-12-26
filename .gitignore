@@ -6,6 +6,7 @@
 /ffmpeg/
 /dist/
 /cache/
+/lazer-cache/
 /tools/ppcheck/
 settings.json
 settings-*

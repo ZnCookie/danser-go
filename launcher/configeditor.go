@@ -1133,32 +1133,35 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 			lb := base
 
 			for s := range options {
-				splt := strings.Split(s, "|")
-
-				optionLabel := splt[0]
-				if len(splt) > 1 {
-					optionLabel = splt[1]
-				}
+				val, optionLabel := splitComboOption(s)
 				if !(okCS && cFunc == "SkinOptions") {
 					optionLabel = i18n.SettingCombo(optionLabel)
 				}
 
-				values = append(values, splt[0])
+				values = append(values, val)
 				labels = append(labels, optionLabel)
 
-				if base == splt[0] {
+				if base == val {
 					lb = optionLabel
 				}
+			}
+
+			if okCS && cFunc == "SkinOptions" && lb == base && strings.HasPrefix(base, settings.LazerSkinPrefix) {
+				useLazerSkins := settings.Skin.UseLazerSkins
+				if editor.current != nil && editor.current.Skin != nil {
+					useLazerSkins = editor.current.Skin.UseLazerSkins
+				}
+				lb = formatFallbackSkinLabel(base, useLazerSkins)
 			}
 
 			if _, okSearch := d.Tag.Lookup("search"); okSearch {
 				mWidth := imgui.CalcItemWidth() - imgui.CurrentStyle().FramePadding().X*2
 
-				if imgui.BeginComboV(jsonPath, lb, imgui.ComboFlagsHeightLarge) {
+				if imgui.BeginComboV(jsonPath, sanitizeImGuiLabel(lb), imgui.ComboFlagsHeightLarge) {
 					editor.blockSearch = true
 
 					for _, s := range labels {
-						mWidth = max(mWidth, imgui.CalcTextSizeV(s, false, 0).X+20)
+						mWidth = max(mWidth, imgui.CalcTextSizeV(sanitizeImGuiLabel(s), false, 0).X+20)
 					}
 
 					imgui.SetNextItemWidth(mWidth)
@@ -1198,7 +1201,8 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 							focusScroll = focusScroll || imgui.IsWindowAppearing()
 
 							for i, l := range searchResults {
-								if selectableFocus(l+jsonPath, l == lb, focusScroll) {
+								itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + sanitizeImGuiID(searchValues[i]) + jsonPath
+								if selectableFocus(itemLabel, searchValues[i] == base, focusScroll) {
 									f.SetString(searchValues[i])
 									editor.search()
 								}
@@ -1216,7 +1220,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					imgui.EndCombo()
 				}
 			} else {
-				if imgui.BeginCombo(jsonPath, lb) {
+				if imgui.BeginCombo(jsonPath, sanitizeImGuiLabel(lb)) {
 					handleDragScroll()
 
 					justOpened := imgui.IsWindowAppearing()
@@ -1224,7 +1228,8 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					editor.blockSearch = true
 
 					for i, l := range labels {
-						if selectableFocus(l+jsonPath, l == lb, justOpened) {
+						itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + sanitizeImGuiID(values[i]) + jsonPath
+						if selectableFocus(itemLabel, values[i] == base, justOpened) {
 							f.SetString(values[i])
 							editor.search()
 						}
@@ -1599,4 +1604,28 @@ func parseFloat64Or(value string, alt float64) float64 {
 	}
 
 	return alt
+}
+
+func splitComboOption(s string) (value, label string) {
+	val, lbl, hasSep := strings.Cut(s, "|")
+	if hasSep {
+		return val, lbl
+	}
+	return val, val
+}
+
+func sanitizeImGuiLabel(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	for strings.Contains(s, "##") {
+		s = strings.ReplaceAll(s, "##", "# #")
+	}
+	if strings.HasSuffix(s, "#") {
+		s += " "
+	}
+	return s
+}
+
+func sanitizeImGuiID(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	return strings.ReplaceAll(s, "#", "_")
 }

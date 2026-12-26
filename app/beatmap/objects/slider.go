@@ -105,6 +105,10 @@ type Slider struct {
 }
 
 func NewSlider(data []string) *Slider {
+	if len(data) < 8 {
+		return nil
+	}
+
 	slider := &Slider{
 		HitObject: commonParse(data, 10),
 	}
@@ -167,7 +171,10 @@ func NewSlider(data []string) *Slider {
 			extras := strings.Split(subData[i], ":")
 
 			sampleSet, _ := strconv.Atoi(extras[0])
-			additionSet, _ := strconv.Atoi(extras[1])
+			additionSet := 0
+			if len(extras) > 1 {
+				additionSet, _ = strconv.Atoi(extras[1])
+			}
 
 			slider.sampleSets[i] = sampleSet
 			slider.additionSets[i] = additionSet

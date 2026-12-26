@@ -3,6 +3,7 @@ package beatmap
 import (
 	"cmp"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -34,11 +35,12 @@ type BeatMap struct {
 
 	Diff *difficulty.Difficulty
 
-	Dir   string
-	File  string
-	Audio string
-	Bg    string
-	MD5   string
+	BaseDir string
+	Dir     string
+	File    string
+	Audio   string
+	Bg      string
+	MD5     string
 
 	SetID int64
 	ID    int64
@@ -211,7 +213,9 @@ func (beatMap *BeatMap) FinalizePoints() {
 }
 
 func (beatMap *BeatMap) LoadCustomSamples() {
-	audio.LoadBeatmapSamples(beatMap.getPathCache().GetMap())
+	if cache := beatMap.getPathCache(); cache != nil {
+		audio.LoadBeatmapSamples(cache.GetMap())
+	}
 }
 
 func (beatMap *BeatMap) UpdatePlayStats() {
@@ -219,19 +223,39 @@ func (beatMap *BeatMap) UpdatePlayStats() {
 	beatMap.LastPlayed = time.Now().UnixNano() / 1000000
 }
 
+// GetBaseDir returns the root directory used to resolve this beatmap's files.
+// When BaseDir is empty it falls back to the configured osu! Songs directory.
+func (beatMap *BeatMap) GetBaseDir() string {
+	if beatMap.BaseDir != "" {
+		return beatMap.BaseDir
+	}
+
+	return settings.General.GetSongsDir()
+}
+
+// GetPath resolves a path relative to this beatmap's directory and root.
+func (beatMap *BeatMap) GetPath(path string) string {
+	return filepath.Join(beatMap.GetBaseDir(), beatMap.Dir, path)
+}
+
 func (beatMap *BeatMap) getPathCache() *files.FileMap {
 	beatMap.pathCacheMu.Lock()
 	defer beatMap.pathCacheMu.Unlock()
 
 	if beatMap.pathCache == nil {
-		beatMap.pathCache, _ = files.NewFileMap(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir))
+		beatMap.pathCache, _ = files.NewFileMap(beatMap.GetPath(""))
 	}
 
 	return beatMap.pathCache
 }
 
 func (beatMap *BeatMap) GetRelatedFile(path string) (string, error) {
-	return beatMap.getPathCache().GetFile(path)
+	cache := beatMap.getPathCache()
+	if cache == nil {
+		return "", os.ErrNotExist
+	}
+
+	return cache.GetFile(path)
 }
 
 func (beatMap *BeatMap) GetAudioFile() (string, error) {

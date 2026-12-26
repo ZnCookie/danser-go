@@ -1,10 +1,15 @@
 package launcher
 
 import (
+	stdctx "context"
+	"sync"
+	"time"
+
 	"github.com/AllenDang/cimgui-go/imgui"
 	"github.com/go-gl/mathgl/mgl32"
 
 	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/beatmap/difficulty"
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/rulesets/osu/performance"
 	"github.com/wieku/danser-go/app/rulesets/osu/performance/api"
@@ -26,6 +31,9 @@ type timePopup struct {
 	graphStatus string
 
 	timeCMap *beatmap.BeatMap
+	graphMap *beatmap.BeatMap
+	graphSeq uint64
+	graphBg  stdctx.Context
 	peaks    api.StrainPeaks
 	sGraph   *play.StrainGraph
 
@@ -37,6 +45,104 @@ type timePopup struct {
 
 	lastStart int32
 	lastEnd   int32
+
+	ensureMaterialized func(stdctx.Context, *beatmap.BeatMap) error
+	graphCancel        stdctx.CancelFunc
+
+	loadMu     sync.Mutex
+	loadActive int
+	loadZero   chan struct{}
+}
+
+func (m *timePopup) open() {
+	if m.graphStatus == "Failed to load" {
+		m.timeCMap = nil
+		m.graphMap = nil
+		m.sGraph = nil
+	}
+	m.popup.open()
+}
+
+func (m *timePopup) beginLoad() {
+	m.loadMu.Lock()
+	if m.loadActive == 0 {
+		m.loadZero = make(chan struct{})
+	}
+	m.loadActive++
+	m.loadMu.Unlock()
+}
+
+func (m *timePopup) endLoad() {
+	m.loadMu.Lock()
+	if m.loadActive > 0 {
+		m.loadActive--
+		if m.loadActive == 0 && m.loadZero != nil {
+			close(m.loadZero)
+			m.loadZero = nil
+		}
+	}
+	m.loadMu.Unlock()
+}
+
+func (m *timePopup) waitPendingLoads(timeout time.Duration) {
+	if m == nil {
+		return
+	}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		m.loadMu.Lock()
+		waitCh := m.loadZero
+		m.loadMu.Unlock()
+		if waitCh == nil {
+			return
+		}
+		if timeout <= 0 {
+			<-waitCh
+			continue
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		select {
+		case <-waitCh:
+		case <-time.After(rem):
+			return
+		}
+	}
+}
+
+// cloneBeatmapForStrainGraph returns an isolated BeatMap copy for background
+// object/strain calculation so concurrent Time/Offset loads never mutate the
+// shared launcher BeatMap (HitObjects, Timings, stackCalcCache).
+func cloneBeatmapForStrainGraph(src *beatmap.BeatMap) *beatmap.BeatMap {
+	cp := beatmap.NewBeatMap()
+	cp.BaseDir = src.BaseDir
+	cp.Dir = src.Dir
+	cp.File = src.File
+	cp.Artist = src.Artist
+	cp.Name = src.Name
+	cp.Difficulty = src.Difficulty
+	cp.Creator = src.Creator
+	cp.MD5 = src.MD5
+	cp.Mode = src.Mode
+	cp.SliderMultiplier = src.SliderMultiplier
+	cp.StackLeniency = src.StackLeniency
+	cp.Version = src.Version
+	cp.ARSpecified = src.ARSpecified
+	if src.Diff != nil {
+		cp.Diff = src.Diff.Clone()
+	} else {
+		cp.Diff = difficulty.NewDifficulty(5, 5, 5, 5)
+	}
+	cp.Timings.SliderMult = src.SliderMultiplier
+	if src.Timings != nil && src.Timings.TickRate > 0 {
+		cp.Timings.TickRate = src.Timings.TickRate
+	}
+	return cp
 }
 
 func newTimePopup(bld *builder) *timePopup {
@@ -48,6 +154,9 @@ func newTimePopup(bld *builder) *timePopup {
 	}
 
 	mP.internalDraw = mP.drawTimeMenu
+	mP.setCloseListener(func() {
+		mP.cancelGraphLoad()
+	})
 
 	settings.Gameplay.StrainGraph.XPosition = 0
 	settings.Gameplay.StrainGraph.YPosition = 0
@@ -62,6 +171,13 @@ func newTimePopup(bld *builder) *timePopup {
 	settings.Gameplay.StrainGraph.Outline.InnerOpacity = 1
 
 	return mP
+}
+
+func (m *timePopup) cancelGraphLoad() {
+	if m.graphCancel != nil {
+		m.graphCancel()
+		m.graphCancel = nil
+	}
 }
 
 func (m *timePopup) drawTimeMenu() {
@@ -121,26 +237,94 @@ func (m *timePopup) drawTimeMenu() {
 	sliderIntReset(i18n.T("Audio offset"), &m.bld.offset, -300, 300, "%dms")
 }
 
-func (m *timePopup) drawStrainGraph() {
-	if m.timeCMap != m.bld.currentMap {
-		m.sGraph = nil
-		m.timeCMap = m.bld.currentMap
-		m.graphStatus = "Loading graph..."
+func (m *timePopup) loadStrainGraphAsync(bMap *beatmap.BeatMap) {
+	m.cancelGraphLoad()
+	m.sGraph = nil
+	m.graphMap = nil
+	m.graphSeq++
 
-		goroutines.Run(func() {
+	if bMap == nil {
+		m.graphStatus = "No map selected"
+		return
+	}
+
+	m.graphStatus = "Loading graph..."
+	baseCtx := m.graphBg
+	if baseCtx == nil {
+		baseCtx = stdctx.Background()
+	}
+	graphCtx, graphCancel := stdctx.WithCancel(baseCtx)
+	m.graphCancel = graphCancel
+	graphMap := cloneBeatmapForStrainGraph(bMap)
+	diffCalc := performance.GetDifficultyCalculator()
+	seq := m.graphSeq
+	ensureMat := m.ensureMaterialized
+
+	m.beginLoad()
+	goroutines.Run(func() {
+		var (
+			peaks  api.StrainPeaks
+			failed bool
+		)
+		func() {
+			defer m.endLoad()
 			defer func() {
 				if err := recover(); err != nil { //TODO: Technically should be fixed but unexpected parsing problem won't crash whole process
-					m.graphStatus = "Failed to load"
+					failed = true
 				}
 			}()
 
-			beatmap.ParseTimingPointsAndPauses(m.timeCMap)
-			beatmap.ParseObjects(m.timeCMap, true, false)
+			if graphCtx.Err() != nil {
+				return
+			}
+			if ensureMat != nil {
+				if err := ensureMat(graphCtx, bMap); err != nil {
+					failed = graphCtx.Err() == nil
+					return
+				}
+			}
+			if graphCtx.Err() != nil {
+				return
+			}
 
-			m.peaks = performance.GetDifficultyCalculator().CalculateStrainPeaks(m.timeCMap, m.timeCMap.Diff)
+			beatmap.ParseTimingPointsAndPauses(graphMap)
+			if graphCtx.Err() != nil {
+				return
+			}
+			beatmap.ParseObjects(graphMap, true, false)
+			if len(graphMap.HitObjects) == 0 {
+				failed = true
+				return
+			}
+			if graphCtx.Err() != nil {
+				return
+			}
 
+			peaks = diffCalc.CalculateStrainPeaks(graphMap, graphMap.Diff)
+		}()
+
+		if graphCtx.Err() != nil {
+			return
+		}
+		goroutines.CallNonBlockMain(func() {
+			if graphCtx.Err() != nil || m.graphSeq != seq || m.timeCMap != bMap {
+				return
+			}
+			if failed {
+				m.graphStatus = "Failed to load"
+				return
+			}
+			m.graphMap = graphMap
+			m.peaks = peaks
 			m.graphStatus = ""
 		})
+	})
+}
+
+func (m *timePopup) drawStrainGraph() {
+	if m.timeCMap != m.bld.currentMap {
+		m.timeCMap = m.bld.currentMap
+		m.loadStrainGraphAsync(m.timeCMap)
 	}
 
 	sHeight := 70
@@ -170,7 +354,11 @@ func (m *timePopup) drawStrainGraph() {
 		}
 
 		if m.sGraph == nil {
-			m.sGraph = play.NewStrainGraph(m.timeCMap, m.peaks, true, false)
+			srcMap := m.graphMap
+			if srcMap == nil {
+				srcMap = m.timeCMap
+			}
+			m.sGraph = play.NewStrainGraph(srcMap, m.peaks, true, false)
 			redraw = true
 		}
 

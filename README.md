@@ -66,6 +66,8 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
 * `-creator="Skystar"` or `-c="Skystar"`
 * `-md5=hash` - overrides all map selection arguments and attempts to find `.osu` file matching the specified MD5 hash
 * `-id=433005` - overrides all map selection arguments and attempts to find `.osu` file with matching BeatmapID (not BeatmapSetID!)
+* `-lazerRealm="/path/to/osu!lazer/client.realm"` - loads the beatmap from osu!lazer's read-only `client.realm` database instead of Stable's `Songs` folder and danser's beatmap database (use with `-md5` or `-id`, or pass `-replay` to look up by the replay's MD5). The referenced `files/` directory next to `client.realm` is read as-is; beatmap sets (and selected Lazer skins) are materialized on demand into a temporary session directory under `<danser data dir>/lazer-cache` and cleaned up on exit, never written back to the Lazer installation, Stable folders, or danser's database. The launcher passes this automatically when "Show Lazer maps" is enabled on the main screen (or when selecting a replay via "Select Lazer replay").
+  When "Show Lazer maps" is enabled with a configured `client.realm` path in the launcher, danser does **not** scan the Stable beatmap database at startup; it is loaded lazily on demand when switching back to Stable maps or when a replay lookup misses the loaded maps. Do **not** manually edit files inside `lazer-cache/`: materialized media files may be hard links sharing the same inode with osu!lazer's read-only source `files/` blobs (editing them in place could modify lazer files), and `lazer-cache` contents are managed, evicted, and reclaimed automatically by danser.
 * `-cursors=2` - number of cursors used in mirror collage
 * `-tag=2` - number of cursors in TAG mode
 * `-speed=1.5` - music speed. Value of 1.5 is equal to osu!'s DoubleTime mod. Ignored if in `-play` mode with speed changing mods
@@ -91,7 +93,7 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
   trigger cursordance with replay UI. Does not override `-replay` mods (use `-mods2` to override replay mods)
 * `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - displays the map with given mods. It's using lazer's mod structure to support mod settings. If specified, it will override `-replay` mods. As above, adding AT will
   trigger cursordance with replay UI
-* `-skin` - overrides `Skin.CurrentSkin` in settings
+* `-skin` - overrides `Skin.CurrentSkin` in settings (also accepts `lazer:<ID>`, which requires `-lazerRealm` or `General.OsuLazerRealmPath` and appears in the launcher Settings dropdown when "Show Lazer skins" is enabled; only legacy user skins from osu!lazer are supported, new lazer skin layouts are not)
 * `-cs`, `-ar`, `-od`, `-hp` - overrides maps' difficulty settings (values outside of osu!'s normal limits accepted). Ignored if DA (Difficulty Adjust) mod is specified in `-mods2`
 * `-nodbcheck` - skips full database validation and only imports new beatmap sets (useful on slow drives)
 * `-noupdatecheck` - skips checking GitHub for updates on startup (default; pass `-noupdatecheck=false` to enable update checks)

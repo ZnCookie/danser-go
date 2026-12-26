@@ -91,6 +91,6 @@ func TestNormalizeStoryboardPath(t *testing.T) {
 		}
 	}
 	if !strings.EqualFold(normalizeStoryboardPath(`SB\BG.JPG`), normalizeStoryboardPath(`sb/bg.jpg`)) {
-		t.Error("expected normalized Windows and custom background paths to match case-insensitively")
+		t.Error("expected normalized Windows and Lazer background paths to match case-insensitively")
 	}
 }

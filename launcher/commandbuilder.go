@@ -5,6 +5,7 @@ import (
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/beatmap/difficulty"
 	"github.com/wieku/danser-go/app/i18n"
+	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/math/math32"
 	"github.com/wieku/rplpa"
 	"golang.org/x/exp/constraints"
@@ -36,6 +37,7 @@ type builder struct {
 	pitch floatParam
 
 	currentMap *beatmap.BeatMap
+	lazerRealm string
 
 	replayPath    string
 	currentReplay *rplpa.Replay
@@ -169,12 +171,29 @@ func (b *builder) getArguments() (args []string) {
 
 	args = append(args, "-nodbcheck", "-noupdatecheck", "-lang", i18n.GetLanguage())
 
+	if b.currentMap != nil && b.currentMap.BaseDir != "" {
+		realm := b.lazerRealm
+		if strings.TrimSpace(realm) == "" {
+			realm = settings.General.GetLazerRealmPath()
+		}
+
+		if strings.TrimSpace(realm) != "" {
+			args = append(args, "-lazerRealm", realm)
+		}
+	}
+
 	if b.config != "default" {
 		args = append(args, "-settings", b.config)
 	}
 
 	if currentMode == Replay {
 		args = append(args, "-replay", b.replayPath)
+
+		if b.currentMap != nil && b.currentMap.BaseDir != "" && b.currentMap.MD5 != "" {
+			// Lazer replays may reference a score whose MD5 differs from the
+			// stored replay hash; pass the current Lazer map MD5 as fallback.
+			args = append(args, "-md5", b.currentMap.MD5)
+		}
 
 		if !b.sourceDiff.Equals(b.diff) {
 			bt, _ := json.Marshal(b.diff.ExportMods2())

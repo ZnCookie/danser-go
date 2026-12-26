@@ -65,6 +65,8 @@ danser-cli <参数>
 * `-creator="Skystar"` 或 `-c="Skystar"` - 指定谱面作者
 * `-md5=hash` - 覆盖其他谱面搜索参数，按指定 MD5 哈希值查找 `.osu` 文件
 * `-id=433005` - 覆盖其他谱面搜索参数，按指定 BeatmapID（注意不是 BeatmapSetID）查找 `.osu` 文件
+* `-lazerRealm="/path/to/osu!lazer/client.realm"` - 从 osu!lazer 的只读 `client.realm` 数据库加载谱面，不使用 Stable 的 `Songs` 目录及 danser 自身的谱面数据库（需配合 `-md5` 或 `-id` 查找谱面，也可配合 `-replay` 按回放中的 MD5 查找）。会直接读取 `client.realm` 同级的 `files/` 目录，并将所选谱面集（及所选 Lazer 皮肤）按需缓存到 `<danser 数据目录>/lazer-cache` 下的临时会话目录，在程序退出时自动清理（不会写回 Lazer 目录、Stable 目录或 danser 数据库）。在启动器主界面勾选「显示 Lazer 谱面」（或通过「选择 Lazer 回放」选择回放）时会自动传递此参数。
+  在启动器中配置了 `client.realm` 路径并勾选「显示 Lazer 谱面」时，danser **不会**在启动阶段扫描 Stable 谱面数据库；仅在切回 Stable 谱面或在已加载谱面中未找到回放对应谱面时按需加载（从而避免纯 Lazer 模式下写 Stable 数据库）。请**不要**手动修改 `lazer-cache/` 目录内的文件：物化后的媒体文件可能是与 osu!lazer 只读源 `files/` 共用同一 inode 的硬链接（原地修改会写穿 Lazer 源文件），且 `lazer-cache` 内容会由 danser 自动驱逐和回收清理。
 * `-cursors=2` - 镜像拼贴（Mirror Collage）使用的镜像光标数量
 * `-tag=2` - 接力（TAG）模式使用的光标数量
 * `-speed=1.5` - 音乐播放速度；设为 1.5 等同于 DoubleTime 效果（在 `-play` 模式下若同时启用变速模组则会忽略此项）
@@ -83,7 +85,7 @@ danser-cli <参数>
 * `-replay="path_to_replay.osr"` 或 `-r="path_to_replay.osr"` - 播放指定的 `.osr` 回放文件（请将 `\` 替换为 `\\` 或 `/`），会覆盖所有谱面选择参数
 * `-mods=HDHR` - 使用指定经典模组播放谱面；`-mods=AT` 会启用带回放界面的光标舞蹈；不会覆盖 `-replay` 中的模组（如需覆盖回放模组请使用 `-mods2`）
 * `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - 使用 Lazer 格式指定模组及模组细分设置；指定后会覆盖 `-replay` 中的模组，同样支持添加 `AT`
-* `-skin` - 临时覆盖配置文件中的 `Skin.CurrentSkin`
+* `-skin` - 临时覆盖配置文件中的 `Skin.CurrentSkin`（也支持 `lazer:<ID>`，需配合 `-lazerRealm` 或 `General.OsuLazerRealmPath` 使用，且在启用「显示 Lazer 皮肤」后会出现在启动器设置下拉框中；仅支持 osu!lazer 的旧式用户皮肤，不支持 Lazer 新布局皮肤）
 * `-cs`、`-ar`、`-od`、`-hp` - 覆盖谱面难度参数（支持超出 osu! 常规范围的值）；若在 `-mods2` 中指定了 DA（Difficulty Adjust）则会忽略这些参数
 * `-nodbcheck` - 跳过完整数据库校验，仅导入新增曲包（适合机械硬盘提速）
 * `-noupdatecheck` - 跳过启动时从 GitHub 检查更新（默认已关闭自动更新检查；传入 `-noupdatecheck=false` 可手动开启）
