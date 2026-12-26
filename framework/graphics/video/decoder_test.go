@@ -254,3 +254,50 @@ func TestVideoDecoderStubFFmpegChild(t *testing.T) {
 	time.Sleep(30 * time.Second)
 	os.Exit(0)
 }
+
+func TestVideoDecoderConcurrentStartFFmpegSerialized(t *testing.T) {
+	t.Setenv("DANSER_DECODER_TEST_CHILD", "1")
+	origPrep := prepareFFmpegCmd
+	var mu sync.Mutex
+	var spawned []*exec.Cmd
+	prepareFFmpegCmd = func(name string, args ...string) (*exec.Cmd, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestVideoDecoderStubFFmpegChild$")
+		mu.Lock()
+		spawned = append(spawned, cmd)
+		mu.Unlock()
+		return cmd, nil
+	}
+	t.Cleanup(func() { prepareFFmpegCmd = origPrep })
+
+	dec := &VideoDecoder{
+		Metadata: &Metadata{Width: 2, Height: 2, FPS: 30, PixFmt: "rgb24"},
+		filePath: "fake.mp4",
+		format:   pixconv.RGB,
+	}
+
+	const n = 6
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			dec.StartFFmpeg(int64(i * 50))
+		}(i)
+	}
+	wg.Wait()
+
+	if ok := dec.DisposeWithTimeout(5 * time.Second); !ok {
+		t.Fatal("DisposeWithTimeout after concurrent StartFFmpeg returned false")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(spawned) != n {
+		t.Fatalf("spawned %d processes, want %d", len(spawned), n)
+	}
+	for i, cmd := range spawned {
+		if cmd.ProcessState == nil {
+			t.Fatalf("child process %d was not reaped (startMu failed to serialize stop-wait-spawn)", i)
+		}
+	}
+}
