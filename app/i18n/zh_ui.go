@@ -19,6 +19,8 @@ var zhUI = map[string]string{
 	"Set the osu!lazer database file in Settings -> General to enable": "请先在「设置 -> 常规」中指定 osu!lazer 数据库文件 (client.realm)",
 	"Loading Lazer maps...\nThis may take a while...":                  "正在加载 Lazer 谱面...\n可能需要一些时间...",
 	"Failed to load Lazer maps: %s":                                    "加载 Lazer 谱面失败：%s",
+	"Lazer load failed (hover for details)":                            "Lazer 加载失败（悬停查看详情）",
+	"Retry":                                                            "重试",
 	"No map selected":                                                  "未选择谱面",
 	"Select replay":                                                    "选择回放",
 	"Select Lazer replay":                                              "选择 Lazer 回放",

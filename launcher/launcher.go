@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -175,6 +176,8 @@ type launcher struct {
 	activeChildCmd     *exec.Cmd
 	activeChildSession *lazer.SessionCache
 	activeChildDone    chan struct{}
+	pendingWatchCancel chan struct{}
+	shuttingDown       atomic.Bool
 	popupStack         []iPopup
 
 	selectWindow *songSelectPopup
@@ -233,6 +236,7 @@ func StartLauncher() {
 		lazerSession: lazer.NewSessionCache(env.DataDir()),
 	}
 	setLauncherSession(launcher.lazerSession)
+	setLauncherCleanupHook(launcher.disposeBeforeSessionCleanup)
 	launcher.lazerSkins = &lazerSkinOptionsProvider{
 		getConfig: func() *settings.Config { return launcher.currentConfig },
 	}
@@ -425,7 +429,7 @@ func (l *launcher) startContext() {
 			}
 
 			gcontext.RegisterListener(func(event gcontext.DropEvent) {
-				if l.isDanserRunning() || !l.mapsLoaded {
+				if l.isDanserRunning() || !l.mapsLoaded || l.isLazerReplayPopupOpen() || l.isSettingsEditorOpen() {
 					return
 				}
 
@@ -450,6 +454,9 @@ func (l *launcher) startContext() {
 							gcontext.SetShouldClose(true)
 						}
 					})
+				} else {
+					l.shuttingDown.Store(true)
+					l.cancelPendingWatchLaunch()
 				}
 			})
 		})
@@ -741,7 +748,9 @@ func (l *launcher) Draw() {
 
 		if l.bld.currentMap != nil && l.prevMap != l.bld.currentMap {
 			if l.isLazerSetMaterialized(l.bld.currentMap) {
-				l.bg.SetBeatmap(l.bld.currentMap, false, false)
+				if l.bg != nil {
+					l.bg.SetBeatmap(l.bld.currentMap, false, false)
+				}
 			} else if l.bg != nil {
 				l.bg.ClearBackground()
 			}
@@ -916,7 +925,7 @@ func (l *launcher) drawMain() {
 		l.clearRecordProgress()
 	}
 
-	if !l.isDanserRunning() && l.mapsLoaded && !l.isLazerReplayPopupOpen() && l.beatmapDirUpdated && qpc.GetMilliTimeF() >= l.showBeatmapAlert {
+	if !l.isDanserRunning() && l.mapsLoaded && !l.isLazerReplayPopupOpen() && !l.isSettingsEditorOpen() && l.beatmapDirUpdated && qpc.GetMilliTimeF() >= l.showBeatmapAlert {
 		reload := launcherConfig.AutoRefreshDB
 
 		if !reload {
@@ -1477,6 +1486,8 @@ func (l *launcher) showSelect() {
 
 func (l *launcher) drawLazerSourceToggle() {
 	hasPath := strings.TrimSpace(l.currentLazerRealmPath()) != ""
+
+	imgui.BeginGroup()
 	if !hasPath {
 		imgui.BeginDisabled()
 	}
@@ -1495,12 +1506,21 @@ func (l *launcher) drawLazerSourceToggle() {
 	}
 
 	if l.lazerMapsErr != nil {
+		if hasPath && l.mapsLoaded {
+			imgui.SameLine()
+			if imgui.SmallButton(i18n.T("Retry") + "##retrylazermaps") {
+				l.switchBeatmapSource(true)
+			}
+		}
+
 		imgui.PushStyleColorVec4(imgui.ColText, vec4(1, 0.4, 0.4, 1))
-		imgui.PushTextWrapPosV(contentRegionMax().X / 2)
-		imgui.TextUnformatted(i18n.Tf("Failed to load Lazer maps: %s", l.lazerMapsErr))
-		imgui.PopTextWrapPos()
+		imgui.TextUnformatted(i18n.T("Lazer load failed (hover for details)"))
 		imgui.PopStyleColor()
+		if imgui.IsItemHovered() {
+			setTooltip(i18n.Tf("Failed to load Lazer maps: %s", l.lazerMapsErr))
+		}
 	}
+	imgui.EndGroup()
 }
 
 func (l *launcher) drawLowerPanel() {
@@ -1646,8 +1666,18 @@ func (l *launcher) drawLowerPanel() {
 					if pMode != Watch {
 						l.startDanser(args, pMode, cMode, showFileAfter)
 					} else {
+						cancelCh := l.beginPendingWatchLaunch()
 						goroutines.Run(func() {
-							time.Sleep(500 * time.Millisecond)
+							select {
+							case <-time.After(500 * time.Millisecond):
+							case <-cancelCh:
+								l.completeDanserState(nil, false, false)
+								return
+							}
+							if l.shuttingDown.Load() || !l.consumePendingWatchLaunch(cancelCh) {
+								l.completeDanserState(nil, false, false)
+								return
+							}
 							l.startDanser(args, pMode, cMode, showFileAfter)
 						})
 					}
@@ -2309,7 +2339,44 @@ func waitAndCleanupChild(childSession *lazer.SessionCache, done chan struct{}, t
 	}
 }
 
+func (l *launcher) beginPendingWatchLaunch() chan struct{} {
+	cancelCh := make(chan struct{})
+	l.recordMu.Lock()
+	if l.pendingWatchCancel != nil {
+		close(l.pendingWatchCancel)
+	}
+	l.pendingWatchCancel = cancelCh
+	l.recordMu.Unlock()
+	return cancelCh
+}
+
+func (l *launcher) consumePendingWatchLaunch(cancelCh chan struct{}) bool {
+	l.recordMu.Lock()
+	defer l.recordMu.Unlock()
+	if l.pendingWatchCancel != cancelCh {
+		return false
+	}
+	l.pendingWatchCancel = nil
+	return true
+}
+
+func (l *launcher) cancelPendingWatchLaunch() {
+	l.recordMu.Lock()
+	if l.pendingWatchCancel != nil {
+		close(l.pendingWatchCancel)
+		l.pendingWatchCancel = nil
+		if l.activeChildCmd == nil {
+			l.danserRunning = false
+		}
+	}
+	l.recordMu.Unlock()
+}
+
 func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileAfter bool) {
+	if l.shuttingDown.Load() {
+		l.completeDanserState(nil, false, false)
+		return
+	}
 	l.clearRecordProgress()
 
 	dExec := os.Args[0]
@@ -2584,6 +2651,9 @@ func (l *launcher) loadOSZs(names []string) {
 
 func (l *launcher) reloadMaps(after func()) {
 	closeWatcher()
+	if l.selectWindow != nil {
+		l.selectWindow.stopPreview()
+	}
 	l.mapsLoaded = false
 	l.lazerLoadSeq++
 	seq := l.lazerLoadSeq

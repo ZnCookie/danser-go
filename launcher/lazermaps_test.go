@@ -1283,3 +1283,108 @@ func TestShouldShowStableDBError(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupLauncherSessionsRunsHookBeforeCleanup(t *testing.T) {
+	dataDir := t.TempDir()
+	sess := lazer.NewSessionCache(dataDir)
+	if err := os.MkdirAll(sess.Root(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origAudio := closeLauncherAudio
+	t.Cleanup(func() {
+		closeLauncherAudio = origAudio
+		setLauncherCleanupHook(nil)
+		setLauncherSession(nil)
+	})
+
+	var order []string
+	setLauncherSession(sess)
+	setLauncherCleanupHook(func() {
+		order = append(order, "hook")
+		if _, err := os.Stat(sess.Root()); err != nil {
+			t.Errorf("session dir missing during cleanup hook: %v", err)
+		}
+	})
+	closeLauncherAudio = func() {
+		order = append(order, "audio")
+	}
+
+	cleanupLauncherSessions()
+
+	wantOrder := []string{"hook", "audio"}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("cleanup order = %v, want %v", order, wantOrder)
+	}
+	if _, err := os.Stat(sess.Root()); !os.IsNotExist(err) {
+		t.Fatalf("session dir still exists after cleanup: %v", err)
+	}
+}
+
+func TestResolveBeatmapBgPathContainmentAndCase(t *testing.T) {
+	root := t.TempDir()
+	setDir := filepath.Join(root, "setA")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bgFile := filepath.Join(setDir, "BG.jpg")
+	if err := os.WriteFile(bgFile, []byte("img"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "secret.jpg"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bMap := beatmap.NewBeatMap()
+	bMap.BaseDir = root
+	bMap.Dir = "setA"
+	bMap.Bg = "./bg.jpg"
+	if got := resolveBeatmapBgPath(bMap); got != bgFile {
+		t.Errorf("resolveBeatmapBgPath(./bg.jpg) = %q, want %q", got, bgFile)
+	}
+
+	bMap.Bg = "../secret.jpg"
+	if got := resolveBeatmapBgPath(bMap); got != "" {
+		t.Errorf("resolveBeatmapBgPath(../secret.jpg) = %q, want empty", got)
+	}
+
+	bMap.Bg = ""
+	if got := resolveBeatmapBgPath(bMap); got != "" {
+		t.Errorf("resolveBeatmapBgPath(empty) = %q, want empty", got)
+	}
+}
+
+func TestCancelPendingWatchLaunchAndPreviewStop(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	l := &launcher{
+		bld:        newBuilder(),
+		mapsLoaded: true,
+		selectWindow: &songSelectPopup{
+			pendingPreviewMap: beatmap.NewBeatMap(),
+			previewSeq:        1,
+		},
+	}
+
+	// Pending watch launch cancels cleanly and resets danserRunning when no child started yet.
+	l.danserRunning = true
+	cancelCh := l.beginPendingWatchLaunch()
+	l.cancelPendingWatchLaunch()
+	select {
+	case <-cancelCh:
+	default:
+		t.Fatal("cancelPendingWatchLaunch did not close pending cancel channel")
+	}
+	if l.isDanserRunning() {
+		t.Error("danserRunning = true after canceling pending watch launch")
+	}
+	if l.consumePendingWatchLaunch(cancelCh) {
+		t.Error("consumePendingWatchLaunch succeeded after cancel")
+	}
+
+	// activateBeatmapSource stops pending preview.
+	l.activateBeatmapSource(false)
+	if l.selectWindow.pendingPreviewMap != nil || l.selectWindow.previewSeq == 1 {
+		t.Fatalf("activateBeatmapSource did not stop preview: pending=%v seq=%d", l.selectWindow.pendingPreviewMap, l.selectWindow.previewSeq)
+	}
+}

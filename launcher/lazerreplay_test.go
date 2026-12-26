@@ -766,4 +766,33 @@ func TestIsLazerReplayPopupOpen(t *testing.T) {
 	if !l.isLazerReplayPopupOpen() {
 		t.Error("expected open popup to report true")
 	}
+
+	// NUL-only player names sanitize to empty and must fall back to "-".
+	label := sanitizeImGuiLabel("\x00\x00")
+	if label == "" {
+		label = "-"
+	}
+	if label != "-" {
+		t.Errorf("sanitized NUL-only player label = %q, want -", label)
+	}
+}
+
+func TestLoadLazerReplayEntriesRealDB(t *testing.T) {
+	realmPath := os.Getenv("DANSER_LAZER_REALM")
+	if realmPath == "" {
+		t.Skip("set DANSER_LAZER_REALM to run real database replay check")
+	}
+	entries, err := loadLazerReplayEntries(realmPath)
+	if err != nil {
+		t.Fatalf("loadLazerReplayEntries(%q): %v", realmPath, err)
+	}
+	t.Logf("loaded %d local osu!lazer replay entries", len(entries))
+	for _, e := range entries {
+		if e.Score.Replay.Path == "" || !e.Score.Replay.Exists {
+			t.Errorf("entry %q missing local replay file", e.Score.ID)
+		}
+		if _, err := (&launcher{}).loadReplayFile(e.Score.Replay.Path); err != nil {
+			t.Errorf("loadReplayFile(%q): %v", e.Score.Replay.Path, err)
+		}
+	}
 }

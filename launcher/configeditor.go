@@ -1193,7 +1193,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 							focusScroll = focusScroll || imgui.IsWindowAppearing()
 
 							for i, l := range searchResults {
-								itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + searchValues[i] + jsonPath
+								itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + sanitizeImGuiID(searchValues[i]) + jsonPath
 								if selectableFocus(itemLabel, searchValues[i] == base, focusScroll) {
 									f.SetString(searchValues[i])
 									editor.search()
@@ -1220,7 +1220,7 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 					editor.blockSearch = true
 
 					for i, l := range labels {
-						itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + values[i] + jsonPath
+						itemLabel := sanitizeImGuiLabel(l) + "##" + strconv.Itoa(i) + "_" + sanitizeImGuiID(values[i]) + jsonPath
 						if selectableFocus(itemLabel, values[i] == base, justOpened) {
 							f.SetString(values[i])
 							editor.search()
@@ -1615,4 +1615,9 @@ func sanitizeImGuiLabel(s string) string {
 		s += " "
 	}
 	return s
+}
+
+func sanitizeImGuiID(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	return strings.ReplaceAll(s, "#", "_")
 }

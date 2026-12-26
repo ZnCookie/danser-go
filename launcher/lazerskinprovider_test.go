@@ -507,3 +507,83 @@ func TestBuildLazerSkinOptionsStripsNULAndCancelsInFlightOnCacheHit(t *testing.T
 		t.Fatalf("stale realmB load overwrote cached realmA: key=%q opts=%v", p.key.realmPath, p.cachedOptions)
 	}
 }
+
+func TestSkinOptionsProviderErrorRetryTTLAndDirectoryReject(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	dir := t.TempDir()
+	realmPath := filepath.Join(dir, "client.realm")
+	if err := os.WriteFile(realmPath, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+		calls   int
+		fail    = true
+	)
+	cfg := settings.NewConfigFile()
+	cfg.Skin.UseLazerSkins = true
+	cfg.General.OsuLazerRealmPath = dir // directory prefix while typing
+	p := &lazerSkinOptionsProvider{
+		getConfig: func() *settings.Config { return cfg },
+		now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+		loadSkins: func(path string) ([]lazer.Skin, error) {
+			calls++
+			if fail {
+				return nil, os.ErrPermission
+			}
+			return []lazer.Skin{{ID: "recovered1", Name: "Recovered", Kind: lazer.SkinLegacy, FileCount: 1}}, nil
+		},
+	}
+
+	// Directory paths must be rejected by stat without invoking loadSkins.
+	if opts, ok := p.options(); ok || opts != nil {
+		t.Fatalf("directory path options() = (%v, %v), want (nil, false)", opts, ok)
+	}
+	if calls != 0 {
+		t.Fatalf("loadSkins called %d times for directory path, want 0", calls)
+	}
+
+	// Switch to regular file: first refresh fails transiently and is cached briefly.
+	cfg.General.OsuLazerRealmPath = realmPath
+	if opts, ok := p.refreshSync(realmPath); ok || opts != nil {
+		t.Fatalf("initial failing refreshSync = (%v, %v), want (nil, false)", opts, ok)
+	}
+	if calls != 1 {
+		t.Fatalf("loadSkins calls = %d, want 1", calls)
+	}
+
+	// Within TTL, cached error is reused without retrying.
+	fail = false
+	clockMu.Lock()
+	now = now.Add(2 * time.Second)
+	clockMu.Unlock()
+	if opts, ok := p.refreshSync(realmPath); ok || opts != nil {
+		t.Fatalf("within-TTL refreshSync = (%v, %v), want (nil, false)", opts, ok)
+	}
+	if calls != 1 {
+		t.Fatalf("loadSkins calls within TTL = %d, want 1", calls)
+	}
+
+	// After skinErrorRetryTTL, the same unchanged realm file is retried and recovers.
+	clockMu.Lock()
+	now = now.Add(skinErrorRetryTTL)
+	clockMu.Unlock()
+	want := []string{"default", "lazer:recovered1|Recovered (Lazer)"}
+	if opts, ok := p.refreshSync(realmPath); !ok || !slices.Equal(opts, want) {
+		t.Fatalf("post-TTL refreshSync = (%v, %v), want (%v, true)", opts, ok, want)
+	}
+	if calls != 2 {
+		t.Fatalf("loadSkins calls after TTL = %d, want 2", calls)
+	}
+
+	if got := sanitizeImGuiID("a###b\x00c"); got != "a___bc" {
+		t.Errorf("sanitizeImGuiID = %q, want %q", got, "a___bc")
+	}
+}

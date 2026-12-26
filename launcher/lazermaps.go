@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/beatmap/difficulty"
@@ -39,6 +41,7 @@ var (
 var (
 	launcherSessionMu     sync.Mutex
 	activeLauncherSession *lazer.SessionCache
+	activeLauncherHook    func()
 )
 
 func setLauncherSession(s *lazer.SessionCache) {
@@ -47,24 +50,38 @@ func setLauncherSession(s *lazer.SessionCache) {
 	launcherSessionMu.Unlock()
 }
 
+func setLauncherCleanupHook(fn func()) {
+	launcherSessionMu.Lock()
+	activeLauncherHook = fn
+	launcherSessionMu.Unlock()
+}
+
 var closeLauncherAudio = bass.Close
 
-// cleanupLauncherSessions releases BASS audio handles and removes only the
-// launcher's own session cache. Running child danser processes clean up their
-// own session caches on exit (and the launcher's Wait goroutine cleans up as
-// a fallback after Wait returns).
+// cleanupLauncherSessions releases background readers, BASS audio handles, and
+// removes only the launcher's own session cache. Running child danser processes
+// clean up their own session caches on exit (and the launcher's Wait goroutine
+// cleans up as a fallback after Wait returns).
 func cleanupLauncherSessions() {
-	if closeLauncherAudio != nil {
-		closeLauncherAudio()
-	}
-
 	launcherSessionMu.Lock()
+	hook := activeLauncherHook
+	activeLauncherHook = nil
 	ls := activeLauncherSession
 	activeLauncherSession = nil
 	launcherSessionMu.Unlock()
 
+	if hook != nil {
+		hook()
+	}
+
+	if closeLauncherAudio != nil {
+		closeLauncherAudio()
+	}
+
 	if ls != nil {
-		_ = ls.Cleanup()
+		if err := ls.Cleanup(); err != nil {
+			log.Println("Failed to clean up launcher osu!lazer session cache:", err)
+		}
 	}
 }
 
@@ -257,6 +274,22 @@ func (l *launcher) markLazerSetMaterializedIfGen(setDir string, gen uint64) {
 	l.lazerMatMu.Unlock()
 }
 
+// resolveBeatmapBgPath resolves bMap.Bg safely within bMap's directory via
+// GetRelatedFile (case-insensitive) with a containment-checked fallback.
+func resolveBeatmapBgPath(bMap *beatmap.BeatMap) string {
+	if bMap == nil || strings.TrimSpace(bMap.Bg) == "" {
+		return ""
+	}
+	if resolved, err := bMap.GetRelatedFile(bMap.Bg); err == nil {
+		return resolved
+	}
+	candidate := bMap.GetPath(bMap.Bg)
+	if rel, err := filepath.Rel(bMap.GetPath(""), candidate); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return candidate
+	}
+	return ""
+}
+
 func (l *launcher) resolveLazerThumbnailPath(bMap *beatmap.BeatMap) string {
 	if bMap == nil {
 		return ""
@@ -271,7 +304,7 @@ func (l *launcher) resolveLazerThumbnailPath(bMap *beatmap.BeatMap) string {
 		}
 	}
 
-	return bMap.GetPath(bMap.Bg)
+	return resolveBeatmapBgPath(bMap)
 }
 
 func (l *launcher) isLazerSetMaterialized(bMap *beatmap.BeatMap) bool {
@@ -506,6 +539,9 @@ func (l *launcher) resetSelectedMap() {
 // any beatmap lists. It is used when a replay matches a map from the inactive
 // source. Must be called on the main thread.
 func (l *launcher) activateBeatmapSource(showLazer bool) {
+	if l.selectWindow != nil {
+		l.selectWindow.stopPreview()
+	}
 	if l.mapsLoaded {
 		l.lazerLoadSeq++
 	}
@@ -570,6 +606,8 @@ func (l *launcher) syncSelectWindow() {
 func (l *launcher) switchBeatmapSource(showLazer bool) {
 	if l.bld.currentMap == nil {
 		l.resetSelectedMap()
+	} else if l.selectWindow != nil {
+		l.selectWindow.stopPreview()
 	}
 
 	l.lazerLoadSeq++
@@ -628,4 +666,21 @@ func (l *launcher) switchBeatmapSource(showLazer bool) {
 			l.mapsLoaded = true
 		})
 	})
+}
+
+func (l *launcher) disposeBeforeSessionCleanup() {
+	if l == nil {
+		return
+	}
+	l.shuttingDown.Store(true)
+	l.cancelPendingWatchLaunch()
+	if l.selectWindow != nil {
+		l.selectWindow.stopPreview()
+	}
+	if l.bg != nil {
+		l.bg.DisposeWithTimeout(time.Second)
+	}
+	if l.timeMenu != nil {
+		l.timeMenu.waitPendingLoads(time.Second)
+	}
 }

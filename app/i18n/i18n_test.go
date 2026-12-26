@@ -115,6 +115,8 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 		"Set the osu!lazer database file in Settings -> General to enable",
 		"Loading Lazer maps...\nThis may take a while...",
 		"Failed to load Lazer maps: %s",
+		"Lazer load failed (hover for details)",
+		"Retry",
 		"Select Lazer replay",
 		"Loading Lazer replays...",
 		"Selecting Lazer replay...",

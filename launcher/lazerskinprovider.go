@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"slices"
@@ -14,7 +15,10 @@ import (
 	"github.com/wieku/danser-go/framework/goroutines"
 )
 
-const skinStatThrottle = time.Second
+const (
+	skinStatThrottle  = time.Second
+	skinErrorRetryTTL = 5 * time.Second
+)
 
 type lazerSkinCacheKey struct {
 	realmPath string
@@ -39,6 +43,8 @@ type lazerSkinOptionsProvider struct {
 	cachedOptions []string
 	valid         bool
 	lastErr       string
+	lastErrAt     time.Time
+	lastStatLogAt time.Time
 
 	loading    bool
 	loadingKey lazerSkinCacheKey
@@ -170,6 +176,12 @@ func (p *lazerSkinOptionsProvider) statRealmLocked(realmPath string) (lazerSkinC
 		p.lastStatErr = err
 		return p.lastStatKey, err
 	}
+	if !info.Mode().IsRegular() {
+		err = fmt.Errorf("realm path %q is not a regular file", realmPath)
+		p.lastStatKey = lazerSkinCacheKey{realmPath: realmPath}
+		p.lastStatErr = err
+		return p.lastStatKey, err
+	}
 
 	p.lastStatKey = lazerSkinCacheKey{
 		realmPath: realmPath,
@@ -182,8 +194,17 @@ func (p *lazerSkinOptionsProvider) statRealmLocked(realmPath string) (lazerSkinC
 }
 
 func (p *lazerSkinOptionsProvider) cacheErrorLocked(key lazerSkinCacheKey, errMsg string) {
-	if !p.hasCache || p.key != key || p.lastErr != errMsg {
+	now := p.nowTime()
+	isStatErr := strings.HasPrefix(errMsg, "cannot stat realm:")
+	shouldLog := !p.hasCache || p.key != key || p.lastErr != errMsg
+	if shouldLog && isStatErr && !p.lastStatLogAt.IsZero() && now.Sub(p.lastStatLogAt) < skinStatThrottle {
+		shouldLog = false
+	}
+	if shouldLog {
 		log.Println("Lazer skins:", errMsg)
+		if isStatErr {
+			p.lastStatLogAt = now
+		}
 	}
 
 	p.key = key
@@ -191,6 +212,19 @@ func (p *lazerSkinOptionsProvider) cacheErrorLocked(key lazerSkinCacheKey, errMs
 	p.valid = false
 	p.cachedOptions = nil
 	p.lastErr = errMsg
+	p.lastErrAt = now
+}
+
+func (p *lazerSkinOptionsProvider) cacheHitLocked(key lazerSkinCacheKey) bool {
+	if !p.hasCache || p.key != key {
+		return false
+	}
+	if p.valid {
+		return true
+	}
+	// Retry cached errors after skinErrorRetryTTL so transient locks or missing
+	// sibling files/ recover without waiting for client.realm mtime/size changes.
+	return p.nowTime().Sub(p.lastErrAt) < skinErrorRetryTTL
 }
 
 func (p *lazerSkinOptionsProvider) applyRefreshResultLocked(key lazerSkinCacheKey, skins []lazer.Skin, err error) {
@@ -245,7 +279,7 @@ func (p *lazerSkinOptionsProvider) refreshSync(realmPath string) ([]string, bool
 	p.lastStatKey = key
 	p.lastStatErr = nil
 
-	if p.hasCache && p.key == key {
+	if p.cacheHitLocked(key) {
 		opts, ok := p.cachedOptions, p.valid
 		p.mu.Unlock()
 		if ok {
@@ -313,7 +347,7 @@ func (p *lazerSkinOptionsProvider) options() ([]string, bool) {
 		return nil, false
 	}
 
-	if p.hasCache && p.key == key {
+	if p.cacheHitLocked(key) {
 		if p.loading {
 			p.gen++
 			p.loading = false

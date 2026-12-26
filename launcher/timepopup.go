@@ -1,10 +1,14 @@
 package launcher
 
 import (
+	"sync"
+	"time"
+
 	"github.com/AllenDang/cimgui-go/imgui"
 	"github.com/go-gl/mathgl/mgl32"
 
 	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/beatmap/difficulty"
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/rulesets/osu/performance"
 	"github.com/wieku/danser-go/app/rulesets/osu/performance/api"
@@ -26,6 +30,7 @@ type timePopup struct {
 	graphStatus string
 
 	timeCMap *beatmap.BeatMap
+	graphMap *beatmap.BeatMap
 	graphSeq uint64
 	peaks    api.StrainPeaks
 	sGraph   *play.StrainGraph
@@ -40,6 +45,101 @@ type timePopup struct {
 	lastEnd   int32
 
 	ensureMaterialized func(*beatmap.BeatMap) error
+
+	loadMu     sync.Mutex
+	loadActive int
+	loadZero   chan struct{}
+}
+
+func (m *timePopup) open() {
+	if m.graphStatus == "Failed to load" {
+		m.timeCMap = nil
+		m.graphMap = nil
+		m.sGraph = nil
+	}
+	m.popup.open()
+}
+
+func (m *timePopup) beginLoad() {
+	m.loadMu.Lock()
+	if m.loadActive == 0 {
+		m.loadZero = make(chan struct{})
+	}
+	m.loadActive++
+	m.loadMu.Unlock()
+}
+
+func (m *timePopup) endLoad() {
+	m.loadMu.Lock()
+	if m.loadActive > 0 {
+		m.loadActive--
+		if m.loadActive == 0 && m.loadZero != nil {
+			close(m.loadZero)
+			m.loadZero = nil
+		}
+	}
+	m.loadMu.Unlock()
+}
+
+func (m *timePopup) waitPendingLoads(timeout time.Duration) {
+	if m == nil {
+		return
+	}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		m.loadMu.Lock()
+		waitCh := m.loadZero
+		m.loadMu.Unlock()
+		if waitCh == nil {
+			return
+		}
+		if timeout <= 0 {
+			<-waitCh
+			continue
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		select {
+		case <-waitCh:
+		case <-time.After(rem):
+			return
+		}
+	}
+}
+
+// cloneBeatmapForStrainGraph returns an isolated BeatMap copy for background
+// object/strain calculation so concurrent Time/Offset loads never mutate the
+// shared launcher BeatMap (HitObjects, Timings, stackCalcCache).
+func cloneBeatmapForStrainGraph(src *beatmap.BeatMap) *beatmap.BeatMap {
+	cp := beatmap.NewBeatMap()
+	cp.BaseDir = src.BaseDir
+	cp.Dir = src.Dir
+	cp.File = src.File
+	cp.Artist = src.Artist
+	cp.Name = src.Name
+	cp.Difficulty = src.Difficulty
+	cp.Creator = src.Creator
+	cp.MD5 = src.MD5
+	cp.Mode = src.Mode
+	cp.SliderMultiplier = src.SliderMultiplier
+	cp.StackLeniency = src.StackLeniency
+	cp.Version = src.Version
+	cp.ARSpecified = src.ARSpecified
+	if src.Diff != nil {
+		cp.Diff = src.Diff.Clone()
+	} else {
+		cp.Diff = difficulty.NewDifficulty(5, 5, 5, 5)
+	}
+	cp.Timings.SliderMult = src.SliderMultiplier
+	if src.Timings != nil && src.Timings.TickRate > 0 {
+		cp.Timings.TickRate = src.Timings.TickRate
+	}
+	return cp
 }
 
 func newTimePopup(bld *builder) *timePopup {
@@ -127,6 +227,7 @@ func (m *timePopup) drawTimeMenu() {
 func (m *timePopup) drawStrainGraph() {
 	if m.timeCMap != m.bld.currentMap {
 		m.sGraph = nil
+		m.graphMap = nil
 		m.timeCMap = m.bld.currentMap
 		m.graphSeq++
 
@@ -135,15 +236,19 @@ func (m *timePopup) drawStrainGraph() {
 		} else {
 			m.graphStatus = "Loading graph..."
 			bMap := m.timeCMap
+			graphMap := cloneBeatmapForStrainGraph(bMap)
+			diffCalc := performance.GetDifficultyCalculator()
 			seq := m.graphSeq
 			ensureMat := m.ensureMaterialized
 
+			m.beginLoad()
 			goroutines.Run(func() {
 				var (
 					peaks  api.StrainPeaks
 					failed bool
 				)
 				func() {
+					defer m.endLoad()
 					defer func() {
 						if err := recover(); err != nil { //TODO: Technically should be fixed but unexpected parsing problem won't crash whole process
 							failed = true
@@ -157,10 +262,14 @@ func (m *timePopup) drawStrainGraph() {
 						}
 					}
 
-					beatmap.ParseTimingPointsAndPauses(bMap)
-					beatmap.ParseObjects(bMap, true, false)
+					beatmap.ParseTimingPointsAndPauses(graphMap)
+					beatmap.ParseObjects(graphMap, true, false)
+					if len(graphMap.HitObjects) == 0 {
+						failed = true
+						return
+					}
 
-					peaks = performance.GetDifficultyCalculator().CalculateStrainPeaks(bMap, bMap.Diff)
+					peaks = diffCalc.CalculateStrainPeaks(graphMap, graphMap.Diff)
 				}()
 
 				goroutines.CallNonBlockMain(func() {
@@ -171,6 +280,7 @@ func (m *timePopup) drawStrainGraph() {
 						m.graphStatus = "Failed to load"
 						return
 					}
+					m.graphMap = graphMap
 					m.peaks = peaks
 					m.graphStatus = ""
 				})
@@ -205,7 +315,11 @@ func (m *timePopup) drawStrainGraph() {
 		}
 
 		if m.sGraph == nil {
-			m.sGraph = play.NewStrainGraph(m.timeCMap, m.peaks, true, false)
+			srcMap := m.graphMap
+			if srcMap == nil {
+				srcMap = m.timeCMap
+			}
+			m.sGraph = play.NewStrainGraph(srcMap, m.peaks, true, false)
 			redraw = true
 		}
 

@@ -404,7 +404,7 @@ func (m *songSelectPopup) drawSongSelect() {
 			imgui.PushFont(Font, 20)
 
 			for j, bMap := range b.bMaps {
-				fDiffName := ">   " + bMap.Difficulty
+				fDiffName := ">   " + sanitizeImGuiLabel(bMap.Difficulty)
 
 				tSiz := imgui.CalcTextSizeV(fDiffName, false, 0)
 
@@ -471,7 +471,7 @@ func (m *songSelectPopup) showMapTooltip(bMap *beatmap.BeatMap) {
 
 	cPos := imgui.CursorPos()
 
-	thumbPath := bMap.GetPath(bMap.Bg)
+	thumbPath := resolveBeatmapBgPath(bMap)
 	if m.resolveThumbPath != nil {
 		thumbPath = m.resolveThumbPath(bMap)
 	}
@@ -483,13 +483,15 @@ func (m *songSelectPopup) showMapTooltip(bMap *beatmap.BeatMap) {
 			m.thumbTex = nil
 		}
 
-		pX, err := texture.NewPixmapFileString(thumbPath)
-		if err == nil {
-			m.thumbTex = texture.LoadTextureSingle(pX.RGBA(), 4)
+		if thumbPath != "" {
+			pX, err := texture.NewPixmapFileString(thumbPath)
+			if err == nil {
+				m.thumbTex = texture.LoadTextureSingle(pX.RGBA(), 4)
 
-			m.texRef = imgui.NewTextureRefTextureID(imgui.TextureID(m.thumbTex.GetID()))
+				m.texRef = imgui.NewTextureRefTextureID(imgui.TextureID(m.thumbTex.GetID()))
 
-			pX.Dispose()
+				pX.Dispose()
+			}
 		}
 
 		m.lastThumbPath = thumbPath

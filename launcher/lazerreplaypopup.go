@@ -109,6 +109,7 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 	}
 	p.selectSeq++
 	seq := p.selectSeq
+	loadSeq := p.l.lazerLoadSeq
 	p.selecting = true
 	p.selectErr = nil
 
@@ -173,7 +174,7 @@ func (p *lazerReplayPopup) selectEntry(entry lazerReplayEntry) {
 				return
 			}
 
-			if p.l.currentLazerRealmPath() != realmPath {
+			if p.l.currentLazerRealmPath() != realmPath || !p.l.mapsLoaded || loadSeq != p.l.lazerLoadSeq {
 				p.selectErr = errLazerBeatmapUnavailable
 				return
 			}
@@ -302,25 +303,30 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 
 		imgui.TableHeadersRow()
 
-		for i := range p.filtered {
-			e := &p.filtered[i]
+		clipper := imgui.NewListClipper()
+		defer clipper.Destroy()
+		clipper.Begin(int32(len(p.filtered)))
+		for clipper.Step() {
+			for i := int(clipper.DisplayStart()); i < int(clipper.DisplayEnd()); i++ {
+				e := &p.filtered[i]
 
-			imgui.TableNextRow()
-			imgui.TableNextColumn()
+				imgui.TableNextRow()
+				imgui.TableNextColumn()
 
-			label := e.displayPlayer()
-			if label == "" {
-				label = "-"
+				label := sanitizeImGuiLabel(e.displayPlayer())
+				if label == "" {
+					label = "-"
+				}
+				if imgui.SelectableBoolV(label+"##lazerreplay"+strconv.Itoa(i), false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
+					p.selectEntry(*e)
+				}
+
+				textColumn(e.mapTitle())
+				textColumn(e.displayScore())
+				textColumn(e.displayAccuracy())
+				textColumn(e.displayCombo())
+				textColumn(e.displayMods())
 			}
-			if imgui.SelectableBoolV(sanitizeImGuiLabel(label)+"##lazerreplay"+strconv.Itoa(i), false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
-				p.selectEntry(*e)
-			}
-
-			textColumn(e.mapTitle())
-			textColumn(e.displayScore())
-			textColumn(e.displayAccuracy())
-			textColumn(e.displayCombo())
-			textColumn(e.displayMods())
 		}
 
 		imgui.EndTable()
