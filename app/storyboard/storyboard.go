@@ -19,10 +19,15 @@ import (
 	"github.com/wieku/danser-go/framework/profiler"
 	"github.com/wieku/danser-go/framework/qpc"
 	"log"
+	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type Storyboard struct {
@@ -40,8 +45,12 @@ type Storyboard struct {
 	zIndex      int64
 	bgFileUsed  bool
 	widescreen  bool
-	shouldRun   bool
-	currentTime float64
+	threadMu    sync.Mutex
+	threadStop  chan struct{}
+	threadDone  chan struct{}
+	disposed    bool
+	running     atomic.Bool
+	currentTime atomic.Uint64
 	limiter     *frame.Limiter
 	counter     *frame.Counter
 	numSprites  int
@@ -60,6 +69,18 @@ func getSection(line string) string {
 	return ""
 }
 
+func normalizeStoryboardPath(p string) string {
+	n := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if n == "" {
+		return ""
+	}
+	n = path.Clean(n)
+	if n == "." {
+		return ""
+	}
+	return n
+}
+
 func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 	storyboard := &Storyboard{
 		beatMap:    beatMap,
@@ -74,8 +95,15 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 		videos:     make([]sprite.ISprite, 0),
 	}
 
+	success := false
+	defer func() {
+		if !success {
+			storyboard.Dispose()
+		}
+	}()
+
 	files := []string{
-		filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.File),
+		beatMap.GetPath(beatMap.File),
 	}
 
 	if fPath, err := beatMap.GetRelatedFile(files2.FixName(fmt.Sprintf("%s - %s (%s).osb", beatMap.Artist, beatMap.Name, beatMap.Creator))); err == nil {
@@ -90,6 +118,13 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 	hasVideo := false
 	hasAudio := false
 
+	var openFile *os.File
+	defer func() {
+		if openFile != nil {
+			_ = openFile.Close()
+		}
+	}()
+
 	for _, fS := range files {
 		file, err := os.Open(fS)
 
@@ -99,6 +134,7 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 			log.Println(err)
 			continue
 		}
+		openFile = file
 
 		scanner := files2.NewScannerBuf(file, 10*1024*1024)
 
@@ -203,6 +239,7 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 		}
 
 		file.Close()
+		openFile = nil
 	}
 
 	storyboard.hasVisuals = storyboard.numSprites > 0 || hasVideo
@@ -219,18 +256,22 @@ func NewStoryboard(beatMap *beatmap.BeatMap) *Storyboard {
 		}
 	}
 
-	for k := range storyboard.textures {
-		if k == beatMap.Bg {
-			storyboard.bgFileUsed = true
+	if normBg := normalizeStoryboardPath(beatMap.Bg); normBg != "" {
+		for k := range storyboard.textures {
+			if strings.EqualFold(normalizeStoryboardPath(k), normBg) {
+				storyboard.bgFileUsed = true
+				break
+			}
 		}
 	}
 
 	log.Println("Storyboard loaded")
 
-	storyboard.currentTime = -1000000
+	storyboard.currentTime.Store(math.Float64bits(-1000000))
 	storyboard.limiter = frame.NewLimiter(1000)
 	storyboard.counter = frame.NewCounter()
 
+	success = true
 	return storyboard
 }
 
@@ -366,37 +407,138 @@ func (storyboard *Storyboard) getSample(sample string) (bassSample *bass.Sample)
 }
 
 func (storyboard *Storyboard) StartThread() {
-	if storyboard.shouldRun {
+	storyboard.threadMu.Lock()
+	if storyboard.disposed || storyboard.threadDone != nil {
+		storyboard.threadMu.Unlock()
 		return
 	}
 
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	storyboard.threadStop = stopCh
+	storyboard.threadDone = done
+	storyboard.running.Store(true)
+	storyboard.threadMu.Unlock()
+
 	goroutines.RunOS(func() {
+		defer func() {
+			storyboard.threadMu.Lock()
+			if storyboard.threadDone == done {
+				storyboard.threadDone = nil
+				storyboard.threadStop = nil
+				storyboard.running.Store(false)
+			}
+			storyboard.threadMu.Unlock()
+			close(done)
+		}()
+
 		lastTime := qpc.GetMilliTimeF()
 
-		for storyboard.shouldRun {
-			time := qpc.GetMilliTimeF()
-			storyboard.counter.PutSample(time - lastTime)
-			lastTime = time
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
 
-			storyboard.Update(storyboard.currentTime)
+			timeNow := qpc.GetMilliTimeF()
+			storyboard.counter.PutSample(timeNow - lastTime)
+			lastTime = timeNow
+
+			storyboard.Update(math.Float64frombits(storyboard.currentTime.Load()))
 
 			storyboard.limiter.Sync()
 		}
 	})
+}
 
-	storyboard.shouldRun = true
+func (storyboard *Storyboard) stopThread(timeout time.Duration) bool {
+	storyboard.threadMu.Lock()
+	if storyboard.threadStop != nil {
+		close(storyboard.threadStop)
+		storyboard.threadStop = nil
+	}
+	done := storyboard.threadDone
+	storyboard.threadMu.Unlock()
+
+	if done == nil {
+		return true
+	}
+
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 func (storyboard *Storyboard) StopThread() {
-	storyboard.shouldRun = false
+	storyboard.stopThread(0)
 }
 
 func (storyboard *Storyboard) IsThreadRunning() bool {
-	return storyboard.shouldRun
+	return storyboard.running.Load()
 }
 
 func (storyboard *Storyboard) UpdateTime(time float64) {
-	storyboard.currentTime = time
+	storyboard.currentTime.Store(math.Float64bits(time))
+}
+
+func (storyboard *Storyboard) Dispose() {
+	_ = storyboard.DisposeWithTimeout(0)
+}
+
+// DisposeWithTimeout stops videos and the storyboard thread, returning false
+// if any of them did not finish within timeout (0 waits indefinitely).
+func (storyboard *Storyboard) DisposeWithTimeout(timeout time.Duration) bool {
+	if storyboard == nil {
+		return true
+	}
+
+	allStopped := true
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	remaining := func() time.Duration {
+		if timeout <= 0 {
+			return 0
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return time.Millisecond
+		}
+		return rem
+	}
+
+	storyboard.threadMu.Lock()
+	storyboard.disposed = true
+	if storyboard.threadStop != nil {
+		close(storyboard.threadStop)
+		storyboard.threadStop = nil
+	}
+	storyboard.threadMu.Unlock()
+
+	// Stop videos first so any Update call blocked in VideoDecoder.GetFrame
+	// unblocks immediately and cannot respawn ffmpeg.
+	for _, s := range storyboard.videos {
+		if vid, ok := s.(*video2.Video); ok {
+			if !vid.DisposeWithTimeout(remaining()) {
+				allStopped = false
+			}
+		}
+	}
+
+	if !storyboard.stopThread(remaining()) {
+		allStopped = false
+	}
+	return allStopped
 }
 
 func (storyboard *Storyboard) GetFPS() float64 {

@@ -3,7 +3,12 @@ package common
 import (
 	"log"
 	"math"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/EdlinOrg/prominentcolor"
 	"github.com/go-gl/mathgl/mgl32"
@@ -24,6 +29,7 @@ import (
 	"github.com/wieku/danser-go/framework/math/mutils"
 	"github.com/wieku/danser-go/framework/math/scaling"
 	"github.com/wieku/danser-go/framework/math/vector"
+	"github.com/wieku/danser-go/framework/platform/gcontext"
 )
 
 type Background struct {
@@ -44,6 +50,14 @@ type Background struct {
 
 	parallaxPosition vector.Vector2d
 	parallaxScale    float64
+
+	bgSeq      atomic.Uint64
+	loadMu     sync.Mutex
+	loadActive int
+	loadZero   chan struct{}
+	cbActive   int
+	cbZero     chan struct{}
+	disposed   bool
 }
 
 func NewBackground(loadDefault bool) *Background {
@@ -78,9 +92,100 @@ func NewBackground(loadDefault bool) *Background {
 	return bg
 }
 
+func (bg *Background) beginLoad() bool {
+	bg.loadMu.Lock()
+	defer bg.loadMu.Unlock()
+	if bg.disposed {
+		return false
+	}
+	if bg.loadActive == 0 {
+		bg.loadZero = make(chan struct{})
+	}
+	bg.loadActive++
+	return true
+}
+
+func (bg *Background) endLoad() {
+	bg.loadMu.Lock()
+	if bg.loadActive > 0 {
+		bg.loadActive--
+		if bg.loadActive == 0 && bg.loadZero != nil {
+			close(bg.loadZero)
+			bg.loadZero = nil
+		}
+	}
+	bg.loadMu.Unlock()
+}
+
+// beginCallback / endCallback track queued main-thread GL upload callbacks so
+// non-main-thread DisposeWithTimeout callers can wait for them to finish.
+func (bg *Background) beginCallback() {
+	bg.loadMu.Lock()
+	if bg.cbActive == 0 {
+		bg.cbZero = make(chan struct{})
+	}
+	bg.cbActive++
+	bg.loadMu.Unlock()
+}
+
+func (bg *Background) endCallback() {
+	bg.loadMu.Lock()
+	if bg.cbActive > 0 {
+		bg.cbActive--
+		if bg.cbActive == 0 && bg.cbZero != nil {
+			close(bg.cbZero)
+			bg.cbZero = nil
+		}
+	}
+	bg.loadMu.Unlock()
+}
+
+func (bg *Background) isDisposed() bool {
+	if bg == nil {
+		return false
+	}
+	bg.loadMu.Lock()
+	d := bg.disposed
+	bg.loadMu.Unlock()
+	return d
+}
+
 func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStoryboards bool) {
-	bgLoadFunc := func() {
-		image, err := texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), beatMap.Dir, beatMap.Bg))
+	if bg.isDisposed() {
+		return
+	}
+	seq := bg.bgSeq.Add(1)
+
+	bgLoadFunc := func(tracked bool) {
+		if tracked {
+			defer bg.endLoad()
+		}
+
+		var (
+			image  *texture.Pixmap
+			err    error
+			colors []color2.Color
+		)
+
+		if beatMap.Bg == "" {
+			err = os.ErrNotExist
+		} else {
+			bgPath := ""
+			if resolved, rErr := beatMap.GetRelatedFile(beatMap.Bg); rErr == nil {
+				bgPath = resolved
+			} else {
+				candidate := beatMap.GetPath(beatMap.Bg)
+				if rel, relErr := filepath.Rel(beatMap.GetPath(""), candidate); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					bgPath = candidate
+				}
+			}
+			if bgPath == "" {
+				err = os.ErrNotExist
+			} else {
+				image, err = texture.NewPixmapFileString(bgPath)
+			}
+		}
+
 		if err != nil && loadDefault {
 			image, err = assets.GetPixmap("assets/textures/background-1.png")
 			if err != nil {
@@ -88,9 +193,27 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 			}
 		}
 
-		bg.triangles.SetColors(bg.getColors(image))
+		if bg.bgSeq.Load() != seq {
+			if image != nil {
+				image.Dispose()
+			}
+			return
+		}
+
+		colors = bg.getColors(image)
+		bg.beginCallback()
 
 		goroutines.CallNonBlockMain(func() {
+			defer bg.endCallback()
+			if bg.bgSeq.Load() != seq {
+				if image != nil {
+					image.Dispose()
+				}
+				return
+			}
+
+			bg.triangles.SetColors(colors)
+
 			if bg.background != nil { // Dispose old background texture
 				bg.background.Dispose()
 				bg.background = nil
@@ -106,15 +229,32 @@ func (bg *Background) SetBeatmap(beatMap *beatmap.BeatMap, loadDefault, loadStor
 	}
 
 	if settings.RECORD {
-		bgLoadFunc()
-	} else {
-		goroutines.Run(bgLoadFunc)
+		bgLoadFunc(false)
+	} else if bg.beginLoad() {
+		goroutines.Run(func() {
+			bgLoadFunc(true)
+		})
 	}
 
 	if loadStoryboards {
-		bg.storyboard = storyboard.NewStoryboard(beatMap)
+		sb := storyboard.NewStoryboard(beatMap)
+		bg.loadMu.Lock()
+		if bg.disposed {
+			bg.loadMu.Unlock()
+			if sb != nil {
+				sb.Dispose()
+			}
+			return
+		}
+		oldSB := bg.storyboard
+		bg.storyboard = sb
+		bg.loadMu.Unlock()
 
-		if bg.storyboard == nil {
+		if oldSB != nil {
+			oldSB.Dispose()
+		}
+
+		if sb == nil {
 			log.Println("Storyboard not found!")
 		}
 	}
@@ -399,4 +539,121 @@ func (bg *Background) HasBackground() bool {
 
 func (bg *Background) SetDefaultColor(col color2.Color) {
 	bg.triangles.SetDefaultColor(col)
+}
+
+func (bg *Background) ClearBackground() {
+	if bg == nil {
+		return
+	}
+
+	seq := bg.bgSeq.Add(1)
+
+	clearFn := func() {
+		if bg.bgSeq.Load() != seq {
+			return
+		}
+
+		if bg.background != nil {
+			bg.background.Dispose()
+			bg.background = nil
+		}
+
+		if bg.triangles != nil {
+			bg.triangles.SetColors(nil)
+		}
+
+		bg.forceRedraw = true
+	}
+
+	if gcontext.IsMainThread() {
+		clearFn()
+	} else {
+		goroutines.CallNonBlockMain(clearFn)
+	}
+}
+
+func (bg *Background) Dispose() {
+	_ = bg.DisposeWithTimeout(0)
+}
+
+// DisposeWithTimeout stops background loading and storyboard threads, returning
+// false if they did not finish within timeout (0 waits indefinitely).
+func (bg *Background) DisposeWithTimeout(timeout time.Duration) bool {
+	if bg == nil {
+		return true
+	}
+
+	allStopped := true
+	bg.bgSeq.Add(1)
+
+	bg.loadMu.Lock()
+	bg.disposed = true
+	waitCh := bg.loadZero
+	storyboardRef := bg.storyboard
+	bg.loadMu.Unlock()
+
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+
+	if storyboardRef != nil {
+		if !storyboardRef.DisposeWithTimeout(remainingBudget(deadline, timeout)) {
+			allStopped = false
+		}
+	}
+
+	if !waitChannelBudget(waitCh, deadline, timeout) {
+		return false
+	}
+
+	// All background workers have exited, so no new callbacks can be queued.
+	// Off the main thread also wait for queued main-thread GL callbacks to run;
+	// on the main thread never block on our own queue (self-deadlock) — pending
+	// callbacks already saw bgSeq bumped above and will only free their pixmap.
+	if isMainThreadFn() {
+		return allStopped
+	}
+	bg.loadMu.Lock()
+	cbWaitCh := bg.cbZero
+	bg.loadMu.Unlock()
+	if !waitChannelBudget(cbWaitCh, deadline, timeout) {
+		return false
+	}
+
+	return allStopped
+}
+
+// isMainThreadFn reports whether caller is on main thread (seam for tests).
+var isMainThreadFn = gcontext.IsMainThread
+
+func waitChannelBudget(ch chan struct{}, deadline time.Time, timeout time.Duration) bool {
+	if ch == nil {
+		return true
+	}
+	if timeout <= 0 {
+		<-ch
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	case <-time.After(rem):
+		return false
+	}
+}
+
+func remainingBudget(deadline time.Time, total time.Duration) time.Duration {
+	if total <= 0 {
+		return 0
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return time.Millisecond
+	}
+	return rem
 }

@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zyko0/go-sdl3/sdl"
@@ -28,6 +30,7 @@ import (
 	"github.com/wieku/danser-go/app/states/components/common"
 	"github.com/wieku/danser-go/app/states/components/containers"
 	"github.com/wieku/danser-go/app/states/components/overlays"
+	"github.com/wieku/danser-go/app/states/components/overlays/play"
 	"github.com/wieku/danser-go/app/utils"
 	"github.com/wieku/danser-go/framework/bass"
 	"github.com/wieku/danser-go/framework/frame"
@@ -140,11 +143,87 @@ type Player struct {
 	mStats2   *runtime.MemStats
 	mBuffer   []byte
 	memTicker *time.Ticker
-	ftGraph   *shape.SteppingGraph
+	// memTickerStop and memTickerDone are guarded by disposeMu.
+	memTickerStop chan struct{}
+	memTickerDone chan struct{}
+	ftGraph       *shape.SteppingGraph
+
+	updateStop        atomic.Bool
+	updateDone        chan struct{}
+	disposeMu         sync.Mutex
+	disposed          bool
+	disposeDone       chan struct{}
+	disposeDoneClosed bool
+	disposeOK         bool
+	mediaStopOnce     sync.Once
+}
+
+type timedRangeObject interface {
+	GetStartTime() float64
+	GetEndTime() float64
+}
+
+func objectInRange(o timedRangeObject, scrub, end float64) bool {
+	return o.GetStartTime() > scrub && end > o.GetEndTime()
+}
+
+// scrubBeatmapRange removes hit objects and pauses outside the selected time
+// range. It returns false without changing the beatmap when no hit object falls
+// inside the range: the player and its visual components require at least one
+// hit object, so a range covering only a break keeps the full object list and
+// relies on START/END to bound playback instead of scrubbing everything away.
+func scrubBeatmapRange(beatMap *beatmap.BeatMap, scrub, end float64) bool {
+	hasSelectedObject := false
+	for _, o := range beatMap.HitObjects {
+		if objectInRange(o, scrub, end) {
+			hasSelectedObject = true
+			break
+		}
+	}
+
+	if !hasSelectedObject {
+		return false
+	}
+
+	removed := false
+
+	for i := 0; i < len(beatMap.HitObjects); i++ {
+		o := beatMap.HitObjects[i]
+		if objectInRange(o, scrub, end) {
+			continue
+		}
+
+		beatMap.HitObjects = append(beatMap.HitObjects[:i], beatMap.HitObjects[i+1:]...)
+		i--
+
+		removed = true
+	}
+
+	for i, hO := range beatMap.HitObjects {
+		hO.SetID(int64(i))
+	}
+
+	for i := 0; i < len(beatMap.Pauses); i++ {
+		o := beatMap.Pauses[i]
+		if objectInRange(o, scrub, end) {
+			continue
+		}
+
+		beatMap.Pauses = append(beatMap.Pauses[:i], beatMap.Pauses[i+1:]...)
+		i--
+	}
+
+	return removed
 }
 
 func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 	player := new(Player)
+	success := false
+	defer func() {
+		if !success {
+			player.DisposeWithTimeout(2 * time.Second)
+		}
+	}()
 	player.mProfiler = frame.NewCounter()
 	player.mStats1 = new(runtime.MemStats)
 	player.mStats2 = new(runtime.MemStats)
@@ -209,35 +288,7 @@ func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 		scrub := max(0, settings.START*1000)
 		end := settings.END * 1000
 
-		removed := false
-
-		for i := 0; i < len(beatMap.HitObjects); i++ {
-			o := beatMap.HitObjects[i]
-			if o.GetStartTime() > scrub && end > o.GetEndTime() {
-				continue
-			}
-
-			beatMap.HitObjects = append(beatMap.HitObjects[:i], beatMap.HitObjects[i+1:]...)
-			i--
-
-			removed = true
-		}
-
-		for i, hO := range beatMap.HitObjects {
-			hO.SetID(int64(i))
-		}
-
-		for i := 0; i < len(beatMap.Pauses); i++ {
-			o := beatMap.Pauses[i]
-			if o.GetStartTime() > scrub && end > o.GetEndTime() {
-				continue
-			}
-
-			beatMap.Pauses = append(beatMap.Pauses[:i], beatMap.Pauses[i+1:]...)
-			i--
-		}
-
-		if removed && settings.START > 0.01 {
+		if removed := scrubBeatmapRange(beatMap, scrub, end); removed && settings.START > 0.01 {
 			settings.START = 0
 			settings.SKIP = true
 		}
@@ -536,13 +587,19 @@ func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 	}
 
 	if settings.RECORD {
+		success = true
 		return player
 	}
 
+	done := make(chan struct{})
+	player.updateDone = done
+
 	goroutines.RunOS(func() {
+		defer close(done)
+
 		var lastTimeNano = qpc.GetNanoTime()
 
-		for !gcontext.ShouldClose() {
+		for !gcontext.ShouldClose() && !player.updateStop.Load() {
 			currentTimeNano := qpc.GetNanoTime()
 
 			delta := float64(currentTimeNano-lastTimeNano) / 1000000.0
@@ -597,6 +654,7 @@ func NewPlayer(beatMap *beatmap.BeatMap) *Player {
 		bass.StopLoops()
 	})
 
+	success = true
 	return player
 }
 
@@ -1029,34 +1087,150 @@ func (player *Player) drawOverlayPart(drawFunc func(*batch2.QuadBatch, []color2.
 	player.batch.SetColor(1, 1, 1, 1)
 }
 
-func (player *Player) drawDebug() {
-	profiler.StartGroup("Player.DrawDebug", profiler.PDraw)
-	if settings.DEBUG && player.memTicker == nil {
-		player.memTicker = time.NewTicker(100 * time.Millisecond)
+// updateDebugMemTicker starts the debug memory sampler when enabled and stops
+// it when disabled. Ticker lifecycle fields are guarded by disposeMu.
+func (player *Player) updateDebugMemTicker(enabled bool) {
+	if enabled {
+		player.startDebugMemTicker()
+	} else {
+		player.stopDebugMemTicker()
+	}
+}
+
+// startDebugMemTicker starts the debug memory sampler if it is not already
+// running. It waits for a previously stopped sampler to exit first so two
+// samplers never update the memory stats concurrently.
+func (player *Player) startDebugMemTicker() bool {
+	for {
+		player.disposeMu.Lock()
+		if player.disposed || player.memTicker != nil {
+			player.disposeMu.Unlock()
+			return false
+		}
+		oldDone := player.memTickerDone
+		if oldDone != nil {
+			player.disposeMu.Unlock()
+			<-oldDone
+			continue
+		}
+		if player.mStats1 == nil {
+			player.mStats1 = new(runtime.MemStats)
+		}
+		if player.mStats2 == nil {
+			player.mStats2 = new(runtime.MemStats)
+		}
+		ticker := time.NewTicker(100 * time.Millisecond)
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		player.memTicker = ticker
+		player.memTickerStop = stop
+		player.memTickerDone = done
+		player.disposeMu.Unlock()
 
 		goroutines.RunOS(func() {
-			prevT := time.Now()
-			runtime.ReadMemStats(player.mStats2)
-
-			for t := range player.memTicker.C {
-				diff := t.Sub(prevT)
-				prevT = t
-
-				player.mStats1, player.mStats2 = player.mStats2, player.mStats1
-				runtime.ReadMemStats(player.mStats2)
-
-				mDelta := float64(int64(player.mStats2.Alloc)-int64(player.mStats1.Alloc)) * (1000 / float64(diff.Milliseconds()))
-				if mDelta > 0 {
-					player.mProfiler.PutSample(mDelta)
-				}
-
-				if !settings.DEBUG && player.memTicker != nil {
-					player.memTicker.Stop()
-					player.memTicker = nil
-				}
-			}
+			player.runDebugMemTicker(ticker, stop, done)
 		})
+		return true
 	}
+}
+
+// stopDebugMemTicker stops the debug memory sampler and signals its goroutine
+// to exit. It is idempotent and waits briefly for the sampler to finish.
+func (player *Player) stopDebugMemTicker() {
+	player.stopDebugMemTickerTimeout(time.Second)
+}
+
+// stopDebugMemTickerTimeout is stopDebugMemTicker with a configurable wait.
+// If the sampler does not exit in time, its done channel is detached so a later
+// startDebugMemTicker does not block forever on a stuck goroutine. The sampler
+// still owns and closes that channel itself when it eventually exits.
+func (player *Player) stopDebugMemTickerTimeout(timeout time.Duration) {
+	player.disposeMu.Lock()
+	ticker := player.memTicker
+	stop := player.memTickerStop
+	done := player.memTickerDone
+	player.memTicker = nil
+	player.memTickerStop = nil
+	player.disposeMu.Unlock()
+
+	if stop != nil {
+		close(stop)
+	}
+	if ticker != nil {
+		ticker.Stop()
+	}
+
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+		return
+	case <-time.After(timeout):
+	}
+
+	player.disposeMu.Lock()
+	if player.memTickerDone == done {
+		player.memTickerDone = nil
+	}
+	player.disposeMu.Unlock()
+}
+
+func (player *Player) runDebugMemTicker(ticker *time.Ticker, stop <-chan struct{}, done chan struct{}) {
+	defer func() {
+		ticker.Stop()
+		player.disposeMu.Lock()
+		if player.memTickerStop == stop {
+			player.memTickerStop = nil
+			player.memTicker = nil
+		}
+		if player.memTickerDone == done {
+			player.memTickerDone = nil
+		}
+		close(done)
+		player.disposeMu.Unlock()
+	}()
+
+	prevT := time.Now()
+	mStats1 := new(runtime.MemStats)
+	mStats2 := new(runtime.MemStats)
+	runtime.ReadMemStats(mStats2)
+
+	for {
+		select {
+		case <-stop:
+			return
+		case t := <-ticker.C:
+			diff := t.Sub(prevT)
+			prevT = t
+
+			mStats1, mStats2 = mStats2, mStats1
+			runtime.ReadMemStats(mStats2)
+
+			diffMs := diff.Milliseconds()
+			if diffMs <= 0 {
+				continue
+			}
+			mDelta := float64(int64(mStats2.Alloc)-int64(mStats1.Alloc)) * (1000 / float64(diffMs))
+
+			player.disposeMu.Lock()
+			if mDelta > 0 && player.mProfiler != nil {
+				player.mProfiler.PutSample(mDelta)
+			}
+			if player.mStats1 != nil {
+				*player.mStats1 = *mStats1
+			}
+			if player.mStats2 != nil {
+				*player.mStats2 = *mStats2
+			}
+			player.disposeMu.Unlock()
+		}
+	}
+}
+
+func (player *Player) drawDebug() {
+	profiler.StartGroup("Player.DrawDebug", profiler.PDraw)
+	player.updateDebugMemTicker(settings.DEBUG)
 
 	var profRes *profiler.PNode
 
@@ -1141,11 +1315,22 @@ func (player *Player) drawDebug() {
 			pos++
 			drawWithBackground("Memory:")
 
-			drawWithBackground("Allocated: %s", humanize.Bytes(player.mStats2.Alloc))
-			drawWithBackground("Allocs/s: %s", humanize.Bytes(uint64(player.mProfiler.GetAverage())))
-			drawWithBackground("System: %s", humanize.Bytes(player.mStats2.Sys))
-			drawWithBackground("GC Runs: %d", player.mStats2.NumGC)
-			drawWithBackground("GC Time: %.3fms", float64(player.mStats2.PauseTotalNs)/1000000)
+			var memStats runtime.MemStats
+			var allocsPerSec float64
+			player.disposeMu.Lock()
+			if player.mStats2 != nil {
+				memStats = *player.mStats2
+			}
+			if player.mProfiler != nil {
+				allocsPerSec = player.mProfiler.GetAverage()
+			}
+			player.disposeMu.Unlock()
+
+			drawWithBackground("Allocated: %s", humanize.Bytes(memStats.Alloc))
+			drawWithBackground("Allocs/s: %s", humanize.Bytes(uint64(allocsPerSec)))
+			drawWithBackground("System: %s", humanize.Bytes(memStats.Sys))
+			drawWithBackground("GC Runs: %d", memStats.NumGC)
+			drawWithBackground("GC Time: %.3fms", float64(memStats.PauseTotalNs)/1000000)
 
 			if profRes != nil && settings.CallGraph {
 				pos++
@@ -1236,4 +1421,92 @@ func (player *Player) Show() {}
 
 func (player *Player) Hide() {}
 
-func (player *Player) Dispose() {}
+func (player *Player) Dispose() {
+	_ = player.DisposeWithTimeout(0)
+}
+
+func remainingTime(deadline time.Time, total time.Duration) time.Duration {
+	if total <= 0 {
+		return 0
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return time.Millisecond
+	}
+	return rem
+}
+
+// DisposeWithTimeout requests stop and waits up to timeout (0 waits indefinitely)
+// for the player update thread, background loads and ranking loads. Failed
+// attempts do NOT latch failure permanently: later calls re-wait on the same
+// child task handles and return true once all of them have actually exited.
+func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
+	if player == nil {
+		return true
+	}
+
+	player.disposeMu.Lock()
+	if player.disposeDone == nil {
+		player.disposeDone = make(chan struct{})
+	}
+	alreadyOK := player.disposeOK
+	player.disposed = true
+	player.updateStop.Store(true)
+	done := player.updateDone
+	bg := player.background
+	mp := player.musicPlayer
+	player.disposeMu.Unlock()
+
+	player.stopDebugMemTicker()
+
+	if alreadyOK {
+		return true
+	}
+
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+
+	stopped := done == nil
+	if done != nil {
+		if timeout <= 0 {
+			<-done
+			stopped = true
+		} else {
+			select {
+			case <-done:
+				stopped = true
+			case <-time.After(remainingTime(deadline, timeout)):
+				stopped = false
+			}
+		}
+	}
+
+	bgStopped := true
+	if bg != nil {
+		bgStopped = bg.DisposeWithTimeout(remainingTime(deadline, timeout))
+	}
+
+	rankingStopped := play.WaitPendingLoads(remainingTime(deadline, timeout))
+
+	allStopped := stopped && bgStopped && rankingStopped
+	player.disposeMu.Lock()
+	player.disposeOK = player.disposeOK || allStopped
+	ok := player.disposeOK
+	if ok && !player.disposeDoneClosed {
+		close(player.disposeDone)
+		player.disposeDoneClosed = true
+	}
+	player.disposeMu.Unlock()
+
+	if ok {
+		player.mediaStopOnce.Do(func() {
+			if mp != nil {
+				mp.Stop()
+			}
+			bass.StopLoops()
+		})
+	}
+	return ok
+}

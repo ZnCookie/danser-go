@@ -16,11 +16,132 @@ import (
 	"github.com/wieku/danser-go/framework/math/color"
 	"github.com/wieku/danser-go/framework/math/scaling"
 	"github.com/wieku/danser-go/framework/math/vector"
+	"github.com/wieku/danser-go/framework/platform/gcontext"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+var (
+	rankingLoadMu     sync.Mutex
+	rankingLoadActive int
+	rankingLoadZero   chan struct{}
+	rankingCbActive   int
+	rankingCbZero     chan struct{}
+)
+
+// BeginPendingLoad records an in-flight asynchronous ranking panel or
+// background load so shutdown cleanup can wait for it without WaitGroup reuse
+// races.
+func BeginPendingLoad() {
+	rankingLoadMu.Lock()
+	if rankingLoadActive == 0 {
+		rankingLoadZero = make(chan struct{})
+	}
+	rankingLoadActive++
+	rankingLoadMu.Unlock()
+}
+
+// EndPendingLoad marks one pending load started by BeginPendingLoad complete.
+func EndPendingLoad() {
+	rankingLoadMu.Lock()
+	if rankingLoadActive > 0 {
+		rankingLoadActive--
+		if rankingLoadActive == 0 && rankingLoadZero != nil {
+			close(rankingLoadZero)
+			rankingLoadZero = nil
+		}
+	}
+	rankingLoadMu.Unlock()
+}
+
+// beginCallbackLoad / endCallbackLoad track queued main-thread texture upload
+// callbacks for ranking panels so WaitPendingLoads can also cover GL callbacks.
+func beginCallbackLoad() {
+	rankingLoadMu.Lock()
+	if rankingCbActive == 0 {
+		rankingCbZero = make(chan struct{})
+	}
+	rankingCbActive++
+	rankingLoadMu.Unlock()
+}
+
+func endCallbackLoad() {
+	rankingLoadMu.Lock()
+	if rankingCbActive > 0 {
+		rankingCbActive--
+		if rankingCbActive == 0 && rankingCbZero != nil {
+			close(rankingCbZero)
+			rankingCbZero = nil
+		}
+	}
+	rankingLoadMu.Unlock()
+}
+
+// isMainThreadFn reports whether caller is on main thread (seam for tests).
+var isMainThreadFn = gcontext.IsMainThread
+
+// WaitPendingLoads waits for in-flight asynchronous ranking loads to finish,
+// bounded by timeout (0 waits indefinitely), including queued main-thread
+// texture uploads (skipped on the main thread itself to avoid self-deadlock).
+// It returns true if all tracked loads finished, false on timeout.
+func WaitPendingLoads(timeout time.Duration) bool {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+
+	for {
+		rankingLoadMu.Lock()
+		waitCh := rankingLoadZero
+		rankingLoadMu.Unlock()
+		if waitCh == nil {
+			break
+		}
+		if timeout <= 0 {
+			<-waitCh
+			continue
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		select {
+		case <-waitCh:
+		case <-time.After(rem):
+			return false
+		}
+	}
+
+	// Worker loads have finished, so no more callbacks can be queued.
+	if isMainThreadFn() {
+		return true
+	}
+	rankingLoadMu.Lock()
+	cbWaitCh := rankingCbZero
+	rankingLoadMu.Unlock()
+	if cbWaitCh == nil {
+		return true
+	}
+	if timeout <= 0 {
+		<-cbWaitCh
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	select {
+	case <-cbWaitCh:
+		return true
+	case <-time.After(rem):
+		return false
+	}
+}
 
 const (
 	img1  = 40 / 0.625
@@ -73,8 +194,35 @@ func NewRankingPanel(cursor *graphics.Cursor, ruleset *osu.OsuRuleSet, hitError 
 	bg := sprite.NewSpriteSingle(nil, -1, vector.NewVec2d(panel.ScaledWidth, 768).Scl(0.5), vector.Centre)
 	bg.SetColor(color.NewL(0.75))
 
-	bgLoadFunc := func() {
-		image, err := texture.NewPixmapFileString(filepath.Join(settings.General.GetSongsDir(), ruleset.GetBeatMap().Dir, ruleset.GetBeatMap().Bg))
+	bgLoadFunc := func(tracked bool) {
+		if tracked {
+			defer EndPendingLoad()
+		}
+		var (
+			image *texture.Pixmap
+			err   error
+		)
+
+		bMap := ruleset.GetBeatMap()
+		if bMap.Bg == "" {
+			err = os.ErrNotExist
+		} else {
+			bgPath := ""
+			if resolved, rErr := bMap.GetRelatedFile(bMap.Bg); rErr == nil {
+				bgPath = resolved
+			} else {
+				candidate := bMap.GetPath(bMap.Bg)
+				if rel, relErr := filepath.Rel(bMap.GetPath(""), candidate); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					bgPath = candidate
+				}
+			}
+			if bgPath == "" {
+				err = os.ErrNotExist
+			} else {
+				image, err = texture.NewPixmapFileString(bgPath)
+			}
+		}
+
 		if err != nil {
 			image, err = assets.GetPixmap("assets/textures/background-1.png")
 			if err != nil {
@@ -83,23 +231,26 @@ func NewRankingPanel(cursor *graphics.Cursor, ruleset *osu.OsuRuleSet, hitError 
 		}
 
 		if image != nil {
+			beginCallbackLoad()
 			goroutines.CallNonBlockMain(func() {
+				defer endCallbackLoad()
+				defer image.Dispose()
+
 				region := texture.LoadTextureSingle(image.RGBA(), 0).GetRegion()
 				bg.Texture = &region
 
 				result := scaling.Fill.Apply(region.Width, region.Height, float32(panel.ScaledWidth), 768)
 
 				bg.SetScaleV(result.Mult(vector.NewVec2f(1/region.Width, 1/region.Height)).Copy64())
-
-				image.Dispose()
 			})
 		}
 	}
 
 	if settings.RECORD {
-		bgLoadFunc()
+		bgLoadFunc(false)
 	} else {
-		go bgLoadFunc()
+		BeginPendingLoad()
+		go bgLoadFunc(true)
 	}
 
 	panel.loadMods()

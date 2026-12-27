@@ -597,7 +597,11 @@ func (overlay *ScoreOverlay) updateNormal(time float64) {
 		if settings.RECORD {
 			createPanel()
 		} else {
-			go createPanel()
+			play.BeginPendingLoad()
+			go func() {
+				defer play.EndPendingLoad()
+				createPanel()
+			}()
 		}
 	}
 
