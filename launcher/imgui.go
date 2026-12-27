@@ -93,6 +93,7 @@ func SetupImgui() {
 	//region texture
 
 	Font = addFont("Quicksand-Bold.ttf", false)
+	mergeCJKFont()
 	FontAw = addFont("Font Awesome 6 Free-Solid-900.otf", false)
 
 	//endregion
@@ -143,16 +144,32 @@ func addFont(fileName string, merge bool) *imgui.Font {
 		panic(err)
 	}
 
+	return addFontFromBytes(fontBytes, merge)
+}
+
+func addFontFromBytes(fontBytes []byte, merge bool) *imgui.Font {
+	return addFontFromBytesIndex(fontBytes, merge, 0)
+}
+
+func addFontFromBytesIndex(fontBytes []byte, merge bool, fontNo uint32) *imgui.Font {
+	if len(fontBytes) == 0 || len(fontBytes) > maxImGuiFontBytes {
+		return nil
+	}
+
 	ftPtr := C.malloc(C.size_t(len(fontBytes)))
+	if ftPtr == nil {
+		return nil
+	}
 
 	fontPtr := unsafe.Pointer(&fontBytes[0])
 
 	C.memcpy(ftPtr, fontPtr, C.size_t(len(fontBytes)))
 
-	runtime.KeepAlive(fontPtr)
+	runtime.KeepAlive(fontBytes)
 
 	fc := imgui.NewFontConfig()
 	fc.SetMergeMode(merge)
+	fc.SetFontNo(fontNo)
 	defer fc.Destroy()
 
 	return ImIO.Fonts().AddFontFromMemoryTTFV(uintptr(ftPtr), int32(len(fontBytes)), -1, fc, nil)
