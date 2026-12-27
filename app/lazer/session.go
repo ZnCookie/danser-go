@@ -200,6 +200,19 @@ func beginSessionOp(ctx context.Context, absRoot string) (context.Context, func(
 	return opCtx, release, nil
 }
 
+func rawSessionBase(path string) string {
+	parts := strings.FieldsFunc(path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i] == "." {
+			continue
+		}
+		return parts[i]
+	}
+	return ""
+}
+
 // ValidateSessionCacheDir checks that sessionDir is a safe, direct child of
 // <dataDir>/lazer-cache whose base name starts with "session-" and passes
 // ValidateSafeSegment. If sessionDir (or its parent lazer-cache directory)
@@ -251,6 +264,11 @@ func ValidateSessionCacheDir(dataDir, sessionDir string) (string, error) {
 	}
 	if err := ValidateSafeSegment(base); err != nil {
 		return "", fmt.Errorf("unsafe session cache dir name %q: %w", base, err)
+	}
+	if rawBase := rawSessionBase(trimmedSession); rawBase != "" && rawBase != ".." && rawBase != base {
+		if err := ValidateSafeSegment(rawBase); err != nil {
+			return "", fmt.Errorf("unsafe session cache dir name %q: %w", rawBase, err)
+		}
 	}
 	if pinfo, err := os.Lstat(absParent); err == nil {
 		if pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
