@@ -2,6 +2,7 @@ package settings
 
 import (
 	"path/filepath"
+	"strings"
 
 	"github.com/wieku/danser-go/framework/env"
 )
@@ -30,6 +31,9 @@ type general struct {
 
 	// Directory that contains osu! replays
 	OsuReplaysDir string `long:"true" label:"osu! Replays directory" path:"Select osu! Replays directory" tooltip:"Don't use replays directory inside danser's directory!"`
+
+	// Path to osu!lazer's client.realm database file
+	OsuLazerRealmPath string `long:"true" label:"osu!lazer database file" file:"Select osu!lazer database file" filter:"osu!lazer database (*.realm)|realm" tooltip:"Path to client.realm inside the osu!lazer data directory. Enables loading beatmaps, replays, and legacy skins from osu!lazer read-only without modifying Lazer files or Stable folders"`
 
 	// Whether discord should show that danser is on
 	DiscordPresenceOn bool `label:"Discord Rich Presence"`
@@ -85,6 +89,23 @@ func (g *general) GetReplaysDir() string {
 	}
 
 	return *g.replaysDir
+}
+
+// GetLazerRealmPath resolves OsuLazerRealmPath against env.DataDir() when
+// relative, or returns it unchanged when absolute. Blank values return "".
+// It is computed on each call so edits in the settings editor take effect
+// immediately without a cache invalidation step.
+func (g *general) GetLazerRealmPath() string {
+	raw := strings.TrimSpace(g.OsuLazerRealmPath)
+	if raw == "" {
+		return ""
+	}
+
+	if filepath.IsAbs(raw) {
+		return raw
+	}
+
+	return filepath.Join(env.DataDir(), raw)
 }
 
 // ResetDirCaches clears the cached resolved paths so subsequent Get*Dir calls

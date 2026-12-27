@@ -12,6 +12,7 @@ import (
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/assets"
 	"github.com/wieku/danser-go/framework/bass"
+	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/graphics/font"
@@ -41,6 +42,98 @@ const (
 )
 
 const defaultName = "default"
+
+// ValidateLazerSkinID checks that a "lazer:<ID>" skin identifier is a safe
+// single path segment matching the materialization cache key rules.
+func ValidateLazerSkinID(id string) error {
+	if id == "" || len(id) > 128 {
+		return fmt.Errorf("invalid lazer skin ID %q", id)
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return fmt.Errorf("invalid lazer skin ID %q", id)
+		}
+	}
+	switch strings.ToUpper(id) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return fmt.Errorf("invalid lazer skin ID %q: reserved Windows device name", id)
+	}
+	return nil
+}
+
+var (
+	lazerSkinsDirMu sync.RWMutex
+	lazerSkinsDir   string
+)
+
+// SetLazerSkinsDir overrides the directory searched for materialized
+// "lazer:<ID>" skins (such as a per-session cache directory). Passing an empty
+// string restores the default <dataDir>/lazer-cache/skins path.
+func SetLazerSkinsDir(dir string) {
+	lazerSkinsDirMu.Lock()
+	lazerSkinsDir = strings.TrimSpace(dir)
+	lazerSkinsDirMu.Unlock()
+}
+
+func getLazerSkinsDir() string {
+	lazerSkinsDirMu.RLock()
+	dir := lazerSkinsDir
+	lazerSkinsDirMu.RUnlock()
+	if dir != "" {
+		return dir
+	}
+	return filepath.Join(env.DataDir(), "lazer-cache", "skins")
+}
+
+// NormalizeLazerSkinID lowercases a validated Lazer skin ID and strips hyphens
+// from canonical 36-character UUIDs (8-4-4-4-12 hex) so dashed UUIDs match
+// Realm's 32-hex Skin.ID and materialized cache directory names. Non-UUID IDs
+// (e.g. "skin-1") are only lowercased.
+func NormalizeLazerSkinID(id string) string {
+	lower := strings.ToLower(id)
+	if len(lower) == 36 && lower[8] == '-' && lower[13] == '-' && lower[18] == '-' && lower[23] == '-' {
+		compact := lower[0:8] + lower[9:13] + lower[14:18] + lower[19:23] + lower[24:36]
+		allHex := true
+		for i := 0; i < len(compact); i++ {
+			c := compact[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			return compact
+		}
+	}
+	return lower
+}
+
+// ResolveLazerSkinDir maps a "lazer:<ID>" skin name to its materialized cache
+// directory. It returns ("", false) for stable names or invalid IDs.
+func ResolveLazerSkinDir(name string) (string, bool) {
+	if !strings.HasPrefix(name, settings.LazerSkinPrefix) {
+		return "", false
+	}
+
+	id := strings.TrimPrefix(name, settings.LazerSkinPrefix)
+	if err := ValidateLazerSkinID(id); err != nil {
+		return "", false
+	}
+
+	return filepath.Join(getLazerSkinsDir(), NormalizeLazerSkinID(id)), true
+}
+
+func resolveSkinDir(name string) (string, error) {
+	if strings.HasPrefix(name, settings.LazerSkinPrefix) {
+		if dir, ok := ResolveLazerSkinDir(name); ok {
+			return dir, nil
+		}
+		return "", ValidateLazerSkinID(strings.TrimPrefix(name, settings.LazerSkinPrefix))
+	}
+	return filepath.Join(settings.General.GetSkinsDir(), name), nil
+}
 
 var fontLock = &sync.Mutex{}
 var soundLock = &sync.Mutex{}
@@ -94,7 +187,12 @@ func checkInit() {
 		log.Println("SkinManager: Loading fallback skin:", FallbackSkin)
 
 		var err error
-		fallbackPathCache, err = files.NewFileMap(filepath.Join(settings.General.GetSkinsDir(), FallbackSkin))
+		if dir, rErr := resolveSkinDir(FallbackSkin); rErr != nil {
+			fallbackPathCache = nil
+			err = rErr
+		} else {
+			fallbackPathCache, err = files.NewFileMap(dir)
+		}
 
 		if err != nil {
 			log.Println("SkinManager:", FallbackSkin, "does not exist, falling back to default...")
@@ -117,7 +215,12 @@ func tryLoadSkin(name, fallbackName string) {
 	log.Println("SkinManager: Loading skin:", name)
 
 	var err error
-	skinPathCache, err = files.NewFileMap(filepath.Join(settings.General.GetSkinsDir(), name))
+	if dir, rErr := resolveSkinDir(name); rErr != nil {
+		skinPathCache = nil
+		err = rErr
+	} else {
+		skinPathCache, err = files.NewFileMap(dir)
+	}
 
 	if err != nil {
 		log.Println(fmt.Sprintf("SkinManager: %s does not exist, falling back to %s...", name, fallbackName))

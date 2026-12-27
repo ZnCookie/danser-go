@@ -9,6 +9,9 @@ import (
 
 var Skin = initSkin()
 
+// LazerSkinPrefix marks skin names backed by osu!lazer's materialized cache.
+const LazerSkinPrefix = "lazer:"
+
 func initSkin() *skin {
 	return &skin{
 		CurrentSkin:       "default",
@@ -29,6 +32,7 @@ func initSkin() *skin {
 type skin struct {
 	CurrentSkin       string `combo:"true" comboSrc:"SkinOptions" search:"true" liveedit:"false"`
 	FallbackSkin      string `combo:"true" comboSrc:"SkinOptions" search:"true" liveedit:"false"`
+	UseLazerSkins     bool   `label:"Show Lazer skins" tooltip:"Show legacy skins imported from osu!lazer instead of Stable's Skins folder. New Lazer skin layouts are not supported" liveedit:"false"`
 	UseColorsFromSkin bool
 	UseBeatmapColors  bool
 
@@ -38,7 +42,18 @@ type skin struct {
 var skinPath string
 var skinCache []string
 
+// SkinOptionsOverride supplies combo options for Skin.CurrentSkin and
+// Skin.FallbackSkin. When it returns false, the stable Skins directory listing
+// is used instead.
+var SkinOptionsOverride func() ([]string, bool)
+
 func (d *defaultsFactory) SkinOptions() []string {
+	if SkinOptionsOverride != nil {
+		if options, ok := SkinOptionsOverride(); ok {
+			return options
+		}
+	}
+
 	if General.GetSkinsDir() != skinPath {
 		skinPath = General.GetSkinsDir()
 
