@@ -19,6 +19,10 @@ type BlurEffect struct {
 	sigma      mgl32.Vec2
 	size       mgl32.Vec2
 	vao        *buffer.VertexArrayObject
+
+	blurSet   bool
+	lastBlurX float64
+	lastBlurY float64
 }
 
 func NewBlurEffect(width, height int) *BlurEffect {
@@ -63,6 +67,14 @@ func NewBlurEffect(width, height int) *BlurEffect {
 }
 
 func (effect *BlurEffect) SetBlur(blurX, blurY float64) {
+	if effect.blurSet && effect.lastBlurX == blurX && effect.lastBlurY == blurY {
+		return
+	}
+
+	effect.blurSet = true
+	effect.lastBlurX = blurX
+	effect.lastBlurY = blurY
+
 	sigmaX, sigmaY := float32(blurX)*25, float32(blurY)*25
 
 	kX := kernelSize(sigmaX)

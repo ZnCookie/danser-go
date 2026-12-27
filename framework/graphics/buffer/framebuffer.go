@@ -283,22 +283,26 @@ func (f *Framebuffer) GetHeight() int {
 	return f.height
 }
 
+var cCache [4]float32
+
 func (f *Framebuffer) ClearColor(r, g, b, a float32) {
-	col := []float32{r, g, b, a}
-	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, 0, &col[0])
+	cCache[0], cCache[1], cCache[2], cCache[3] = r, g, b, a
+	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, 0, &cCache[0])
 }
 
 func (f *Framebuffer) ClearColorI(index int, r, g, b, a float32) {
-	col := []float32{r, g, b, a}
-	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, int32(index), &col[0])
+	cCache[0], cCache[1], cCache[2], cCache[3] = r, g, b, a
+	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, int32(index), &cCache[0])
 }
 
 func (f *Framebuffer) ClearColorM(color color2.Color) {
-	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, 0, &color.ToArray()[0])
+	cCache[0], cCache[1], cCache[2], cCache[3] = color.R, color.G, color.B, color.A
+	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, 0, &cCache[0])
 }
 
 func (f *Framebuffer) ClearColorIM(index int, color color2.Color) {
-	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, int32(index), &color.ToArray()[0])
+	cCache[0], cCache[1], cCache[2], cCache[3] = color.R, color.G, color.B, color.A
+	gl.ClearNamedFramebufferfv(f.handle, gl.COLOR, int32(index), &cCache[0])
 }
 
 var dCache [4]float32

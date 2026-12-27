@@ -43,13 +43,12 @@ func (circle *Circle) UpdateClickFor(player *difficultyPlayer, time int64) bool 
 	state := circle.state[player]
 
 	if !state.isHit {
-		position := circle.hitCircle.GetStackedStartPositionMod(player.diff)
-
 		clicked := player.leftCondE || player.rightCondE
 
-		inRange := player.cursor.RawPosition.Dst(position) <= player.diff.GetRadius()
-
 		if clicked {
+			position := circle.hitCircle.GetStackedStartPositionMod(player.diff)
+			inRange := player.cursor.RawPosition.Dst(position) <= player.diff.GetRadius()
+
 			action := circle.ruleSet.CanBeHit(time, circle, player)
 
 			if inRange {
