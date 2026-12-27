@@ -157,6 +157,9 @@ func TestValidateSessionCacheDirAndFallback(t *testing.T) {
 		{"nested child", filepath.Join(cacheRoot, "session-a", "session-b")},
 		{"outside cacheRoot", innocentDir},
 		{"trailing dot", filepath.Join(cacheRoot, "session-abc.")},
+		{"trailing dot slash", filepath.Join(cacheRoot, "session-abc.") + string(filepath.Separator)},
+		{"trailing dot dot-segment", filepath.Join(cacheRoot, "session-abc.") + string(filepath.Separator) + "."},
+		{"trailing space slash", filepath.Join(cacheRoot, "session-abc ") + string(filepath.Separator)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -707,6 +710,29 @@ func TestCleanupOrphanCachesSkipsSymlinkedMaterializationDirs(t *testing.T) {
 	for _, p := range []string{staleSet, staleSkin} {
 		if _, err := os.Lstat(p); err != nil {
 			t.Fatalf("symlinked materialization target %q was modified: %v", p, err)
+		}
+	}
+}
+
+func TestRawSessionBase(t *testing.T) {
+	cases := []struct {
+		path string
+		want string
+	}{
+		{"", ""},
+		{".", ""},
+		{"/", ""},
+		{"/cache/lazer-cache/session-abc", "session-abc"},
+		{"/cache/lazer-cache/session-abc/", "session-abc"},
+		{"/cache/lazer-cache/session-abc./.", "session-abc."},
+		{`C:\cache\lazer-cache\session-abc.`, "session-abc."},
+		{`C:\cache\lazer-cache\session-abc.\.`, "session-abc."},
+		{`C:\cache\lazer-cache\session-abc \`, "session-abc "},
+		{`C:\cache\lazer-cache\session-abc\..`, ".."},
+	}
+	for _, tc := range cases {
+		if got := rawSessionBase(tc.path); got != tc.want {
+			t.Errorf("rawSessionBase(%q) = %q, want %q", tc.path, got, tc.want)
 		}
 	}
 }
