@@ -41,6 +41,22 @@ jobs:
           go-version: '1.27.2'
           cache: true
 
+      - name: Run vet and tests
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=1
+          export CC=x86_64-w64-mingw32-gcc
+          export CXX=x86_64-w64-mingw32-g++
+          export CGO_LDFLAGS="-static-libstdc++ -static-libgcc -Wl,-Bstatic -lstdc++ -lpthread -Wl,-Bdynamic"
+          export PATH="$PWD:$PATH"
+          go vet -tags "exclude_cimgui_glfw exclude_cimgui_sdli" ./...
+          go test -tags "exclude_cimgui_glfw exclude_cimgui_sdli" -count=1 ./...
+          (cd tools/ffmpeg && go vet ./... && go test -count=1 ./...)
+          (cd tools/pack2 && go vet ./... && go test -count=1 ./...)
+          (cd tools/assets && go vet ./...)
+          (cd tools/pack && go vet ./...)
+          (cd tools/config-extractor && go vet ./...)
+
       - name: Validate signing configuration
         if: ${{ inputs.sign == true || inputs.sign == 'true' }}
         env:
@@ -163,6 +179,21 @@ jobs:
         with:
           go-version: '1.27.2'
           cache: true
+
+      - name: Run vet and tests
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=1
+          export CC=gcc
+          export CXX=g++
+          export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          go vet -tags "exclude_cimgui_glfw exclude_cimgui_sdli" ./...
+          go test -tags "exclude_cimgui_glfw exclude_cimgui_sdli" -count=1 ./...
+          (cd tools/ffmpeg && go vet ./... && go test -count=1 ./...)
+          (cd tools/pack2 && go vet ./... && go test -count=1 ./...)
+          (cd tools/assets && go vet ./...)
+          (cd tools/pack && go vet ./...)
+          (cd tools/config-extractor && go vet ./...)
 
       - name: Build danser
         env:
