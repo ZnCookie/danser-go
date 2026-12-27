@@ -570,6 +570,9 @@ func TestLazerReplayPopupRefreshFiltered(t *testing.T) {
 	if got, want := strings.Join(replayIDs(p.filtered), ","), "a-high,a-low,b-mid,unk"; got != want {
 		t.Errorf("default refreshFiltered = %q, want %q", got, want)
 	}
+	if got, want := strings.Join(p.rowIDs, ","), "a-high,a-low,b-mid,unk"; got != want {
+		t.Errorf("default rowIDs = %q, want %q", got, want)
+	}
 
 	p.searchStr = "alpha"
 	launcherConfig.SortLazerReplaysBy = ReplaySortScore
@@ -577,6 +580,29 @@ func TestLazerReplayPopupRefreshFiltered(t *testing.T) {
 	p.refreshFiltered()
 	if got, want := strings.Join(replayIDs(p.filtered), ","), "a-low,a-high"; got != want {
 		t.Errorf("filtered score asc refreshFiltered = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(p.rowIDs, ","), "a-low,a-high"; got != want {
+		t.Errorf("filtered score asc rowIDs = %q, want %q", got, want)
+	}
+}
+
+func TestBuildLazerReplayRowIDs(t *testing.T) {
+	if got := buildLazerReplayRowIDs(nil); got != nil {
+		t.Fatalf("buildLazerReplayRowIDs(nil) = %v, want nil", got)
+	}
+
+	entries := []lazerReplayEntry{
+		{Score: lazer.Score{ID: "abc"}},
+		{Score: lazer.Score{ID: "abc"}},
+		{Score: lazer.Score{ID: ""}},
+		{Score: lazer.Score{ID: "id##1\x00x"}},
+		{Score: lazer.Score{ID: "\x00\x00"}},
+		{Score: lazer.Score{ID: "id__1x"}},
+	}
+	got := buildLazerReplayRowIDs(entries)
+	want := []string{"abc", "abc_1", "idx2", "id__1x", "idx4", "id__1x_1"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("buildLazerReplayRowIDs = %q, want %q", got, want)
 	}
 }
 
