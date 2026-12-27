@@ -60,7 +60,7 @@ func Init() error {
 		return fmt.Errorf("invalid song path given: %s", settings.General.GetSongsDir())
 	}
 
-	_, err = os.Open(songsDir)
+	_, err = os.Stat(songsDir)
 	if os.IsNotExist(err) {
 		return fmt.Errorf("%s does not exist", songsDir)
 	}
