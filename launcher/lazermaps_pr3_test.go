@@ -16,18 +16,20 @@ import (
 
 func TestSwitchBeatmapSourceLazyLoadsStableDB(t *testing.T) {
 	isolateLauncherConfig(t)
+	songsDir := t.TempDir()
 	origSongs := settings.General.OsuSongsDir
 	t.Cleanup(func() {
-		settings.General.OsuSongsDir = origSongs
 		database.Close()
 		closeWatcher()
+		settings.General.OsuSongsDir = origSongs
+		settings.General.ResetDirCaches()
 	})
 	database.Close()
 
-	songsDir := t.TempDir()
 	cfg := settings.NewConfigFile()
 	cfg.General.OsuSongsDir = songsDir
 	settings.General.OsuSongsDir = songsDir
+	settings.General.ResetDirCaches()
 	seedPersistedShowLazerMaps(t, true)
 
 	l := &launcher{

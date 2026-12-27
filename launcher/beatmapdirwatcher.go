@@ -20,6 +20,8 @@ func setupWatcher(file string, callback func(event fsnotify.Event)) {
 		return
 	}
 
+	closeWatcher()
+
 	watcher, err = fsnotify.NewWatcher()
 	if err != nil {
 		log.Fatal(err)
