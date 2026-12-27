@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -40,14 +41,19 @@ type format struct {
 }
 
 func LoadMetadata(path string) *Metadata {
-	_, err := os.Open(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
+	_ = f.Close()
 
-	mData := getProbeOutput(path, false)
+	return metadataFromProbe(getProbeOutput(path, false))
+}
 
-	if mData == nil {
+func metadataFromProbe(mData *probeOutput) *Metadata {
+	// A media file without a video stream has no usable metadata. Do not index
+	// Streams below until this is checked.
+	if mData == nil || len(mData.Streams) == 0 {
 		return nil
 	}
 
@@ -55,11 +61,17 @@ func LoadMetadata(path string) *Metadata {
 	rFPS := 1000.0
 
 	if mData.Streams[0].AvgFramerate != "" {
-		aFPS = parseRate(mData.Streams[0].AvgFramerate)
+		// Fall back to the default when ffprobe reports an unusable rate such
+		// as 0/0 instead of letting it poison the FPS.
+		if fps := parseRate(mData.Streams[0].AvgFramerate); fps > 0 {
+			aFPS = fps
+		}
 	}
 
 	if mData.Streams[0].Framerate != "" {
-		rFPS = parseRate(mData.Streams[0].Framerate)
+		if fps := parseRate(mData.Streams[0].Framerate); fps > 0 {
+			rFPS = fps
+		}
 	}
 
 	if mData.Streams[0].Duration == "" {
@@ -129,11 +141,22 @@ func getProbeOutput(path string, mov bool) *probeOutput {
 func parseRate(rate string) float64 {
 	split := strings.Split(rate, "/")
 
-	fps, _ := strconv.ParseFloat(split[0], 64)
+	fps, err := strconv.ParseFloat(split[0], 64)
+	if err != nil {
+		return 0
+	}
 
 	if len(split) > 1 {
-		div, _ := strconv.ParseFloat(split[1], 64)
+		div, err := strconv.ParseFloat(split[1], 64)
+		if err != nil || div == 0 {
+			return 0
+		}
+
 		fps /= div
+	}
+
+	if math.IsNaN(fps) || math.IsInf(fps, 0) {
+		return 0
 	}
 
 	return fps

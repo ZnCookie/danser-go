@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +16,6 @@ import (
 	"github.com/go-gl/gl/v3.3-core/gl"
 
 	"github.com/wieku/danser-go/app/settings"
-	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/frame"
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/graphics/effects"
@@ -37,11 +35,41 @@ var videoWriteQueue chan *PBO
 var endSyncVideo *sync.WaitGroup
 
 var videoError string
+var videoErrorMu sync.Mutex
 var videoErrorWait *sync.WaitGroup
+
+// videoLogScannerInitialBuffer and videoLogScannerMaxToken size the ffmpeg
+// stdout/stderr scanner so unusually long log lines do not trip ErrTooLong and
+// prematurely stop draining the child pipes.
+var videoLogScannerInitialBuffer = 64 * 1024
+var videoLogScannerMaxToken = 1024 * 1024
+
+func setVideoError(msg string) {
+	videoErrorMu.Lock()
+	videoError = msg
+	videoErrorMu.Unlock()
+}
+
+func getVideoError() string {
+	videoErrorMu.Lock()
+	defer videoErrorMu.Unlock()
+	return videoError
+}
+
+func newVideoLogScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, videoLogScannerInitialBuffer), videoLogScannerMaxToken)
+	return sc
+}
 
 var freePBOPool chan *PBO
 
 var frameReadQueue = make([]*PBO, 0)
+
+// videoPBOs tracks every PBO allocated for the current recording so the next
+// startVideo can release them on the OpenGL thread after the previous writer
+// has stopped. Protected by procMu.
+var videoPBOs []*PBO
 
 var blend *effects.Blend
 
@@ -89,9 +117,75 @@ func createPBO(format pixconv.PixFmt) *PBO {
 	return pbo
 }
 
+// releaseVideoPBOObjects deletes the GL sync and buffer objects owned by a PBO.
+// It must run on the main/OpenGL thread.
+func releaseVideoPBOObjects(pbo *PBO) {
+	if pbo == nil {
+		return
+	}
+	if pbo.sync != 0 {
+		gl.DeleteSync(pbo.sync)
+		pbo.sync = 0
+	}
+	if pbo.handle != 0 {
+		gl.DeleteBuffers(1, &pbo.handle)
+		pbo.handle = 0
+	}
+	pbo.memPointer = nil
+	pbo.data = nil
+}
+
+// releaseVideoPBO is a seam for tests without a GL context.
+var releaseVideoPBO = releaseVideoPBOObjects
+
+// runOnMain runs a function on the main/OpenGL thread. The variable is a seam
+// for tests that do not initialize goroutines.RunMain.
+var runOnMain = goroutines.CallMain
+
+// resetVideoState releases PBOs from a previous recording and clears the video
+// pipeline globals before startVideo allocates new resources. GL release is
+// dispatched to the main thread. If the previous writer has not stopped yet,
+// its PBOs are not released, because the writer may still be reading from them.
+func resetVideoState() {
+	procMu.Lock()
+	wg := endSyncVideo
+	procMu.Unlock()
+
+	if wg != nil && !waitGroupWithTimeout(wg, ffmpegStopWriterTimeout) {
+		log.Printf("Previous video writer did not stop within %s; leaving its PBOs allocated.", ffmpegStopWriterTimeout)
+		procMu.Lock()
+		videoPBOs = nil
+		frameReadQueue = nil
+		freePBOPool = nil
+		videoWriteQueue = nil
+		endSyncVideo = nil
+		procMu.Unlock()
+		return
+	}
+
+	procMu.Lock()
+	pbos := videoPBOs
+	videoPBOs = nil
+	frameReadQueue = nil
+	freePBOPool = nil
+	videoWriteQueue = nil
+	endSyncVideo = nil
+	procMu.Unlock()
+
+	if len(pbos) > 0 {
+		runOnMain(func() {
+			for _, pbo := range pbos {
+				releaseVideoPBO(pbo)
+			}
+		})
+	}
+}
+
 var rgbToYuvConverter *effects.RGBYUV
 
 func startVideo(fps, _w, _h int) {
+	resetVideoState()
+
 	w, h = _w, _h
 
 	if settings.Recording.MotionBlur.Enabled {
@@ -147,16 +241,21 @@ func startVideo(fps, _w, _h int) {
 		panic(err)
 	}
 
-	inputName := "-"
+	encOptions, err := settings.Recording.GetEncoderOptions().GenerateFFmpegArgs()
+	if err != nil {
+		panic(fmt.Sprintf("encoder \"%s\": %s", encoder, err))
+	}
 
-	if runtime.GOOS != "windows" {
-		pipe, err := files.NewNamedPipe(tempDir, "")
-		if err != nil {
-			panic(err)
-		}
+	procMu.Lock()
 
-		inputName = pipe.Path()
-		videoPipe = pipe
+	inputName, aborted, err := prepareInputPipeLocked(tempDir, &videoPipe)
+	if aborted {
+		procMu.Unlock()
+		return
+	}
+	if err != nil {
+		procMu.Unlock()
+		panic(err)
 	}
 
 	options := []string{
@@ -199,10 +298,7 @@ func startVideo(fps, _w, _h int) {
 		options = append(options, "-pix_fmt", outputFormat)
 	}
 
-	encOptions, err := settings.Recording.GetEncoderOptions().GenerateFFmpegArgs()
-	if err != nil {
-		panic(fmt.Sprintf("encoder \"%s\": %s", encoder, err))
-	} else if encOptions != nil {
+	if encOptions != nil {
 		options = append(options, encOptions...)
 	}
 
@@ -211,19 +307,28 @@ func startVideo(fps, _w, _h int) {
 	log.Println("Running ffmpeg with options:", options)
 
 	cmdVideo, err = platform.PrepareFFMpeg("ffmpeg", options...)
-	if err != nil {
-		panic(err)
-	}
-
-	if runtime.GOOS == "windows" {
-		videoPipe, err = cmdVideo.StdinPipe()
+	if err != nil || cmdVideo == nil {
+		vp, vc := detachVideoLocked()
+		procMu.Unlock()
+		cleanupFFmpegStart(vp, vc)
 		if err != nil {
 			panic(err)
 		}
+		panic("ffmpeg's video process could not be prepared")
+	}
+
+	if err = attachInputPipeLocked(cmdVideo, &videoPipe); err != nil {
+		vp, vc := detachVideoLocked()
+		procMu.Unlock()
+		cleanupFFmpegStart(vp, vc)
+		panic(err)
 	}
 
 	rFile, oFile, err := os.Pipe()
 	if err != nil {
+		vp, vc := detachVideoLocked()
+		procMu.Unlock()
+		cleanupFFmpegStart(vp, vc)
 		panic(err)
 	}
 
@@ -240,8 +345,29 @@ func startVideo(fps, _w, _h int) {
 
 	err = cmdVideo.Start()
 	if err != nil {
+		vp, vc := detachVideoLocked()
+		procMu.Unlock()
+		_ = rFile.Close()
+		_ = oFile.Close()
+		cleanupFFmpegStart(vp, vc)
 		panic(fmt.Sprintf("ffmpeg's video process failed to start! Please check if video parameters are entered correctly or video codec is supported by provided container. Error: %s", err))
 	}
+
+	vp := videoPipe
+	if vp == nil {
+		// Defensive: never hand a nil writer to the video goroutine.
+		_, vc := detachVideoLocked()
+		procMu.Unlock()
+		_ = rFile.Close()
+		_ = oFile.Close()
+		cleanupFFmpegStart(nil, vc)
+		panic("ffmpeg's video pipe was not created")
+	}
+
+	abort := newAbortSignal()
+	videoAbort = abort
+	videoCaptureRead, videoCaptureWrite = rFile, oFile
+	procMu.Unlock()
 
 	freePBOPool = make(chan *PBO, MaxVideoBuffers)
 
@@ -250,9 +376,15 @@ func startVideo(fps, _w, _h int) {
 			rgbToYuvConverter = effects.NewRGBYUV(w, h, parsedFormat != pixconv.I444 && parsedFormat != pixconv.I422)
 		}
 
+		created := make([]*PBO, 0, MaxVideoBuffers)
 		for range MaxVideoBuffers {
-			freePBOPool <- createPBO(parsedFormat)
+			pbo := createPBO(parsedFormat)
+			created = append(created, pbo)
+			freePBOPool <- pbo
 		}
+		procMu.Lock()
+		videoPBOs = append(videoPBOs, created...)
+		procMu.Unlock()
 
 		if settings.Recording.MotionBlur.Enabled {
 			bFrames := settings.Recording.MotionBlur.BlendFrames
@@ -260,7 +392,11 @@ func startVideo(fps, _w, _h int) {
 		}
 	})
 
-	videoWriteQueue = make(chan *PBO, MaxVideoBuffers)
+	queue := make(chan *PBO, MaxVideoBuffers)
+
+	procMu.Lock()
+	videoWriteQueue = queue
+	procMu.Unlock()
 
 	limiter = frame.NewLimiter(settings.Recording.EncodingFPSCap)
 
@@ -268,7 +404,13 @@ func startVideo(fps, _w, _h int) {
 	videoErrorWait.Add(1)
 
 	goroutines.Run(func() {
-		sc := bufio.NewScanner(rFile)
+		defer func() {
+			_ = rFile.Close()
+			_ = oFile.Close()
+			videoErrorWait.Done()
+		}()
+
+		sc := newVideoLogScanner(rFile)
 
 		for sc.Scan() {
 			line := sc.Text()
@@ -289,56 +431,105 @@ func startVideo(fps, _w, _h int) {
 					strings.Contains(lineLower, "no capable devices found") ||
 					strings.Contains(lineLower, "does not support") {
 
-					videoError = encoder + ": " + cutLine
+					setVideoError(encoder + ": " + cutLine)
 
 					oFile.Close()
 				}
 			}
 		}
 
-		videoErrorWait.Done()
 	})
 
-	endSyncVideo = &sync.WaitGroup{}
-	endSyncVideo.Add(1)
+	wg := &sync.WaitGroup{}
+	endSyncVideo = wg
+	wg.Add(1)
 
+	pool := freePBOPool
 	goroutines.RunOS(func() {
-		for pbo := range videoWriteQueue {
-			if _, err2 := videoPipe.Write(pbo.data); err2 != nil {
-				errorMsg := err2.Error()
-
-				videoErrorWait.Wait()
-
-				if videoError != "" {
-					errorMsg = videoError
-				}
-
-				panic(fmt.Sprintf("ffmpeg's video process finished abruptly! Please check if you have enough storage or video parameters are entered correctly. Error: %s", errorMsg))
-			}
-
-			freePBOPool <- pbo
-		}
-
-		endSyncVideo.Done()
+		defer wg.Done()
+		runVideoWriter(vp, queue, pool, abort, func(msg string) { panic(msg) })
 	})
 }
 
 func stopVideo() {
 	log.Println("Waiting for video to finish writing...")
 
+	procMu.Lock()
+	q, wg, abort := videoWriteQueue, endSyncVideo, videoAbort
+	procMu.Unlock()
+
+	if q == nil || wg == nil {
+		log.Println("Video writer was not started, skipping video stop.")
+		closeVideoCaptureFiles()
+		return
+	}
+
 	checkData(true, true)
 
-	close(videoWriteQueue)
+	procMu.Lock()
+	if videoWriteQueue == q {
+		close(q)
+		videoWriteQueue = nil
+	}
+	procMu.Unlock()
 
-	endSyncVideo.Wait()
+	writerTimedOut := !waitGroupWithTimeout(wg, ffmpegStopWriterTimeout)
+	if writerTimedOut {
+		log.Printf("Video writer did not finish within %s, aborting ffmpeg video process.", ffmpegStopWriterTimeout)
+		procMu.Lock()
+		markFFmpegAbortedLocked(fmt.Sprintf("video writer flush timed out after %s", ffmpegStopWriterTimeout))
+		abort.Abort()
+		procMu.Unlock()
+	}
+
+	procMu.Lock()
+	vp, vc := detachVideoLocked()
+	procMu.Unlock()
+
+	if writerTimedOut {
+		// Unblock the writer by closing the input pipe and kill the child so its
+		// stdout closes too; then wait for the writer goroutine to exit.
+		if vp != nil {
+			_ = vp.Close()
+			vp = nil
+		}
+		if vc != nil && vc.Process != nil {
+			_ = vc.Process.Kill()
+		}
+		if !waitGroupWithTimeout(wg, ffmpegStopWriterTimeout) {
+			log.Println("Timed out waiting for video writer to exit after abort.")
+		}
+	}
 
 	log.Println("Finished! Stopping video pipe...")
 
-	_ = videoPipe.Close()
+	if vp != nil {
+		_ = vp.Close()
+	}
 
 	log.Println("Video pipe closed. Waiting for video ffmpeg process to finish...")
 
-	_ = cmdVideo.Wait()
+	if vc != nil {
+		processTimedOut, err := waitProcessWithTimeout(vc, ffmpegStopProcessTimeout)
+		if processTimedOut {
+			log.Printf("Video ffmpeg process did not exit within %s after pipe close; killed it.", ffmpegStopProcessTimeout)
+			procMu.Lock()
+			markFFmpegAbortedLocked(fmt.Sprintf("video ffmpeg process did not exit within %s after pipe close", ffmpegStopProcessTimeout))
+			procMu.Unlock()
+		}
+		if err != nil {
+			log.Printf("Video ffmpeg process exited with error: %s", err)
+			if !processTimedOut {
+				procMu.Lock()
+				if !ffmpegAborted {
+					markFFmpegAbortedLocked(fmt.Sprintf("video ffmpeg process exited with error: %s", err))
+				}
+				procMu.Unlock()
+			}
+		}
+	}
+
+	closeVideoCaptureFiles()
 
 	log.Println("Video process finished.")
 }
@@ -380,7 +571,15 @@ func MakeFrame() {
 
 	checkData(len(freePBOPool) == 0, false) // Force wait for at least one frame to be retrieved if pbo pool is empty
 
-	pbo := <-freePBOPool // Wait for free PBO
+	abort := currentVideoAbort()
+	if abort.isAborted() {
+		return
+	}
+
+	pbo, ok := waitVideoPBO(freePBOPool, abort) // Wait for free PBO
+	if !ok {
+		return
+	}
 
 	//gl.MemoryBarrier(gl.PIXEL_BUFFER_BARRIER_BIT)
 
@@ -409,7 +608,13 @@ func MakeFrame() {
 
 	gl.Flush()
 
+	procMu.Lock()
+	if abort.isAborted() {
+		procMu.Unlock()
+		return
+	}
 	frameReadQueue = append(frameReadQueue, pbo)
+	procMu.Unlock()
 
 	checkData(false, false)
 
@@ -417,13 +622,34 @@ func MakeFrame() {
 }
 
 func checkData(waitForFirst, waitForAll bool) { // I tried to do that on another thread, but it needs another opengl context and creates other funky problems
-	for i := 0; len(frameReadQueue) > 0; i++ {
+	abort := currentVideoAbort()
+	if abort.isAborted() {
+		return
+	}
+
+	procMu.Lock()
+	queue := videoWriteQueue
+	procMu.Unlock()
+	if queue == nil {
+		return
+	}
+
+	for i := 0; ; i++ {
+		procMu.Lock()
+		if abort.isAborted() || len(frameReadQueue) == 0 {
+			procMu.Unlock()
+			return
+		}
 		pbo := frameReadQueue[0]
+		procMu.Unlock()
 
 		status := int32(gl.SIGNALED)
 
 		if (i == 0 && waitForFirst) || waitForAll {
 			for {
+				if abort.isAborted() {
+					return
+				}
 				iStat := gl.ClientWaitSync(pbo.sync, 0, gl.TIMEOUT_IGNORED)
 
 				if iStat == gl.ALREADY_SIGNALED || iStat == gl.CONDITION_SATISFIED {
@@ -439,6 +665,7 @@ func checkData(waitForFirst, waitForAll bool) { // I tried to do that on another
 		}
 
 		gl.DeleteSync(pbo.sync)
+		pbo.sync = 0
 
 		if !pbo.persistent {
 			ptr := gl.MapNamedBufferRange(pbo.handle, 0, len(pbo.data), gl.MAP_READ_BIT)
@@ -450,8 +677,92 @@ func checkData(waitForFirst, waitForAll bool) { // I tried to do that on another
 			}
 		}
 
-		frameReadQueue = frameReadQueue[1:]
+		procMu.Lock()
+		if len(frameReadQueue) > 0 && frameReadQueue[0] == pbo {
+			frameReadQueue = frameReadQueue[1:]
+		}
+		procMu.Unlock()
 
-		videoWriteQueue <- pbo
+		if !sendVideoPBO(queue, pbo, abort) {
+			return
+		}
+	}
+}
+
+// waitVideoPBO receives a free PBO or returns false when the recording was
+// aborted (for example because the writer exited early).
+func waitVideoPBO(pool <-chan *PBO, abort *abortSignal) (*PBO, bool) {
+	select {
+	case pbo := <-pool:
+		return pbo, true
+	case <-abort.Done():
+		return nil, false
+	}
+}
+
+// sendVideoPBO queues a frame for the writer or returns false when aborted,
+// preventing the producer from blocking forever on a dead writer.
+func sendVideoPBO(queue chan<- *PBO, pbo *PBO, abort *abortSignal) bool {
+	if queue == nil {
+		return false
+	}
+	select {
+	case queue <- pbo:
+		return true
+	case <-abort.Done():
+		return false
+	}
+}
+
+// runVideoWriter writes queued PBO frames to vp and recycles them. A stalled
+// write aborts the recording after ffmpegWriteTimeout, and an abort signal ends
+// an idle writer. On write error it returns quietly when aborted (abort closes
+// pipes intentionally), otherwise reporting via panicFn. It aborts the producer
+// signal when exiting so producers never stay blocked on a dead writer.
+func runVideoWriter(vp io.Writer, queue <-chan *PBO, pool chan<- *PBO, abort *abortSignal, panicFn func(string)) {
+	defer abort.Abort()
+	writeTimeout := ffmpegWriteTimeout
+	watchdog := newWriteWatchdog(writeTimeout, func() {
+		abortFFmpeg(fmt.Sprintf("video pipe write stalled for %s", writeTimeout))
+	})
+	defer watchdog.stopWatchdog()
+
+	for {
+		var pbo *PBO
+
+		select {
+		case next, ok := <-queue:
+			if !ok {
+				return
+			}
+			pbo = next
+		case <-abort.Done():
+			return
+		}
+
+		if _, err2 := watchdog.write(vp, pbo.data); err2 != nil {
+			if isFFmpegAborted() || abort.isAborted() {
+				return
+			}
+
+			// A non-abort write error means the encoder input failed. Abort and
+			// close capture pipes first so producers unblock and the log scanner
+			// can reach EOF instead of leaving us on an unbounded Wait.
+			abortFFmpeg(fmt.Sprintf("video pipe write failed: %s", err2.Error()))
+			abort.Abort()
+
+			errorMsg := err2.Error()
+			if videoErrorWait != nil {
+				waitGroupWithTimeout(videoErrorWait, ffmpegVideoErrorWaitTimeout)
+			}
+			if msg := getVideoError(); msg != "" {
+				errorMsg = msg
+			}
+			panicFn(fmt.Sprintf("ffmpeg's video process finished abruptly! Please check if you have enough storage or video parameters are entered correctly. Error: %s", errorMsg))
+			return
+		}
+		if !sendVideoPBO(pool, pbo, abort) {
+			return
+		}
 	}
 }

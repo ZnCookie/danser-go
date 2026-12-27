@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/wieku/danser-go/framework/goroutines"
 	"github.com/wieku/danser-go/framework/platform"
@@ -14,6 +16,9 @@ import (
 )
 
 const BufferSize = 3
+
+// prepareFFmpegCmd builds the ffmpeg child process; variable for unit test seams.
+var prepareFFmpegCmd = platform.PrepareFFMpeg
 
 type Frame []byte
 
@@ -25,12 +30,17 @@ type VideoDecoder struct {
 	decodingQueue chan Frame
 	readyQueue    chan Frame
 
-	command  *exec.Cmd
-	pipe     io.ReadCloser
-	running  bool
-	wg       *sync.WaitGroup
-	finished bool
-	format   pixconv.PixFmt
+	mu         sync.Mutex
+	startMu    sync.Mutex // serializes Stop-wait-and-restart sequences in StartFFmpeg
+	stopCh     chan struct{}
+	eofCh      chan struct{}
+	readerDone chan struct{}
+	command    *exec.Cmd
+	pipe       io.ReadCloser
+	running    bool
+	disposed   bool
+	finished   atomic.Bool
+	format     pixconv.PixFmt
 }
 
 func NewVideoDecoder(filePath string) *VideoDecoder {
@@ -42,7 +52,6 @@ func NewVideoDecoder(filePath string) *VideoDecoder {
 	decoder := &VideoDecoder{
 		filePath: filePath,
 		Metadata: metadata,
-		wg:       &sync.WaitGroup{},
 		format:   pixconv.RGB,
 	}
 
@@ -62,22 +71,101 @@ func NewVideoDecoder(filePath string) *VideoDecoder {
 	return decoder
 }
 
-func (dec *VideoDecoder) StartFFmpeg(millis int64) {
-	if dec.running {
+// Stop terminates any running ffmpeg decoder process and waits for the
+// reader goroutine to exit before reaping the process. It is idempotent.
+func (dec *VideoDecoder) Stop() {
+	_ = dec.StopWithTimeout(0)
+}
+
+// StopWithTimeout terminates any running ffmpeg decoder process and waits up
+// to timeout (0 waits indefinitely) for the reader goroutine to finish.
+// It returns true if the reader goroutine exited, false on timeout.
+func (dec *VideoDecoder) StopWithTimeout(timeout time.Duration) bool {
+	dec.mu.Lock()
+	done := dec.beginStopLocked()
+	dec.mu.Unlock()
+	return waitReaderDone(done, timeout)
+}
+
+// Dispose permanently stops the decoder and prevents future StartFFmpeg calls
+// from respawning ffmpeg. It is idempotent.
+func (dec *VideoDecoder) Dispose() {
+	_ = dec.DisposeWithTimeout(0)
+}
+
+// DisposeWithTimeout permanently stops the decoder and waits up to timeout
+// (0 waits indefinitely) for the reader goroutine to exit. It returns true
+// if the reader goroutine exited, false on timeout.
+func (dec *VideoDecoder) DisposeWithTimeout(timeout time.Duration) bool {
+	dec.mu.Lock()
+	dec.disposed = true
+	done := dec.beginStopLocked()
+	dec.mu.Unlock()
+	return waitReaderDone(done, timeout)
+}
+
+func waitReaderDone(done chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+func (dec *VideoDecoder) beginStopLocked() chan struct{} {
+	dec.finished.Store(true)
+
+	// Keep dec.readerDone set until StartFFmpeg replaces it for a new session:
+	// the reader closes it only after cmd.Wait() finishes, so later Stop/Dispose
+	// calls can keep waiting on it while the old reader is still running.
+	if dec.stopCh != nil {
+		close(dec.stopCh)
+		dec.stopCh = nil
 		dec.running = false
-		close(dec.decodingQueue)
 
-		dec.wg.Wait()
+		cmd := dec.command
+		dec.command = nil
+		dec.pipe = nil
 
-		if dec.command != nil {
-			err := dec.command.Process.Kill()
-			if err != nil {
-				panic(err)
-			}
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
 		}
 	}
 
-	dec.wg.Add(1)
+	return dec.readerDone
+}
+
+func (dec *VideoDecoder) StartFFmpeg(millis int64) {
+	// Serialize restart sequences without holding dec.mu while waiting for the
+	// previous reader to exit. This prevents two concurrent StartFFmpeg calls
+	// from spawning overlapping ffmpeg processes and prevents an old reader's
+	// defer from setting dec.finished after a new session starts.
+	dec.startMu.Lock()
+	defer dec.startMu.Unlock()
+
+	dec.mu.Lock()
+	if dec.disposed {
+		dec.mu.Unlock()
+		return
+	}
+	prevDone := dec.beginStopLocked()
+	dec.mu.Unlock()
+
+	waitReaderDone(prevDone, 0)
+
+	dec.mu.Lock()
+	defer dec.mu.Unlock()
+	if dec.disposed {
+		return
+	}
 
 	var args []string
 
@@ -107,18 +195,18 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 
 	args = append(args, "-")
 
-	var err error
-	dec.command, err = platform.PrepareFFMpeg("ffmpeg", args...)
+	cmd, err := prepareFFmpegCmd("ffmpeg", args...)
 	if err != nil {
 		log.Println(err)
+		panic(fmt.Sprintf("Failed to prepare ffmpeg decoder. Error: %s", err))
 	}
 
-	dec.pipe, err = dec.command.StdoutPipe()
+	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		panic(err)
 	}
 
-	err = dec.command.Start()
+	err = cmd.Start()
 	if err != nil {
 		if strings.Contains(err.Error(), "127") || strings.Contains(strings.ToLower(err.Error()), "0xc0000135") {
 			panic(fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err))
@@ -127,52 +215,118 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 		panic(fmt.Sprintf("Failed to start ffmpeg decoder. Error: %s", err))
 	}
 
-	dec.running = true
+	stopCh := make(chan struct{})
+	eofCh := make(chan struct{})
+	readerDone := make(chan struct{})
+	decodingQueue := make(chan Frame, BufferSize)
+	readyQueue := make(chan Frame, BufferSize)
 
-	dec.decodingQueue = make(chan Frame, BufferSize)
-	dec.readyQueue = make(chan Frame, BufferSize)
+	dec.command = cmd
+	dec.pipe = pipe
+	dec.stopCh = stopCh
+	dec.eofCh = eofCh
+	dec.readerDone = readerDone
+	dec.running = true
+	dec.decodingQueue = decodingQueue
+	dec.readyQueue = readyQueue
+	dec.finished.Store(false)
 
 	for range BufferSize {
-		dec.decodingQueue <- make([]byte, dec.Metadata.Width*dec.Metadata.Height*3)
+		decodingQueue <- make([]byte, dec.Metadata.Width*dec.Metadata.Height*3)
 	}
 
 	goroutines.RunOS(func() {
-		for dec.running {
-			frame, opened := <-dec.decodingQueue
-			if !opened {
-				break
+		defer func() {
+			dec.finished.Store(true)
+			close(eofCh)
+			_ = cmd.Wait()
+			close(readerDone)
+		}()
+
+		for {
+			var (
+				frame  Frame
+				opened bool
+			)
+			select {
+			case <-stopCh:
+				return
+			case frame, opened = <-decodingQueue:
+				if !opened {
+					return
+				}
 			}
 
 			var err1 error
 
 			if dec.format == pixconv.RGB {
-				_, err1 = io.ReadFull(dec.pipe, frame)
+				_, err1 = io.ReadFull(pipe, frame)
 			} else {
-				_, err1 = io.ReadFull(dec.pipe, readBuffer)
-
-				pixconv.Convert(readBuffer, dec.format, frame, pixconv.RGB, dec.Metadata.Width, dec.Metadata.Height)
+				_, err1 = io.ReadFull(pipe, readBuffer)
+				if err1 == nil {
+					pixconv.Convert(readBuffer, dec.format, frame, pixconv.RGB, dec.Metadata.Width, dec.Metadata.Height)
+				}
 			}
 
 			if err1 != nil {
-				dec.running = false
-				dec.finished = true
+				return
 			}
 
-			dec.readyQueue <- frame
+			select {
+			case <-stopCh:
+				return
+			case readyQueue <- frame:
+			}
 		}
-
-		dec.wg.Done()
 	})
 }
 
 func (dec *VideoDecoder) GetFrame() Frame {
-	return <-dec.readyQueue
+	dec.mu.Lock()
+	ready := dec.readyQueue
+	stopCh := dec.stopCh
+	eofCh := dec.eofCh
+	dec.mu.Unlock()
+
+	if ready == nil || stopCh == nil {
+		return nil
+	}
+
+	select {
+	case frame := <-ready:
+		return frame
+	case <-stopCh:
+		return nil
+	case <-eofCh:
+		select {
+		case frame := <-ready:
+			return frame
+		default:
+			return nil
+		}
+	}
 }
 
 func (dec *VideoDecoder) Free(frame Frame) {
-	dec.decodingQueue <- frame
+	if frame == nil {
+		return
+	}
+
+	dec.mu.Lock()
+	q := dec.decodingQueue
+	stopCh := dec.stopCh
+	dec.mu.Unlock()
+
+	if q == nil || stopCh == nil {
+		return
+	}
+
+	select {
+	case q <- frame:
+	case <-stopCh:
+	}
 }
 
 func (dec *VideoDecoder) HasFinished() bool {
-	return dec.finished
+	return dec.finished.Load()
 }

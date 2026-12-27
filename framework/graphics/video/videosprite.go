@@ -7,6 +7,7 @@ import (
 	"github.com/wieku/danser-go/framework/graphics/texture"
 	"github.com/wieku/danser-go/framework/math/vector"
 	"sync"
+	"time"
 )
 
 type Video struct {
@@ -77,6 +78,9 @@ func (video *Video) Update(time float64) {
 		video.lastTime += delta
 
 		frame := video.decoder.GetFrame()
+		if frame == nil {
+			return
+		}
 
 		video.mutex.Lock()
 		copy(video.data, frame)
@@ -99,4 +103,17 @@ func (video *Video) Draw(time float64, batch *batch.QuadBatch) {
 	video.mutex.Unlock()
 
 	video.Sprite.Draw(time, batch)
+}
+
+func (video *Video) Dispose() {
+	_ = video.DisposeWithTimeout(0)
+}
+
+// DisposeWithTimeout stops the decoder and reports whether its reader exited
+// within timeout (0 waits indefinitely).
+func (video *Video) DisposeWithTimeout(timeout time.Duration) bool {
+	if video != nil && video.decoder != nil {
+		return video.decoder.DisposeWithTimeout(timeout)
+	}
+	return true
 }

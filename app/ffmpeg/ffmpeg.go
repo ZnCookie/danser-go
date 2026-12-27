@@ -2,17 +2,455 @@ package ffmpeg
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wieku/danser-go/app/settings"
+	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/platform"
 )
 
-var output string
+var (
+	output string
+	procMu sync.Mutex
+	// combineFFmpegOutput runs the final mux; variable for unit test seams.
+	combineFFmpegOutput = combine
+	// prepareCombineFFMpeg prepares the final mux process; variable for tests.
+	prepareCombineFFMpeg = func(options ...string) (*exec.Cmd, error) {
+		return platform.PrepareFFMpeg("ffmpeg", options...)
+	}
+	// combineOutputDir resolves the recording output directory; variable for
+	// tests that run combine without initializing the application environment.
+	combineOutputDir = func() string {
+		return settings.Recording.GetOutputDir()
+	}
+
+	// ffmpegAborted is set by AbortFFmpeg and checked by startVideo/startAudio
+	// before they create pipes or spawn encoder processes. Protected by procMu.
+	ffmpegAborted bool
+
+	// ffmpegAbortEpoch is bumped by AbortFFmpeg. StartFFmpeg snapshots it before
+	// preCheck so an abort issued while preCheck is running is not cleared when
+	// the state is reset for the new recording. Protected by procMu.
+	ffmpegAbortEpoch uint64
+
+	// ffmpegAbortReason records why the current recording was aborted, so stop
+	// and mux logs can report the cause. The first non-empty reason wins.
+	// Protected by procMu.
+	ffmpegAbortReason string
+
+	// videoAbort and audioAbort release producer goroutines that are blocked on
+	// the frame/audio queues or pools when the corresponding writer exits early.
+	// They stay aborted until the next recording replaces them with fresh
+	// signals, so a late producer never sees a nil (non-aborting) signal.
+	// Protected by procMu.
+	videoAbort *abortSignal
+	audioAbort *abortSignal
+
+	// cmdCombine holds the final mux process while it is running. Protected by
+	// procMu.
+	cmdCombine *exec.Cmd
+
+	// videoCaptureRead/videoCaptureWrite hold the ffmpeg stdout pipe used by the
+	// video log scanner. Protected by procMu.
+	videoCaptureRead  *os.File
+	videoCaptureWrite *os.File
+
+	// Timeouts for stopping encoding writers and ffmpeg processes. Variables so
+	// tests can shorten them; production values are deliberately generous to let
+	// ffmpeg flush its output before being killed.
+	ffmpegStopWriterTimeout  = 10 * time.Second
+	ffmpegStopProcessTimeout = 30 * time.Second
+	ffmpegCleanupWaitTimeout = 5 * time.Second
+	ffmpegWriteTimeout       = 10 * time.Second
+	ffmpegCombineTimeout     = 5 * time.Minute
+	// ffmpegCombineTimeoutMax is the upper bound for the input-size-adjusted
+	// final mux timeout. ffmpegCombineBytesPerSecond is the conservative
+	// throughput used to grant extra time for large inputs.
+	ffmpegCombineTimeoutMax     = time.Hour
+	ffmpegCombineBytesPerSecond = int64(8 * 1024 * 1024)
+	combineTimeoutFor           = ffmpegCombineTimeoutFor
+
+	// ffmpegVideoErrorWaitTimeout bounds how long a failed video writer waits
+	// for the stdout/stderr log scanner before falling back to the pipe error.
+	ffmpegVideoErrorWaitTimeout = 2 * time.Second
+	// renameMuxOutput replaces the final output with the completed temporary
+	// mux file. Rename retries tolerate transient Windows file locks (for
+	// example antivirus scanners or an open media player).
+	renameMuxOutput        = os.Rename
+	ffmpegRenameAttempts   = 5
+	ffmpegRenameRetryDelay = 150 * time.Millisecond
+)
+
+// abortSignal is a close-once broadcast channel used to unblock producers.
+type abortSignal struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func newAbortSignal() *abortSignal {
+	return &abortSignal{ch: make(chan struct{})}
+}
+
+// Done returns a channel that is closed when the signal is aborted. A nil
+// signal returns a nil channel so it can never fire in a select.
+func (a *abortSignal) Done() <-chan struct{} {
+	if a == nil {
+		return nil
+	}
+	return a.ch
+}
+
+func (a *abortSignal) Abort() {
+	if a == nil {
+		return
+	}
+	a.once.Do(func() {
+		close(a.ch)
+	})
+}
+
+func (a *abortSignal) isAborted() bool {
+	if a == nil {
+		return false
+	}
+	select {
+	case <-a.ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// writeChunkSize bounds each pipe write so a slow-but-progressing encoder can
+// refresh the watchdog between chunks of a large frame.
+const writeChunkSize = 512 * 1024
+
+// writeWatchdog aborts the recording when a single pipe write stalls longer
+// than timeout. Writes are chunked, and each chunk refreshes the progress
+// generation, so a large frame that keeps making progress does not trip the
+// timeout. It runs alongside a writer goroutine instead of wrapping every write
+// in another goroutine, so a stalled ffmpeg that stops reading stdin cannot
+// block the producer forever.
+type writeWatchdog struct {
+	timeout   time.Duration
+	onTimeout func()
+
+	active     atomic.Bool
+	generation atomic.Uint64
+	stopOnce   sync.Once
+	stop       chan struct{}
+	done       chan struct{}
+}
+
+func newWriteWatchdog(timeout time.Duration, onTimeout func()) *writeWatchdog {
+	w := &writeWatchdog{
+		timeout:   timeout,
+		onTimeout: onTimeout,
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+
+	if timeout <= 0 {
+		close(w.done)
+		return w
+	}
+
+	go w.run()
+	return w
+}
+
+func (w *writeWatchdog) write(dst io.Writer, p []byte) (int, error) {
+	watch := w != nil && w.timeout > 0
+	if watch {
+		w.active.Store(true)
+		defer w.active.Store(false)
+	}
+
+	written := 0
+	for written < len(p) {
+		end := written + writeChunkSize
+		if end > len(p) {
+			end = len(p)
+		}
+
+		n, err := dst.Write(p[written:end])
+		written += n
+		if watch && n > 0 {
+			w.generation.Add(1)
+		}
+		if err != nil {
+			return written, err
+		}
+		if n == 0 {
+			return written, io.ErrShortWrite
+		}
+	}
+
+	return written, nil
+}
+
+func (w *writeWatchdog) run() {
+	defer close(w.done)
+
+	interval := w.timeout / 4
+	if interval < time.Millisecond {
+		interval = time.Millisecond
+	}
+	if interval > time.Second {
+		interval = time.Second
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var seenGeneration uint64
+	var stalledSince time.Time
+
+	for {
+		select {
+		case <-w.stop:
+			return
+		case <-ticker.C:
+			if !w.active.Load() {
+				stalledSince = time.Time{}
+				continue
+			}
+
+			generation := w.generation.Load()
+			if stalledSince.IsZero() || generation != seenGeneration {
+				seenGeneration = generation
+				stalledSince = time.Now()
+				continue
+			}
+
+			if time.Since(stalledSince) >= w.timeout {
+				if w.onTimeout != nil {
+					w.onTimeout()
+				}
+				return
+			}
+		}
+	}
+}
+
+func (w *writeWatchdog) stopWatchdog() {
+	if w == nil || w.timeout <= 0 {
+		return
+	}
+
+	w.stopOnce.Do(func() {
+		close(w.stop)
+	})
+	<-w.done
+}
+
+func currentVideoAbort() *abortSignal {
+	procMu.Lock()
+	defer procMu.Unlock()
+	return videoAbort
+}
+
+func currentAudioAbort() *abortSignal {
+	procMu.Lock()
+	defer procMu.Unlock()
+	return audioAbort
+}
+
+func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// waitProcessWithTimeout waits for cmd, killing it if the timeout elapses.
+// It returns timedOut=true when the process had to be killed, and always
+// attempts to reap the process via Wait.
+func waitProcessWithTimeout(cmd *exec.Cmd, timeout time.Duration) (timedOut bool, err error) {
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	select {
+	case err = <-done:
+		return false, err
+	case <-time.After(timeout):
+		timedOut = true
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case err = <-done:
+			return true, err
+		case <-time.After(timeout):
+			return true, fmt.Errorf("timed out waiting for ffmpeg process to exit after kill")
+		}
+	}
+}
+
+// isFFmpegAbortedLocked reports whether the current recording has been aborted.
+// The caller must hold procMu.
+func isFFmpegAbortedLocked() bool {
+	return ffmpegAborted
+}
+
+// isFFmpegAborted reports whether the current recording has been aborted.
+func isFFmpegAborted() bool {
+	procMu.Lock()
+	defer procMu.Unlock()
+
+	return isFFmpegAbortedLocked()
+}
+
+// currentFFmpegAbortReason returns the recorded abort cause, if any.
+func currentFFmpegAbortReason() string {
+	procMu.Lock()
+	defer procMu.Unlock()
+
+	return ffmpegAbortReason
+}
+
+// resetFFmpegAbortStateLocked clears the abort flag for a new recording. The
+// caller must hold procMu.
+func resetFFmpegAbortStateLocked() {
+	ffmpegAborted = false
+	ffmpegAbortReason = ""
+}
+
+// resetFFmpegAbortState clears the abort flag for a new recording.
+func resetFFmpegAbortState() {
+	procMu.Lock()
+	defer procMu.Unlock()
+
+	resetFFmpegAbortStateLocked()
+}
+
+// detachVideoLocked removes the video process and pipe handles from the package
+// globals so they can be closed/killed after releasing procMu. The caller must
+// hold procMu.
+func detachVideoLocked() (io.WriteCloser, *exec.Cmd) {
+	vp, vc := videoPipe, cmdVideo
+	videoPipe, cmdVideo = nil, nil
+	return vp, vc
+}
+
+// detachAudioLocked removes the audio process and pipe handles from the package
+// globals so they can be closed/killed after releasing procMu. The caller must
+// hold procMu.
+func detachAudioLocked() (io.WriteCloser, *exec.Cmd) {
+	ap, ac := audioPipe, cmdAudio
+	audioPipe, cmdAudio = nil, nil
+	return ap, ac
+}
+
+// cleanupFFmpegStart closes a pipe and terminates an encoder process that has
+// already been detached from the package globals. It must be called without
+// procMu held.
+func cleanupFFmpegStart(pipe io.WriteCloser, cmd *exec.Cmd) {
+	if pipe != nil {
+		_ = pipe.Close()
+	}
+
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+
+		// Reap the killed child so it does not stay around as a zombie.
+		done := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(ffmpegCleanupWaitTimeout):
+			log.Println("Timed out waiting for killed ffmpeg process to be reaped.")
+		}
+	}
+}
+
+// detachVideoCaptureFilesLocked removes the video stdout capture files from the
+// package globals so they can be closed after releasing procMu. The caller must
+// hold procMu.
+func detachVideoCaptureFilesLocked() (rFile, oFile *os.File) {
+	rFile, oFile = videoCaptureRead, videoCaptureWrite
+	videoCaptureRead, videoCaptureWrite = nil, nil
+	return rFile, oFile
+}
+
+func closeVideoCaptureFiles() {
+	procMu.Lock()
+	rFile, oFile := detachVideoCaptureFilesLocked()
+	procMu.Unlock()
+
+	if rFile != nil {
+		_ = rFile.Close()
+	}
+	if oFile != nil {
+		_ = oFile.Close()
+	}
+}
+
+// prepareInputPipeLocked checks whether the current recording has been aborted
+// and prepares the encoder input pipe. The caller must hold procMu.
+//
+// On non-Windows it creates a named pipe inside tempDir and publishes it to
+// dst. On Windows the stdin pipe is only available after PrepareFFMpeg, so only
+// the abort check happens here and attachInputPipeLocked connects it later.
+//
+// It returns the input name for ffmpeg and whether the start was aborted.
+func prepareInputPipeLocked(tempDir string, dst *io.WriteCloser) (inputName string, aborted bool, err error) {
+	if isFFmpegAbortedLocked() {
+		return "", true, nil
+	}
+
+	inputName = "-"
+
+	if runtime.GOOS != "windows" {
+		pipe, err := files.NewNamedPipe(tempDir, "")
+		if err != nil {
+			return "", false, err
+		}
+
+		*dst = pipe
+		inputName = pipe.Path()
+	}
+
+	return inputName, false, nil
+}
+
+// attachInputPipeLocked connects the child process stdin pipe to dst on
+// Windows. On non-Windows the named pipe created earlier is used. The caller
+// must hold procMu.
+func attachInputPipeLocked(cmd *exec.Cmd, dst *io.WriteCloser) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+
+	pipe, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+
+	*dst = pipe
+	return nil
+}
 
 // check used encoders exist
 func preCheck() {
@@ -68,6 +506,10 @@ func preCheck() {
 }
 
 func StartFFmpeg(fps, _w, _h int, audioFPS float64, _output string) {
+	procMu.Lock()
+	abortEpoch := ffmpegAbortEpoch
+	procMu.Unlock()
+
 	preCheck()
 
 	if strings.TrimSpace(_output) == "" {
@@ -85,7 +527,21 @@ func StartFFmpeg(fps, _w, _h int, audioFPS float64, _output string) {
 		panic(err)
 	}
 
+	// Clear the abort state left by a previous recording. Keep an abort that
+	// was issued while preCheck was running: it must stop this start as well.
+	procMu.Lock()
+	if ffmpegAbortEpoch == abortEpoch {
+		resetFFmpegAbortStateLocked()
+	}
+	procMu.Unlock()
+
 	startVideo(fps, _w, _h)
+
+	if isFFmpegAborted() {
+		log.Println("FFmpeg start aborted after video initialization.")
+		return
+	}
+
 	startAudio(audioFPS)
 }
 
@@ -95,16 +551,167 @@ func StopFFmpeg() {
 	stopVideo()
 	stopAudio()
 
+	if isFFmpegAborted() {
+		logSkippedFFmpegMux()
+		// stopVideo/stopAudio above have already stopped the writers and encoder
+		// processes, so intermediate files can be removed safely.
+		cleanup()
+		return
+	}
+
 	log.Println("Ffmpeg finished.")
 
-	combine()
+	combineFFmpegOutput()
+}
+
+func logSkippedFFmpegMux() {
+	if reason := currentFFmpegAbortReason(); reason != "" {
+		log.Printf("Skipping FFmpeg mux: recording was aborted: %s", reason)
+		return
+	}
+	log.Println("Skipping FFmpeg mux: recording was aborted.")
+}
+
+// markFFmpegAbortedLocked marks the current recording aborted and records the
+// first non-empty reason. It reports whether the reason was newly recorded. The
+// caller must hold procMu.
+func markFFmpegAbortedLocked(reason string) bool {
+	ffmpegAborted = true
+	if reason != "" && ffmpegAbortReason == "" {
+		ffmpegAbortReason = reason
+		return true
+	}
+	return false
+}
+
+// AbortFFmpeg terminates any running video/audio ffmpeg processes and the final
+// mux process without waiting on writer WaitGroups or muxing incomplete output.
+// Used on crash, early shutdown, or a stalled pipe write to avoid deadlocking
+// when a writer goroutine cannot make progress.
+func AbortFFmpeg() {
+	abortFFmpeg("")
+}
+
+// abortFFmpeg implements AbortFFmpeg and optionally records the abort cause.
+// The reason is only recorded the first time and is cleared for a new recording
+// by resetFFmpegAbortStateLocked.
+func abortFFmpeg(reason string) {
+	procMu.Lock()
+	ffmpegAbortEpoch++
+	reasonRecorded := markFFmpegAbortedLocked(reason)
+	videoAbort.Abort()
+	audioAbort.Abort()
+	vp, vc := detachVideoLocked()
+	ap, ac := detachAudioLocked()
+	cc := cmdCombine
+	cmdCombine = nil
+	_, oFile := detachVideoCaptureFilesLocked()
+	frameReadQueue = nil
+	procMu.Unlock()
+
+	if reasonRecorded {
+		log.Printf("FFmpeg recording aborted: %s", reason)
+	}
+
+	cleanupFFmpegStart(vp, vc)
+	cleanupFFmpegStart(ap, ac)
+	if cc != nil && cc.Process != nil {
+		_ = cc.Process.Kill()
+	}
+	// Close only the write end here: once the encoder is killed and oFile is
+	// closed, the log scanner drains buffered ffmpeg error lines to EOF and
+	// closes rFile in its own defer. Closing rFile immediately would discard
+	// unread error lines that runVideoWriter is about to wait for.
+	if oFile != nil {
+		_ = oFile.Close()
+	}
+}
+
+const maxCombineInputSize = int64(^uint64(0) >> 1)
+
+// combineInputSize returns the total size of the existing files at paths.
+// Missing or unreadable paths contribute zero.
+func combineInputSize(paths ...string) int64 {
+	var total int64
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() || info.Size() <= 0 {
+			continue
+		}
+
+		size := info.Size()
+		if size > maxCombineInputSize-total {
+			return maxCombineInputSize
+		}
+		total += size
+	}
+	return total
+}
+
+// ffmpegCombineTimeoutFor converts the combined input size into a final mux
+// timeout bounded by ffmpegCombineTimeout and ffmpegCombineTimeoutMax. Extra
+// time is granted at ffmpegCombineBytesPerSecond to account for slow storage and
+// +faststart rewriting large outputs.
+func ffmpegCombineTimeoutFor(inputBytes int64) time.Duration {
+	base := ffmpegCombineTimeout
+	maxTimeout := ffmpegCombineTimeoutMax
+	if maxTimeout < base {
+		maxTimeout = base
+	}
+	if inputBytes <= 0 || ffmpegCombineBytesPerSecond <= 0 {
+		return base
+	}
+
+	extraSeconds := inputBytes / ffmpegCombineBytesPerSecond
+	maxExtraSeconds := int64(maxTimeout-base) / int64(time.Second)
+	if extraSeconds >= maxExtraSeconds {
+		return maxTimeout
+	}
+
+	timeout := base + time.Duration(extraSeconds)*time.Second
+	if timeout > maxTimeout {
+		return maxTimeout
+	}
+	return timeout
+}
+
+// newCombineTempOutput returns a unique same-directory path for the final mux.
+// The path keeps the container extension so ffmpeg selects the same muxer, but
+// is never the final output path itself: failed or timed-out muxes can keep this
+// file for recovery and never overwrite or remove an existing final output.
+func newCombineTempOutput(finalOutputPath string) (string, error) {
+	dir := filepath.Dir(finalOutputPath)
+	containerExt := filepath.Ext(finalOutputPath)
+	base := strings.TrimSuffix(filepath.Base(finalOutputPath), containerExt)
+
+	file, err := os.CreateTemp(dir, base+".part-*"+containerExt)
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return path, err
+	}
+	// Let ffmpeg create the file with its normal permissions instead of the
+	// 0600 mode os.CreateTemp uses. The random suffix still keeps the name
+	// unique within this recording.
+	if err := os.Remove(path); err != nil {
+		return path, err
+	}
+	return path, nil
 }
 
 func combine() {
+	outputDir := combineOutputDir()
+	tempDir := filepath.Join(outputDir, output+"_temp")
+	videoPath := filepath.Join(tempDir, "video."+settings.Recording.Container)
+	audioPath := filepath.Join(tempDir, "audio."+settings.Recording.Container)
 	options := []string{
 		"-y",
-		"-i", filepath.Join(settings.Recording.GetOutputDir(), output+"_temp", "video."+settings.Recording.Container),
-		"-i", filepath.Join(settings.Recording.GetOutputDir(), output+"_temp", "audio."+settings.Recording.Container),
+		"-i", videoPath,
+		"-i", audioPath,
 		"-c:v", "copy",
 		"-c:a", "copy", "-strict", "-2",
 	}
@@ -113,16 +720,25 @@ func combine() {
 		options = append(options, "-movflags", "+faststart")
 	}
 
-	finalOutputPath := filepath.Join(settings.Recording.GetOutputDir(), output+"."+settings.Recording.Container)
+	finalOutputPath := filepath.Join(outputDir, output+"."+settings.Recording.Container)
 
-	options = append(options, finalOutputPath)
+	muxOutputPath, err := newCombineTempOutput(finalOutputPath)
+	if err != nil {
+		removeMuxPart(muxOutputPath)
+		panic(fmt.Sprintf("failed to create a temporary mux output path (intermediate files kept in %s): %s", tempDir, err))
+	}
+
+	options = append(options, muxOutputPath)
+
+	muxTimeout := combineTimeoutFor(combineInputSize(videoPath, audioPath))
 
 	log.Println("Starting composing audio and video into one file...")
 	log.Println("Running ffmpeg with options:", options)
 
-	cmd2, err := platform.PrepareFFMpeg("ffmpeg", options...)
+	cmd2, err := prepareCombineFFMpeg(options...)
 	if err != nil {
-		panic(err)
+		removeMuxPart(muxOutputPath)
+		panic(fmt.Sprintf("failed to prepare ffmpeg for muxing (intermediate files kept in %s): %s", tempDir, err))
 	}
 
 	if settings.Recording.ShowFFmpegLogs {
@@ -130,24 +746,124 @@ func combine() {
 		cmd2.Stderr = os.Stderr
 	}
 
-	if err := cmd2.Start(); err != nil {
-		log.Println("Failed to start ffmpeg:", err)
-	} else {
-		if err = cmd2.Wait(); err != nil {
-			panic(fmt.Sprintf("ffmpeg finished abruptly! Please check if you have enough storage. Error: %s", err))
-		} else {
-			log.Println("Finished!")
-			log.Println("Video is available at:", finalOutputPath)
-		}
+	procMu.Lock()
+	if ffmpegAborted {
+		procMu.Unlock()
+		logSkippedFFmpegMux()
+		cleanupAbortedMux(muxOutputPath)
+		return
 	}
 
+	err = cmd2.Start()
+	if err != nil {
+		aborted := ffmpegAborted
+		procMu.Unlock()
+		if aborted {
+			logSkippedFFmpegMux()
+			cleanupAbortedMux(muxOutputPath)
+			return
+		}
+		log.Println("Failed to start ffmpeg:", err)
+		removeMuxPart(muxOutputPath)
+		panic(fmt.Sprintf("failed to start ffmpeg for muxing (intermediate files kept in %s): %s", tempDir, err))
+	}
+
+	abortEpoch := ffmpegAbortEpoch
+	cmdCombine = cmd2
+	procMu.Unlock()
+
+	timedOut, waitErr := waitProcessWithTimeout(cmd2, muxTimeout)
+
+	procMu.Lock()
+	if cmdCombine == cmd2 {
+		cmdCombine = nil
+	}
+	aborted := ffmpegAborted || ffmpegAbortEpoch != abortEpoch
+	procMu.Unlock()
+
+	if timedOut {
+		if aborted {
+			log.Println("FFmpeg mux timed out during an aborted recording.")
+			cleanupAbortedMux(muxOutputPath)
+			return
+		}
+		log.Printf("FFmpeg mux did not finish within %s; killed it.", muxTimeout)
+		panic(fmt.Sprintf("FFmpeg mux did not finish within %s and was killed (partial mux output kept at %s and intermediate files in %s)", muxTimeout, muxOutputPath, tempDir))
+	}
+	if waitErr != nil {
+		if aborted {
+			if reason := currentFFmpegAbortReason(); reason != "" {
+				log.Printf("FFmpeg mux was aborted: %s", reason)
+			} else {
+				log.Println("FFmpeg mux was aborted.")
+			}
+			cleanupAbortedMux(muxOutputPath)
+			return
+		}
+		panic(fmt.Sprintf("ffmpeg finished abruptly! Please check if you have enough storage. Partial mux output kept at %s and intermediate files in %s. Error: %s", muxOutputPath, tempDir, waitErr))
+	}
+	if aborted {
+		// ffmpeg exited successfully, so the output is complete. A late abort
+		// (for example during shutdown) must not discard a finished recording.
+		log.Printf("FFmpeg mux was aborted after ffmpeg exited successfully; keeping completed output: %s", finalOutputPath)
+	}
+
+	if err := renameMuxFile(muxOutputPath, finalOutputPath); err != nil {
+		// The mux itself succeeded: keep the completed .part file as well as the
+		// intermediate streams so a locked target cannot destroy the recording.
+		panic(fmt.Sprintf("failed to move composed output into place (completed mux output kept at %s and intermediate files in %s): %s", muxOutputPath, tempDir, err))
+	}
+
+	log.Println("Finished!")
+	log.Println("Video is available at:", finalOutputPath)
 	cleanup()
 }
 
 func cleanup() {
 	log.Println("Cleaning up intermediate files...")
 
-	_ = os.RemoveAll(filepath.Join(settings.Recording.GetOutputDir(), output+"_temp"))
+	if output != "" {
+		_ = os.RemoveAll(filepath.Join(combineOutputDir(), output+"_temp"))
+	}
 
 	log.Println("Finished.")
+}
+
+// renameMuxFile moves a completed mux output into place, retrying transient
+// rename failures (common on Windows when the destination is briefly locked).
+func renameMuxFile(from, to string) error {
+	attempts := ffmpegRenameAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	var err error
+	for i := 0; i < attempts; i++ {
+		if i > 0 && ffmpegRenameRetryDelay > 0 {
+			time.Sleep(ffmpegRenameRetryDelay)
+		}
+		if err = renameMuxOutput(from, to); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// removeMuxPart removes only the temporary mux output file, never the
+// intermediate streams or an existing final output.
+func removeMuxPart(tempOutputPath string) {
+	if tempOutputPath == "" {
+		return
+	}
+	if err := os.Remove(tempOutputPath); err != nil && !os.IsNotExist(err) {
+		log.Println("Failed to remove temporary mux output file:", err)
+	}
+}
+
+// cleanupAbortedMux removes temporary mux output and intermediate files for a
+// confirmed cancelled recording. Callers must only call this after the mux and
+// encoder processes and writers have stopped. It never touches finalOutputPath.
+func cleanupAbortedMux(tempOutputPath string) {
+	cleanup()
+	removeMuxPart(tempOutputPath)
 }
