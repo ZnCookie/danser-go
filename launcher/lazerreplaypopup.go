@@ -18,6 +18,7 @@ type lazerReplayPopup struct {
 
 	entries    []lazerReplayEntry
 	filtered   []lazerReplayEntry
+	rowIDs     []string
 	loading    bool
 	loadErr    error
 	loadSeq    uint64
@@ -63,8 +64,33 @@ func (p *lazerReplayPopup) cancelLoads() {
 	}
 }
 
+func buildLazerReplayRowIDs(entries []lazerReplayEntry) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	rowIDs := make([]string, len(entries))
+	usedIDs := make(map[string]bool, len(entries))
+	for idx := range entries {
+		base := ""
+		if entries[idx].Score.ID != "" {
+			base = sanitizeImGuiID(entries[idx].Score.ID)
+		}
+		if base == "" {
+			base = "idx" + strconv.Itoa(idx)
+		}
+		id := base
+		for n := 1; usedIDs[id]; n++ {
+			id = base + "_" + strconv.Itoa(n)
+		}
+		usedIDs[id] = true
+		rowIDs[idx] = id
+	}
+	return rowIDs
+}
+
 func (p *lazerReplayPopup) refreshFiltered() {
 	p.filtered = filterAndSortLazerReplayEntries(p.entries, p.searchStr, launcherConfig.SortLazerReplaysBy, launcherConfig.SortLazerReplaysAscending)
+	p.rowIDs = buildLazerReplayRowIDs(p.filtered)
 }
 
 // load starts an asynchronous read of the local Lazer scores and displays the
@@ -72,6 +98,7 @@ func (p *lazerReplayPopup) refreshFiltered() {
 func (p *lazerReplayPopup) load(realmPath string) {
 	p.entries = nil
 	p.filtered = nil
+	p.rowIDs = nil
 	p.loadErr = nil
 	p.selectErr = nil
 	p.selecting = false
@@ -334,22 +361,8 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 		clipper := imgui.NewListClipper()
 		defer clipper.Destroy()
 
-		rowIDs := make([]string, len(p.filtered))
-		usedIDs := make(map[string]bool, len(p.filtered))
-		for idx := range p.filtered {
-			base := ""
-			if p.filtered[idx].Score.ID != "" {
-				base = sanitizeImGuiID(p.filtered[idx].Score.ID)
-			}
-			if base == "" {
-				base = "idx" + strconv.Itoa(idx)
-			}
-			id := base
-			for n := 1; usedIDs[id]; n++ {
-				id = base + "_" + strconv.Itoa(n)
-			}
-			usedIDs[id] = true
-			rowIDs[idx] = id
+		if len(p.rowIDs) != len(p.filtered) {
+			p.rowIDs = buildLazerReplayRowIDs(p.filtered)
 		}
 
 		clipper.Begin(int32(len(p.filtered)))
@@ -369,7 +382,7 @@ func (p *lazerReplayPopup) drawLazerReplayPopup() {
 				if label == "" {
 					label = "-"
 				}
-				if imgui.SelectableBoolV(label+"##lazerreplay"+rowIDs[i], false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
+				if imgui.SelectableBoolV(label+"##lazerreplay"+p.rowIDs[i], false, imgui.SelectableFlagsSpanAllColumns, vzero()) {
 					p.selectEntry(*e)
 				}
 				hovered := imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled)
