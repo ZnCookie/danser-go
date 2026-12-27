@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zyko0/go-sdl3/sdl"
@@ -58,7 +60,105 @@ const (
 	shorthand      = " (shorthand)"
 )
 
-var player states.State
+var (
+	playerMu          sync.Mutex
+	player            states.State
+	playerDisposeDone chan struct{}
+	playerDisposeOK   atomic.Bool
+	appClosing        atomic.Bool
+	closeHandlerMu    sync.Mutex
+	activeLoopMu      sync.Mutex
+	activeLoopDone    chan struct{}
+)
+
+func setPlayer(p states.State) {
+	playerMu.Lock()
+	player = p
+	playerMu.Unlock()
+}
+
+func getPlayer() states.State {
+	playerMu.Lock()
+	p := player
+	playerMu.Unlock()
+	return p
+}
+
+func takePlayerForDispose() (states.State, chan struct{}) {
+	playerMu.Lock()
+	p := player
+	player = nil
+	var done chan struct{}
+	if p != nil {
+		done = make(chan struct{})
+		playerDisposeDone = done
+		playerDisposeOK.Store(false)
+	} else {
+		done = playerDisposeDone
+	}
+	playerMu.Unlock()
+	return p, done
+}
+
+func finishPlayerDispose(done chan struct{}) {
+	if done == nil {
+		return
+	}
+	// Keep playerDisposeDone pointing at the closed channel so later callers
+	// (including closeHandler after normal-loop disposal) can still read the
+	// recorded playerDisposeOK result instead of treating done == nil as success.
+	playerMu.Lock()
+	select {
+	case <-done:
+	default:
+		close(done)
+	}
+	playerMu.Unlock()
+}
+
+func trackActiveLoop() func() {
+	loopDone := make(chan struct{})
+	activeLoopMu.Lock()
+	activeLoopDone = loopDone
+	activeLoopMu.Unlock()
+	return func() {
+		activeLoopMu.Lock()
+		if activeLoopDone == loopDone {
+			activeLoopDone = nil
+		}
+		activeLoopMu.Unlock()
+		close(loopDone)
+	}
+}
+
+// shouldApplyMods2 distinguishes an explicit -mods2 override (including "[]"
+// which clears mods) from replay ScoreInfo.Mods that was absent/all-nil.
+func shouldApplyMods2(mods2Provided bool, modsNew []rplpa.ModInfo) bool {
+	return mods2Provided || len(modsNew) > 0
+}
+
+func shouldReleaseRuntimeResources(loopStopped, stateStopped bool) bool {
+	return loopStopped && stateStopped
+}
+
+func waitPlayerDispose(timeout time.Duration) bool {
+	playerMu.Lock()
+	done := playerDisposeDone
+	playerMu.Unlock()
+	if done == nil {
+		return true
+	}
+	if timeout <= 0 {
+		<-done
+		return playerDisposeOK.Load()
+	}
+	select {
+	case <-done:
+		return playerDisposeOK.Load()
+	case <-time.After(timeout):
+		return false
+	}
+}
 
 var scheduleScreenshot = false
 
@@ -78,6 +178,34 @@ var screenshotTime float64
 var preciseProgress bool
 
 var monitorHz int
+
+type fullscreenSizeCache struct {
+	mu     sync.RWMutex
+	width  int64
+	height int64
+}
+
+func (c *fullscreenSizeCache) Set(w, h int64) {
+	c.mu.Lock()
+	c.width = w
+	c.height = h
+	c.mu.Unlock()
+}
+
+func (c *fullscreenSizeCache) Apply(cfg *settings.Config, record bool) {
+	if cfg == nil || cfg.Graphics == nil || !cfg.Graphics.Fullscreen || record {
+		return
+	}
+
+	c.mu.RLock()
+	w, h := c.width, c.height
+	c.mu.RUnlock()
+
+	if w > 0 && h > 0 {
+		cfg.Graphics.Width = w
+		cfg.Graphics.Height = h
+	}
+}
 
 func run() {
 	defer func() {
@@ -198,6 +326,7 @@ func run() {
 
 		modsParsed := difficulty2.ParseMods(*mods)
 		var modsNew []rplpa.ModInfo = nil
+		mods2Provided := false
 
 		if *replay != "" {
 			bytes, err := ioutil.ReadFile(*replay)
@@ -223,17 +352,13 @@ func run() {
 			modsParsed = difficulty2.Modifier(rp.Mods)
 
 			if rp.ScoreInfo != nil && rp.ScoreInfo.Mods != nil && len(rp.ScoreInfo.Mods) > 0 {
-				modsNew = make([]rplpa.ModInfo, 0, len(rp.ScoreInfo.Mods))
-
-				for _, mod := range rp.ScoreInfo.Mods {
-					modsNew = append(modsNew, *mod)
-				}
+				modsNew = difficulty2.NonNilModInfos(rp.ScoreInfo.Mods)
 			}
 
 			if rp.OsuVersion >= 30000000 { // Lazer is 1000 years in the future
 				modsParsed |= difficulty2.Lazer
 
-				if modsNew != nil {
+				if len(modsNew) > 0 {
 					modsNew = append(modsNew, rplpa.ModInfo{Acronym: "LZ"})
 				}
 			}
@@ -249,10 +374,11 @@ func run() {
 				panic(fmt.Sprintf("Failed to parse replay list: %s", err))
 			}
 
+			mods2Provided = true
 			modsNew = mods2I
 		}
 
-		if modsNew != nil {
+		if shouldApplyMods2(mods2Provided, modsNew) {
 			tempDiff := difficulty2.NewDifficulty(1, 1, 1, 1)
 			tempDiff.SetMods2(modsNew)
 			modsParsed = tempDiff.Mods
@@ -287,7 +413,7 @@ func run() {
 			panic(fmt.Sprintf("flag -settings: name \"%s\" is forbidden", *settingsVersion))
 		}
 
-		newSettings := settings.LoadSettings(*settingsVersion)
+		newSettings := settings.LoadSettingsNoWatch(*settingsVersion)
 
 		if !newSettings {
 			settings.JsonPatch = *sPatch
@@ -300,7 +426,7 @@ func run() {
 			closeAfterSettingsLoad = true
 		}
 
-		player = nil
+		setPlayer(nil)
 		var beatMap *beatmap.BeatMap = nil
 
 		if !closeAfterSettingsLoad {
@@ -385,7 +511,8 @@ func run() {
 		monitorHz = int(vm.RefreshRate)
 
 		if newSettings {
-			settings.Graphics.SetDefaults(int64(vm.W), int64(vm.H))
+			logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
+			settings.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
 			settings.Save()
 
 			settings.JsonPatch = *sPatch
@@ -456,6 +583,37 @@ func run() {
 				Hidden:         settings.RECORD,
 				Fullscreen:     settings.Graphics.Fullscreen,
 			})
+
+		if settings.Graphics.Fullscreen && !settings.RECORD {
+			var fsCache fullscreenSizeCache
+
+			if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
+				fsW, fsH := int64(w), int64(h)
+				fsCache.Set(fsW, fsH)
+				settings.UpdateFullscreenSize(fsW, fsH)
+			}
+
+			settings.AddPreReloadListener(func(cfg *settings.Config) {
+				fsCache.Apply(cfg, settings.RECORD)
+			})
+
+			settings.AddReloadListener(func() {
+				goroutines.CallNonBlockMain(func() {
+					if settings.RECORD {
+						return
+					}
+					if w, h, ok := gcontext.GetFullscreenModeSize(); ok {
+						fsW, fsH := int64(w), int64(h)
+						fsCache.Set(fsW, fsH)
+						settings.UpdateFullscreenSize(fsW, fsH)
+					}
+				})
+			})
+		}
+
+		if !settings.RECORD {
+			settings.StartWatcher()
+		}
 
 		log.Println("Window created!")
 
@@ -571,7 +729,7 @@ func run() {
 			}
 		}
 
-		if modsNew != nil {
+		if shouldApplyMods2(mods2Provided, modsNew) {
 			beatMap.Diff.SetMods2(modsNew)
 		} else {
 			beatMap.Diff.SetMods(modsParsed)
@@ -580,7 +738,7 @@ func run() {
 		beatmap.ParseTimingPointsAndPauses(beatMap)
 		beatmap.ParseObjects(beatMap, false, true)
 		beatMap.LoadCustomSamples()
-		player = states.NewPlayer(beatMap)
+		setPlayer(states.NewPlayer(beatMap))
 
 		if !settings.RECORD {
 			gcontext.Restore()
@@ -600,6 +758,8 @@ func run() {
 }
 
 func mainLoopRecord() {
+	defer trackActiveLoop()()
+
 	count := int64(0)
 
 	fps := float64(settings.Recording.FPS)
@@ -627,7 +787,7 @@ func mainLoopRecord() {
 	deltaSumF := fpsDelta
 	deltaSumA := 0.0
 
-	p, _ := player.(*states.Player)
+	p, _ := getPlayer().(*states.Player)
 
 	lastCount := int64(0)
 	lastRealTime := qpc.GetMilliTimeF()
@@ -638,7 +798,7 @@ func mainLoopRecord() {
 		lastProgress = -1
 	}
 
-	for !p.Update(updateDelta) {
+	for !appClosing.Load() && !p.Update(updateDelta) {
 		deltaSumA += updateDelta
 		for deltaSumA >= audioDelta {
 			ffmpeg.PushAudio()
@@ -651,6 +811,7 @@ func mainLoopRecord() {
 			goroutines.CallMain(func() {
 				fbo.Bind()
 
+				viewport.ClearStack()
 				ffmpeg.PreFrame()
 
 				viewport.Push(int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight()))
@@ -690,12 +851,38 @@ func mainLoopRecord() {
 		}
 	}
 
-	goroutines.CallMain(func() {
-		ffmpeg.StopFFmpeg()
-	})
+	if appClosing.Load() {
+		ffmpeg.AbortFFmpeg()
+	} else {
+		goroutines.CallMain(func() {
+			ffmpeg.StopFFmpeg()
+		})
+	}
+
+	if p, done := takePlayerForDispose(); p != nil {
+		defer finishPlayerDispose(done)
+		playerDisposeOK.Store(disposeState(p))
+	}
+}
+
+func disposeState(p states.State) bool {
+	if p == nil {
+		return true
+	}
+	if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) bool }); ok {
+		return dt.DisposeWithTimeout(2 * time.Second)
+	}
+	if dt, ok := p.(interface{ DisposeWithTimeout(time.Duration) }); ok {
+		dt.DisposeWithTimeout(2 * time.Second)
+		return true
+	}
+	p.Dispose()
+	return true
 }
 
 func mainLoopSS() {
+	defer trackActiveLoop()()
+
 	w, h := int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight())
 
 	var fbo *buffer.Framebuffer
@@ -704,14 +891,15 @@ func mainLoopSS() {
 		fbo = buffer.NewFrameMultisampleScreen(w, h, false, 0)
 	})
 
-	p, _ := player.(*states.Player)
+	p, _ := getPlayer().(*states.Player)
 
-	for !p.Update(1) {
+	for !appClosing.Load() && !p.Update(1) {
 		if p.GetTime() >= screenshotTime*1000 {
 			log.Println("Scheduling screenshot")
 			goroutines.CallMain(func() {
 				fbo.Bind()
 
+				viewport.ClearStack()
 				viewport.Push(int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight()))
 				pushFrame()
 				viewport.Pop()
@@ -724,9 +912,16 @@ func mainLoopSS() {
 			break
 		}
 	}
+
+	if p, done := takePlayerForDispose(); p != nil {
+		defer finishPlayerDispose(done)
+		playerDisposeOK.Store(disposeState(p))
+	}
 }
 
 func mainLoopNormal() {
+	defer trackActiveLoop()()
+
 	goroutines.CallMain(func() {
 		gcontext.RegisterListener(func(event gcontext.KeyEvent) {
 			if event.Action == gcontext.Press {
@@ -758,9 +953,35 @@ func mainLoopNormal() {
 		})
 	})
 
+	var disposeStarted atomic.Bool
+	var playerDisposed atomic.Bool
+
 	goroutines.RunMainLoop(func() bool {
-		return !gcontext.ShouldClose()
+		return !playerDisposed.Load()
 	}, func() {
+		if gcontext.ShouldClose() || appClosing.Load() {
+			if disposeStarted.CompareAndSwap(false, true) {
+				p, done := takePlayerForDispose()
+				goroutines.Run(func() {
+					if p != nil {
+						ok := disposeState(p)
+						playerDisposeOK.Store(ok)
+						finishPlayerDispose(done)
+					} else if done != nil {
+						select {
+						case <-done:
+						case <-time.After(2 * time.Second):
+						}
+					}
+					playerDisposed.Store(true)
+				})
+			}
+			// Keep RunMain draining callQueue while Player's OS thread exits
+			// (avoids AB-BA deadlock when PlayerController.setRawStatus calls CallMain).
+			time.Sleep(time.Millisecond)
+			return
+		}
+
 		if lastVSync != settings.Graphics.VSync {
 			if settings.Graphics.VSync {
 				gcontext.SetSwapInterval(1)
@@ -777,6 +998,7 @@ func mainLoopNormal() {
 
 		profiler.EndGroup()
 
+		viewport.ClearStack()
 		pushFrame()
 
 		if scheduleScreenshot {
@@ -840,8 +1062,8 @@ func pushFrame() {
 	gl.ClearColor(0, 0, 0, 1)
 	gl.Clear(gl.COLOR_BUFFER_BIT)
 
-	if player != nil {
-		player.Draw(0)
+	if p := getPlayer(); p != nil {
+		p.Draw(0)
 	}
 
 	if lastSamples > 0 {
@@ -896,6 +1118,43 @@ func Run() {
 }
 
 func closeHandler(err any, stackTrace []string) {
+	appClosing.Store(true)
+	gcontext.SetShouldClose(true)
+	closeHandlerMu.Lock()
+	defer closeHandlerMu.Unlock()
+
+	activeLoopMu.Lock()
+	loopDone := activeLoopDone
+	activeLoopMu.Unlock()
+	loopStopped := loopDone == nil || gcontext.IsMainThread()
+	if !loopStopped {
+		select {
+		case <-loopDone:
+			loopStopped = true
+		case <-time.After(2 * time.Second):
+			loopStopped = false
+		}
+	}
+	if err != nil {
+		ffmpeg.AbortFFmpeg()
+	}
+
+	var stateStopped bool
+	if p, done := takePlayerForDispose(); p != nil {
+		func() {
+			defer finishPlayerDispose(done)
+			stateStopped = disposeState(p)
+			playerDisposeOK.Store(stateStopped)
+		}()
+	} else {
+		stateStopped = waitPlayerDispose(2 * time.Second)
+	}
+	if !loopStopped || !stateStopped {
+		log.Printf("WARNING: shutdown timed out waiting for background threads (loopStopped=%v, stateStopped=%v); skipping BASS shutdown and leaving resources for process exit", loopStopped, stateStopped)
+	}
+	if shouldReleaseRuntimeResources(loopStopped, stateStopped) {
+		bass.Close()
+	}
 	settings.CloseWatcher()
 	discord.Disconnect()
 	platform.EnableQuickEdit()
