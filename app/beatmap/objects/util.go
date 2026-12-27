@@ -6,18 +6,25 @@ import (
 )
 
 func CreateObject(data []string) IHitObject {
+	// Minimum fields for any hit object: x, y, time, type, hitSound (5).
+	if len(data) < 5 {
+		return nil
+	}
+
 	objTypeI, _ := strconv.Atoi(data[3])
 	objType := Type(objTypeI)
 
 	if (objType & CIRCLE) > 0 {
 		return NewCircle(data)
 	} else if (objType & SPINNER) > 0 {
-		if settings.Objects.LoadSpinners || settings.KNOCKOUT || settings.PLAY {
+		if len(data) >= 6 && (settings.Objects.LoadSpinners || settings.KNOCKOUT || settings.PLAY) {
 			return NewSpinner(data)
 		}
 	} else if (objType & SLIDER) > 0 {
-		if sl := NewSlider(data); sl != nil {
-			return sl
+		if len(data) >= 8 {
+			if sl := NewSlider(data); sl != nil {
+				return sl
+			}
 		}
 	}
 

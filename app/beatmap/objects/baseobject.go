@@ -43,7 +43,9 @@ func parseExtras(data []string, extraIndex int) (info audio.HitSoundInfo) {
 		extras := strings.Split(data[extraIndex], ":")
 
 		info.SampleSet, _ = strconv.Atoi(extras[0])
-		info.AdditionSet, _ = strconv.Atoi(extras[1])
+		if len(extras) > 1 {
+			info.AdditionSet, _ = strconv.Atoi(extras[1])
+		}
 
 		if len(extras) > 2 {
 			info.CustomIndex, _ = strconv.Atoi(extras[2])

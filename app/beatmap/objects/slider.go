@@ -105,6 +105,10 @@ type Slider struct {
 }
 
 func NewSlider(data []string) *Slider {
+	if len(data) < 8 {
+		return nil
+	}
+
 	slider := &Slider{
 		HitObject: commonParse(data, 10),
 	}
@@ -113,6 +117,20 @@ func NewSlider(data []string) *Slider {
 
 	slider.pixelLength, _ = strconv.ParseFloat(data[7], 64)
 	slider.RepeatCount, _ = strconv.Atoi(data[6])
+
+	// RepeatCount counts spans, including the initial one, so it must be at
+	// least 1. The .osu format requires a repeat count >= 1; zero or negative
+	// values are malformed and would create unusable sliders or panic when
+	// allocating the per-edge sample slices below.
+	if slider.RepeatCount < 1 {
+		return nil
+	}
+
+	// A malformed pixel length must not propagate NaN or a negative duration
+	// into EndTimeLazer/GetPartLen; zero is valid and falls back to curve length.
+	if math.IsNaN(slider.pixelLength) || math.IsInf(slider.pixelLength, 0) || slider.pixelLength < 0 {
+		return nil
+	}
 
 	if slider.pixelLength*float64(slider.RepeatCount) > maxPathLength*10 {
 		return nil
@@ -167,7 +185,10 @@ func NewSlider(data []string) *Slider {
 			extras := strings.Split(subData[i], ":")
 
 			sampleSet, _ := strconv.Atoi(extras[0])
-			additionSet, _ := strconv.Atoi(extras[1])
+			additionSet := 0
+			if len(extras) > 1 {
+				additionSet, _ = strconv.Atoi(extras[1])
+			}
 
 			slider.sampleSets[i] = sampleSet
 			slider.additionSets[i] = additionSet

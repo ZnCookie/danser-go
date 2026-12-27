@@ -1,8 +1,9 @@
 package settings
 
 import (
-	"github.com/wieku/danser-go/framework/env"
 	"path/filepath"
+
+	"github.com/wieku/danser-go/framework/env"
 )
 
 var General = initGeneral()
@@ -84,4 +85,12 @@ func (g *general) GetReplaysDir() string {
 	}
 
 	return *g.replaysDir
+}
+
+// ResetDirCaches clears the cached resolved paths so subsequent Get*Dir calls
+// pick up newly assigned relative fields.
+func (g *general) ResetDirCaches() {
+	g.songsDir = nil
+	g.skinsDir = nil
+	g.replaysDir = nil
 }
