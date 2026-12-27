@@ -9,6 +9,7 @@ import (
 	"github.com/AllenDang/cimgui-go/imgui"
 	"golang.org/x/exp/constraints"
 
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/math/mutils"
 )
@@ -94,6 +95,23 @@ func (p *popup) open() {
 
 func (p *popup) setCloseListener(closeListener func()) {
 	p.closeListener = closeListener
+}
+
+// addCloseListener registers a close listener to run in addition to any
+// already-installed close listeners (e.g. cancellation hooks).
+func (p *popup) addCloseListener(closeListener func()) {
+	if closeListener == nil {
+		return
+	}
+	prev := p.closeListener
+	if prev == nil {
+		p.closeListener = closeListener
+		return
+	}
+	p.closeListener = func() {
+		prev()
+		closeListener()
+	}
 }
 
 var openedAbove bool
@@ -247,7 +265,11 @@ func sliderResetBase(label string, blockButton bool, draw, reset func()) {
 
 		imgui.SetNextItemWidth(-1)
 
-		imgui.TextUnformatted(label + ":")
+		colon := ":"
+		if i18n.IsChinese() {
+			colon = "："
+		}
+		imgui.TextUnformatted(label + colon)
 
 		imgui.TableNextColumn()
 
@@ -414,7 +436,7 @@ func searchBox(label string, searchString *string) (ok bool) {
 	imgui.PushStyleColorVec4(imgui.ColFrameBgActive, vec4(0.1, 0.1, 0.1, 1))
 	imgui.PushStyleColorVec4(imgui.ColFrameBgHovered, vec4(0.1, 0.1, 0.1, 1))
 
-	ok = imgui.InputTextWithHint(label, "Search", searchString, imgui.InputTextFlagsNone, nil)
+	ok = imgui.InputTextWithHint(label, i18n.T("Search"), searchString, imgui.InputTextFlagsNone, nil)
 
 	imgui.PopStyleColor()
 	imgui.PopStyleColor()

@@ -15,6 +15,7 @@ import (
 	"github.com/AllenDang/cimgui-go/imgui"
 
 	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/bass"
 	"github.com/wieku/danser-go/framework/graphics/texture"
@@ -40,15 +41,15 @@ var sortMethods = []SortBy{Title, Artist, Creator, DateAdded, Difficulty}
 func (s SortBy) String() string {
 	switch s {
 	case Title:
-		return "Title"
+		return i18n.T("Title")
 	case Artist:
-		return "Artist"
+		return i18n.T("Artist")
 	case Creator:
-		return "Creator"
+		return i18n.T("Creator")
 	case DateAdded:
-		return "Date Added"
+		return i18n.T("Date Added")
 	case Difficulty:
-		return "Difficulty"
+		return i18n.T("Difficulty")
 	}
 
 	return ""
@@ -173,7 +174,7 @@ func (m *songSelectPopup) drawSongSelect() {
 		imgui.TableNextColumn()
 
 		imgui.AlignTextToFramePadding()
-		imgui.TextUnformatted("Sort by:")
+		imgui.TextUnformatted(i18n.T("Sort by:"))
 
 		imgui.SameLine()
 
@@ -216,7 +217,7 @@ func (m *songSelectPopup) drawSongSelect() {
 
 		imgui.TableNextColumn()
 
-		if imgui.Button("Random") {
+		if imgui.Button(i18n.T("Random") + "##random") {
 			m.selectRandom()
 		}
 
@@ -342,7 +343,7 @@ func (m *songSelectPopup) drawSongSelect() {
 						imgui.BeginTooltip()
 
 						if s {
-							imgui.TextUnformatted("Not available")
+							imgui.TextUnformatted(i18n.T("Not available"))
 						} else {
 							imgui.TextUnformatted(fmt.Sprintf("https://osu.ppy.sh/s/%d", b.bMaps[0].SetID))
 						}
@@ -374,9 +375,9 @@ func (m *songSelectPopup) drawSongSelect() {
 						imgui.BeginTooltip()
 
 						if isPreviewed {
-							imgui.TextUnformatted("Stop preview")
+							imgui.TextUnformatted(i18n.T("Stop preview"))
 						} else {
-							imgui.TextUnformatted("Play preview")
+							imgui.TextUnformatted(i18n.T("Play preview"))
 						}
 
 						imgui.EndTooltip()
@@ -500,7 +501,7 @@ func (m *songSelectPopup) showMapTooltip(bMap *beatmap.BeatMap) {
 
 	imgui.SetCursorPos(cPos)
 
-	sR := "N/A"
+	sR := i18n.T("N/A")
 	if bMap.Stars >= 0 {
 		sR = mutils.FormatWOZeros(bMap.Stars, 2)
 	}
@@ -521,25 +522,25 @@ func (m *songSelectPopup) showMapTooltip(bMap *beatmap.BeatMap) {
 			textColumn(fmt.Sprintf(text2, args...))
 		}
 
-		tRow("Stars: ", sR)
+		tRow(i18n.T("Stars: "), "%s", sR)
 		tRow("", "")
 
-		tRow("Objects: ", "%d", bMap.Circles+bMap.Sliders+bMap.Spinners)
-		tRow("AR: ", mutils.FormatWOZeros(bMap.Diff.GetAR(), 2))
+		tRow(i18n.T("Objects: "), "%d", bMap.Circles+bMap.Sliders+bMap.Spinners)
+		tRow("AR: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetAR(), 2))
 
-		tRow("Circles: ", "%d", bMap.Circles)
-		tRow("OD: ", mutils.FormatWOZeros(bMap.Diff.GetOD(), 2))
+		tRow(i18n.T("Circles: "), "%d", bMap.Circles)
+		tRow("OD: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetOD(), 2))
 
-		tRow("Sliders: ", "%d", bMap.Sliders)
-		tRow("CS: ", mutils.FormatWOZeros(bMap.Diff.GetCS(), 2))
+		tRow(i18n.T("Sliders: "), "%d", bMap.Sliders)
+		tRow("CS: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetCS(), 2))
 
-		tRow("Spinners: ", "%d", bMap.Spinners)
-		tRow("HP: ", mutils.FormatWOZeros(bMap.Diff.GetHP(), 2))
+		tRow(i18n.T("Spinners: "), "%d", bMap.Spinners)
+		tRow("HP: ", "%s", mutils.FormatWOZeros(bMap.Diff.GetHP(), 2))
 
-		tRow("BPM: ", bpm)
+		tRow(i18n.T("BPM: "), "%s", bpm)
 		tRow("", "")
 
-		tRow("Length: ", util.FormatSeconds(bMap.Length/1000))
+		tRow(i18n.T("Length: "), "%s", util.FormatSeconds(bMap.Length/1000))
 		tRow("", "")
 
 		imgui.EndTable()

@@ -5,6 +5,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 
 	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/rulesets/osu/performance"
 	"github.com/wieku/danser-go/app/rulesets/osu/performance/api"
 	"github.com/wieku/danser-go/app/settings"
@@ -72,7 +73,7 @@ func (m *timePopup) drawTimeMenu() {
 		imgui.PushStyleColorVec4(imgui.ColText, vec4(0.6, 0.6, 0.6, 1))
 	}
 
-	imgui.Checkbox("Skip map's beginning", &m.bld.skip)
+	imgui.Checkbox(i18n.T("Skip map's beginning")+"##skipbegin", &m.bld.skip)
 
 	if locked {
 		imgui.PopStyleColor()
@@ -82,7 +83,7 @@ func (m *timePopup) drawTimeMenu() {
 		if imgui.IsItemHovered() {
 			imgui.BeginTooltip()
 
-			imgui.TextUnformatted("Always skipped due to current config")
+			imgui.TextUnformatted(i18n.T("Always skipped due to current config"))
 
 			imgui.EndTooltip()
 		}
@@ -91,7 +92,7 @@ func (m *timePopup) drawTimeMenu() {
 	start := &m.bld.start
 	end := &m.bld.end
 
-	imgui.TextUnformatted("Start time:")
+	imgui.TextUnformatted(i18n.T("Start time:"))
 	imgui.PushFont(Font, 16)
 	imgui.SetNextItemWidth(-1)
 	if sliderIntSlide("##Start time", &start.value, 0, end.ogValue-1, util.FormatSeconds(int(start.value)), imgui.SliderFlagsNoInput) {
@@ -103,7 +104,7 @@ func (m *timePopup) drawTimeMenu() {
 		end.value = start.value + 1
 	}
 
-	imgui.TextUnformatted("End time:")
+	imgui.TextUnformatted(i18n.T("End time:"))
 	imgui.PushFont(Font, 16)
 	imgui.SetNextItemWidth(-1)
 	if sliderIntSlide("##End time", &end.value, 1, end.ogValue, util.FormatSeconds(int(end.value)), imgui.SliderFlagsNoInput) {
@@ -117,7 +118,7 @@ func (m *timePopup) drawTimeMenu() {
 
 	m.drawStrainGraph()
 
-	sliderIntReset("Audio offset", &m.bld.offset, -300, 300, "%dms")
+	sliderIntReset(i18n.T("Audio offset"), &m.bld.offset, -300, 300, "%dms")
 }
 
 func (m *timePopup) drawStrainGraph() {
@@ -151,7 +152,7 @@ func (m *timePopup) drawStrainGraph() {
 		dummyExactY(pad)
 
 		centerTable("sgraphstatus", -1, func() {
-			imgui.TextUnformatted(m.graphStatus)
+			imgui.TextUnformatted(i18n.T(m.graphStatus))
 		})
 
 		dummyExactY(pad)

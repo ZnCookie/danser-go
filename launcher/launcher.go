@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +34,7 @@ import (
 	"github.com/wieku/danser-go/app/database"
 	"github.com/wieku/danser-go/app/graphics"
 	"github.com/wieku/danser-go/app/graphics/gui/drawables"
+	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/osuapi"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/app/states/components/common"
@@ -68,15 +69,15 @@ const (
 func (m Mode) String() string {
 	switch m {
 	case CursorDance:
-		return "Cursor dance / mandala / tag"
+		return i18n.T("Cursor dance / mandala / tag")
 	case DanserReplay:
-		return "Cursor dance with UI"
+		return i18n.T("Cursor dance with UI")
 	case Replay:
-		return "Watch a replay"
+		return i18n.T("Watch a replay")
 	case Knockout:
-		return "Watch knockout"
+		return i18n.T("Watch knockout")
 	case Play:
-		return "Play osu!standard"
+		return i18n.T("Play osu!standard")
 	}
 
 	return ""
@@ -95,11 +96,11 @@ const (
 func (m PMode) String() string {
 	switch m {
 	case Watch:
-		return "Watch"
+		return i18n.T("Watch")
 	case Record:
-		return "Record"
+		return i18n.T("Record")
 	case Screenshot:
-		return "Screenshot"
+		return i18n.T("Screenshot")
 	}
 
 	return ""
@@ -181,17 +182,17 @@ danserCmdReaped     bool
 
 	timeMenu *timePopup
 
-	cHold           map[string]*bool
-	configScrolling bool
-	danserCanceled bool
-	recordMu sync.Mutex
-	recordDoneDuration string
-	recordDone bool
-	activeChildCmd *exec.Cmd
-	activeChildDone chan struct{}
-	pendingWatchCancel chan struct{}
-	shuttingDown atomic.Bool
-	pendingDropNames []string
+	cHold               map[string]*bool
+	configScrolling     bool
+	danserCanceled      bool
+	recordMu            sync.Mutex
+	recordDoneDuration  string
+	recordDone          bool
+	activeChildCmd      *exec.Cmd
+	activeChildDone     chan struct{}
+	pendingWatchCancel  chan struct{}
+	shuttingDown        atomic.Bool
+	pendingDropNames    []string
 	droppedFilesHandler func([]string)
 }
 
@@ -280,7 +281,7 @@ func closeHandler(err any, stackTrace []string) {
 			log.Println(s)
 		}
 
-		showMessage(mError, "Launcher crashed with message:\n %s", err)
+		showMessage(mError, i18n.T("Launcher crashed with message:\n %s"), err)
 
 		os.Exit(1)
 	}
@@ -303,7 +304,7 @@ func (l *launcher) startContext() {
 
 	c, err := l.loadConfig(l.bld.config)
 	if err != nil {
-		showMessage(mError, "Failed to read \"%s\" profile.\nReverting to \"default\".\nError: %s", l.bld.config, err)
+		showMessage(mError, i18n.T("Failed to read \"%s\" profile.\nReverting to \"default\".\nError: %s"), l.bld.config, err)
 
 		l.bld.config = "default"
 		*launcherConfig.Profile = l.bld.config
@@ -329,7 +330,7 @@ func (l *launcher) startContext() {
 		iconName += "-s"
 	}
 
-	gcontext.SDLCreateWindow(800, 534, "danser-go "+build.VERSION+" launcher", gcontext.OptionalProps{
+	gcontext.SDLCreateWindow(800, 534, i18n.Tf("danser-go %s launcher", build.VERSION), gcontext.OptionalProps{
 		IconName:       iconName,
 		ScaleToMonitor: true,
 		BuiltinMSAA:    true,
@@ -380,7 +381,7 @@ func (l *launcher) startContext() {
 	l.coin.DrawVisualiser(true)
 
 	goroutines.RunOS(func() {
-		l.splashText = "Initializing..."
+		l.splashText = i18n.T("Initializing...")
 
 		settings.DefaultsFactory.EncoderOptions() // preload to avoid pauses
 
@@ -395,7 +396,7 @@ func (l *launcher) startContext() {
 				gcontext.SetShouldClose(false)
 
 				goroutines.Run(func() {
-					if showMessage(mQuestion, "Recording is in progress, do you want to exit?") {
+					if showMessage(mQuestion, "%s", i18n.T("Recording is in progress, do you want to exit?")) {
 						l.killDanser(cmd)
 
 						gcontext.SetShouldClose(true)
@@ -421,7 +422,7 @@ func (l *launcher) startContext() {
 
 		refreshErr := osuapi.TryRefreshToken()
 		if refreshErr != nil {
-			showMessage(mError, "Failed to refresh token!\nPlease go to Settings->Credentials and click Authorize.\nError: %s", refreshErr.Error())
+			showMessage(mError, i18n.T("Failed to refresh token!\nPlease go to Settings->Credentials and click Authorize.\nError: %s"), refreshErr.Error())
 		}
 	})
 
@@ -436,30 +437,30 @@ func (l *launcher) loadBeatmaps() {
 	closeWatcher()
 	database.Close()
 
-	l.splashText = "Loading maps...\nThis may take a while..."
+	l.splashText = i18n.T("Loading maps...\nThis may take a while...")
 
 	l.beatmaps = make([]*beatmap.BeatMap, 0)
 
 	err := database.Init()
 	if err != nil {
-		showMessage(mError, "Failed to initialize database! Error: %s\nMake sure Song's folder does exist or change it to the correct directory in settings.", err)
+		showMessage(mError, i18n.T("Failed to initialize database! Error: %s\nMake sure Song's folder does exist or change it to the correct directory in settings."), err)
 		l.beatmaps = make([]*beatmap.BeatMap, 0)
 	} else {
-		bSplash := "Loading maps...\nThis may take a while...\n\n"
+		bSplash := i18n.T("Loading maps...\nThis may take a while...\n\n")
 
 		beatmaps := database.LoadBeatmaps(launcherConfig.SkipMapUpdate, func(stage database.ImportStage, processed, target int) {
 			switch stage {
 			case database.Discovery:
-				l.splashText = bSplash + "Searching for .osu files...\n\n"
+				l.splashText = bSplash + i18n.T("Searching for .osu files...\n\n")
 			case database.Comparison:
-				l.splashText = bSplash + "Comparing files with database...\n\n"
+				l.splashText = bSplash + i18n.T("Comparing files with database...\n\n")
 			case database.Cleanup:
-				l.splashText = bSplash + "Removing leftover maps from database...\n\n"
+				l.splashText = bSplash + i18n.T("Removing leftover maps from database...\n\n")
 			case database.Import:
 				percent := float64(processed) / float64(target) * 100
-				l.splashText = bSplash + fmt.Sprintf("Importing maps...\n%d / %d\n%.0f%%", processed, target, percent)
+				l.splashText = bSplash + i18n.Tf("Importing maps...\n%d / %d\n%.0f%%", processed, target, percent)
 			case database.Finished:
-				l.splashText = bSplash + "Finished!\n\n"
+				l.splashText = bSplash + i18n.T("Finished!\n\n")
 			}
 		})
 
@@ -467,7 +468,7 @@ func (l *launcher) loadBeatmaps() {
 			return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		})
 
-		bSplash = "Calculating Star Rating...\nThis may take a while...\n\n\n"
+		bSplash = i18n.T("Calculating Star Rating...\nThis may take a while...\n\n\n")
 
 		l.splashText = bSplash + "\n"
 
@@ -710,7 +711,7 @@ func (l *launcher) drawMain() {
 		imgui.TableNextColumn()
 
 		imgui.AlignTextToFramePadding()
-		imgui.TextUnformatted("Mode:")
+		imgui.TextUnformatted(i18n.T("Mode:"))
 
 		imgui.TableNextColumn()
 
@@ -774,12 +775,12 @@ func (l *launcher) drawMain() {
 		reload := launcherConfig.AutoRefreshDB
 
 		if !reload {
-			mapText := "Do you want to refresh the database?"
+			mapText := i18n.T("Do you want to refresh the database?")
 			if launcherConfig.SkipMapUpdate {
-				mapText = "Do you want to load new beatmap sets?"
+				mapText = i18n.T("Do you want to load new beatmap sets?")
 			}
 
-			reload = showMessage(mQuestion, "Changes in osu!'s Song directory have been detected.\n\n"+mapText)
+			reload = showMessage(mQuestion, i18n.T("Changes in osu!'s Song directory have been detected.\n\n")+mapText)
 		}
 
 		l.beatmapDirUpdated = false
@@ -838,7 +839,7 @@ func (l *launcher) drawControls() {
 	if imgui.BeginTableV("abtn", 2, imgui.TableFlagsSizingStretchSame, vec2(float32(w)/2, -1), -1) {
 		imgui.TableNextColumn()
 
-		if imgui.ButtonV("Speed/Pitch", vec2(-1, imgui.TextLineHeight()*2)) {
+		if imgui.ButtonV(i18n.T("Speed/Pitch")+"##speedpitch", vec2(-1, imgui.TextLineHeight()*2)) {
 			l.openPopup(newPopupF("Speed adjust", popMedium, func() {
 				drawSpeedMenu(l.bld)
 			}))
@@ -852,17 +853,17 @@ func (l *launcher) drawControls() {
 			imgui.BeginDisabled()
 		}
 
-		if imgui.ButtonV("Mods", vec2(-1, imgui.TextLineHeight()*2)) {
+		if imgui.ButtonV(i18n.T("Mods"), vec2(-1, imgui.TextLineHeight()*2)) {
 			l.openPopup(newModPopup(l.bld))
 		}
 
 		if nilMap && imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled) {
-			imgui.SetTooltip("Select map/replay first")
+			imgui.SetTooltip(i18n.T("Select map/replay first"))
 		}
 
 		imgui.TableNextColumn()
 
-		if imgui.ButtonV("Time/Offset", vec2(-1, imgui.TextLineHeight()*2)) {
+		if imgui.ButtonV(i18n.T("Time/Offset"), vec2(-1, imgui.TextLineHeight()*2)) {
 			if l.timeMenu == nil {
 				l.timeMenu = newTimePopup(l.bld)
 
@@ -880,14 +881,14 @@ func (l *launcher) drawControls() {
 		if nilMap {
 			imgui.EndDisabled()
 			if imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled) {
-				imgui.SetTooltip("Select map/replay first")
+				imgui.SetTooltip(i18n.T("Select map/replay first"))
 			}
 		}
 
 		imgui.TableNextColumn()
 
 		if launcherConfig.CurrentMode == CursorDance {
-			if imgui.ButtonV("Mirrors/Tags", vec2(-1, imgui.TextLineHeight()*2)) {
+			if imgui.ButtonV(i18n.T("Mirrors/Tags")+"##mirrorstags", vec2(-1, imgui.TextLineHeight()*2)) {
 				l.openPopup(newPopupF("Difficulty adjust", popDynamic, func() {
 					drawCDMenu(l.bld)
 				}))
@@ -904,13 +905,13 @@ func (l *launcher) selectReplay() {
 
 	imgui.PushFont(Font, 32)
 
-	if imgui.ButtonV("Select replay", bSize) {
+	if imgui.ButtonV(i18n.T("Select replay"), bSize) {
 		dir := l.currentConfig.General.GetReplaysDir()
 		if _, err := os.Lstat(dir); err != nil {
 			dir = env.DataDir()
 		}
 
-		p, err := dialog.File().Filter("osu! replay file (*.osr)", "osr").Title("Select replay file").SetStartDir(dir).Load()
+		p, err := dialog.File().Filter(i18n.T("osu! replay file (*.osr)"), "osr").Title(i18n.T("Select replay file")).SetStartDir(dir).Load()
 		if err == nil {
 			l.trySelectReplayFromPath(p)
 		}
@@ -930,7 +931,7 @@ func (l *launcher) selectReplay() {
 		imgui.TextUnformatted(mString)
 		imgui.PopTextWrapPos()
 	} else {
-		imgui.TextUnformatted("No replay selected")
+		imgui.TextUnformatted(i18n.T("No replay selected"))
 	}
 
 	imgui.UnindentV(5)
@@ -968,7 +969,7 @@ func (l *launcher) trySelectReplaysFromPaths(p []string) {
 	}
 
 	if errorCollection != "" {
-		showMessage(mError, "There were errors opening replays:\n%s", errorCollection)
+		showMessage(mError, i18n.T("There were errors opening replays:\n%s"), errorCollection)
 	}
 
 	if replays != nil && len(replays) > 0 {
@@ -991,7 +992,7 @@ func (l *launcher) trySelectReplaysFromPaths(p []string) {
 		}
 
 		if !found {
-			showMessage(mError, "Replays use an unknown map. Please download the map beforehand.")
+			showMessage(mError, i18n.T("Replays use an unknown map. Please download the map beforehand."))
 		} else {
 			var finalReplays []*knockoutReplay
 
@@ -1023,7 +1024,7 @@ func (l *launcher) trySelectReplay(replay *knockoutReplay) {
 		}
 	}
 
-	showMessage(mError, "Replay uses an unknown map. Please download the map beforehand.")
+	showMessage(mError, i18n.T("Replay uses an unknown map. Please download the map beforehand."))
 }
 
 func (l *launcher) newKnockout() {
@@ -1031,14 +1032,14 @@ func (l *launcher) newKnockout() {
 
 	imgui.PushFont(Font, 32)
 
-	if imgui.ButtonV("Select replays", bSize) {
+	if imgui.ButtonV(i18n.T("Select replays")+"##selreplays", bSize) {
 		kPath := getAbsPath(launcherConfig.LastKnockoutPath)
 
 		if _, err := os.Lstat(kPath); err != nil {
 			kPath = env.DataDir()
 		}
 
-		p, err := dialog.File().Filter("osu! replay file (*.osr)", "osr").Title("Select replay files").SetStartDir(kPath).LoadMultiple()
+		p, err := dialog.File().Filter(i18n.T("osu! replay file (*.osr)"), "osr").Title(i18n.T("Select replay files")).SetStartDir(kPath).LoadMultiple()
 		if err == nil {
 			launcherConfig.LastKnockoutPath = getRelativeOrABSPath(filepath.Dir(p[0]))
 			saveLauncherConfig()
@@ -1062,17 +1063,17 @@ func (l *launcher) newKnockout() {
 
 		imgui.AlignTextToFramePadding()
 
-		imgui.TextUnformatted(fmt.Sprintf("%d replays loaded", len(l.bld.knockoutReplays)))
+		imgui.TextUnformatted(i18n.Tf("%d replays loaded", len(l.bld.knockoutReplays)))
 
 		imgui.PopTextWrapPos()
 
 		imgui.SameLine()
 
-		if imgui.Button("Manage##knockout") && l.knockoutManager != nil {
+		if imgui.Button(i18n.T("Manage")+"##knockout") && l.knockoutManager != nil {
 			l.openPopup(l.knockoutManager)
 		}
 	} else {
-		imgui.TextUnformatted("No replays selected")
+		imgui.TextUnformatted(i18n.T("No replays selected"))
 	}
 
 	imgui.UnindentV(5)
@@ -1082,25 +1083,25 @@ func (l *launcher) newKnockout() {
 
 func (l *launcher) loadReplay(p string) (*knockoutReplay, error) {
 	if !strings.HasSuffix(p, ".osr") {
-		return nil, fmt.Errorf("it's not a replay file")
+		return nil, fmt.Errorf(i18n.T("it's not a replay file"))
 	}
 
 	rData, err := os.ReadFile(p)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open file: %s", err)
+		return nil, fmt.Errorf(i18n.T("failed to open file: %s"), err)
 	}
 
 	replay, err := rplpa.ParseReplay(rData)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse replay: %s", err)
+		return nil, fmt.Errorf(i18n.T("failed to parse replay: %s"), err)
 	}
 
 	if replay.PlayMode != 0 {
-		return nil, errors.New("only osu!standard mode is supported")
+		return nil, errors.New(i18n.T("only osu!standard mode is supported"))
 	}
 
 	if replay.ReplayData == nil || len(replay.ReplayData) < 2 {
-		return nil, errors.New("replay is missing input data")
+		return nil, errors.New(i18n.T("replay is missing input data"))
 	}
 
 	// dump unneeded data as it's not needed anymore to save memory
@@ -1138,7 +1139,7 @@ func (l *launcher) showSelect() {
 
 	imgui.PushFont(Font, 32)
 
-	if imgui.ButtonV("Select map", bSize) {
+	if imgui.ButtonV(i18n.T("Select map"), bSize) {
 		if l.selectWindow == nil {
 			l.selectWindow = newSongSelectPopup(l.bld, l.beatmaps)
 		}
@@ -1162,7 +1163,7 @@ func (l *launcher) showSelect() {
 		imgui.TextUnformatted(mString)
 		imgui.PopTextWrapPos()
 	} else {
-		imgui.TextUnformatted("No map selected")
+		imgui.TextUnformatted(i18n.T("No map selected"))
 	}
 
 	imgui.UnindentV(5)
@@ -1174,7 +1175,8 @@ func (l *launcher) drawLowerPanel() {
 	w, h := contentRegionMax().X, contentRegionMax().Y
 
 	if launcherConfig.CurrentMode != Play {
-		showProgress := launcherConfig.CurrentPMode == Record && l.showProgressBar
+		snap := l.snapshotRecordProgress()
+		showProgress := launcherConfig.CurrentPMode == Record && snap.showProgressBar
 
 		spacing := imgui.FrameHeightWithSpacing()
 		if showProgress {
@@ -1199,7 +1201,7 @@ func (l *launcher) drawLowerPanel() {
 
 		if launcherConfig.CurrentPMode != Watch {
 			imgui.SameLine()
-			if imgui.Button("Configure") {
+			if imgui.Button(i18n.T("Configure") + "##configure") {
 				l.openPopup(newPopupF("Record settings", popDynamic, func() {
 					drawRecordMenu(l.bld)
 				}))
@@ -1220,28 +1222,32 @@ func (l *launcher) drawLowerPanel() {
 				imgui.PushStyleColorVec4(imgui.ColPlotHistogram, *imgui.StyleColorVec4(imgui.ColCheckMark))
 			}
 
-			imgui.ProgressBarV(l.recordProgress, vec2(w/2, imgui.FrameHeight()), l.recordStatus)
+			imgui.ProgressBarV(snap.recordProgress, vec2(w/2, imgui.FrameHeight()), snap.statusText())
 
-			if l.encodeInProgress {
+			if snap.encodeInProgress {
 				imgui.PushFont(Font, 16)
 
 				cPos := imgui.CursorPos()
 
-				imgui.TextUnformatted(l.recordStatusSpeed)
+				if snap.recordStatusSpeed != "" {
+					imgui.TextUnformatted(i18n.Tf("Speed: %s", snap.recordStatusSpeed))
+				}
 
-				cPos.X += 95
+				cPos.X += 100
 
 				imgui.SetCursorPos(cPos)
 
-				eta := int(time.Since(l.encodeStart).Seconds())
+				eta := int(time.Since(snap.encodeStart).Seconds())
 
-				imgui.TextUnformatted("| Elapsed: " + util.FormatSeconds(eta))
+				imgui.TextUnformatted(i18n.Tf("| Elapsed: %s", util.FormatSeconds(eta)))
 
 				cPos.X += 135
 
 				imgui.SetCursorPos(cPos)
 
-				imgui.TextUnformatted("| " + l.recordStatusETA)
+				if snap.recordStatusETA != "" {
+					imgui.TextUnformatted(i18n.Tf("| ETA: %s", snap.recordStatusETA))
+				}
 
 				imgui.PopFont()
 			}
@@ -1273,16 +1279,16 @@ func (l *launcher) drawLowerPanel() {
 				imgui.PopItemFlag()
 			}
 
-			name := "danse!"
+			name := i18n.T("danse!") + "##dansebtn"
 			if dRun {
-				name = "CANCEL"
+				name = i18n.T("CANCEL") + "##dansebtn"
 			}
 
 			if imgui.ButtonV(name, vec2(bW, fHwS)) {
 				if dRun {
 					if cmd := l.currentDanserCmd(); cmd != nil {
 						goroutines.Run(func() {
-							res := showMessage(mQuestion, "Do you really want to cancel?")
+							res := showMessage(mQuestion, "%s", i18n.T("Do you really want to cancel?"))
 							if res {
 								l.killDanser(cmd)
 							}
@@ -1351,10 +1357,10 @@ func (l *launcher) drawConfigPanel() {
 
 		imgui.TableNextColumn()
 
-		if imgui.ButtonV("Launcher settings", vec2(-1, 0)) {
+		if imgui.ButtonV(i18n.T("Launcher settings")+"##launchersettings", vec2(-1, 0)) {
 			wSize := imgui.WindowSize()
 
-			lEditor := newPopupF("About", popCustom, drawLauncherConfig)
+			lEditor := newPopupF(i18n.T("About"), popCustom, drawLauncherConfig)
 			lEditor.width = wSize.X / 2
 			lEditor.height = wSize.Y * 0.9
 
@@ -1367,8 +1373,8 @@ func (l *launcher) drawConfigPanel() {
 
 		imgui.TableNextColumn()
 
-		if imgui.Button("About") {
-			l.openPopup(newPopupF("About", popDynamic, func() {
+		if imgui.Button(i18n.T("About") + "##aboutbtn") {
+			l.openPopup(newPopupF(i18n.T("About"), popDynamic, func() {
 				drawAbout(l.coin.Texture.Texture)
 			}))
 		}
@@ -1376,7 +1382,7 @@ func (l *launcher) drawConfigPanel() {
 		imgui.TableNextColumn()
 
 		imgui.AlignTextToFramePadding()
-		imgui.TextUnformatted("Config:")
+		imgui.TextUnformatted(i18n.T("Config:"))
 
 		imgui.SameLine()
 
@@ -1397,7 +1403,7 @@ func (l *launcher) drawConfigPanel() {
 				imgui.SetKeyboardFocusHereV(-1)
 			}
 
-			if imgui.SelectableBool("Create new...") {
+			if imgui.SelectableBool(i18n.T("Create new...") + "##createnew") {
 				l.newCloneOpened = true
 				l.configManiMode = New
 			}
@@ -1448,22 +1454,22 @@ func (l *launcher) drawConfigPanel() {
 
 						if imgui.BeginPopupModalV("##context"+s, l.cHold[s], imgui.WindowFlagsNoCollapse|imgui.WindowFlagsNoResize|imgui.WindowFlagsAlwaysAutoResize|imgui.WindowFlagsNoMove|imgui.WindowFlagsNoTitleBar) {
 							if s != "default" {
-								if imgui.SelectableBool("Rename") {
+								if imgui.SelectableBool(i18n.T("Rename") + "##rename") {
 									l.newCloneOpened = true
 									l.configPrevName = s
 									l.configManiMode = Rename
 								}
 							}
 
-							if imgui.SelectableBool("Clone") {
+							if imgui.SelectableBool(i18n.T("Clone") + "##clone") {
 								l.newCloneOpened = true
 								l.configPrevName = s
 								l.configManiMode = Clone
 							}
 
 							if s != "default" {
-								if imgui.SelectableBool("Remove") {
-									if showMessage(mQuestion, "Are you sure you want to remove \"%s\" profile?", s) {
+								if imgui.SelectableBool(i18n.T("Remove") + "##remove") {
+									if showMessage(mQuestion, i18n.T("Are you sure you want to remove \"%s\" profile?"), s) {
 										l.removeConfig(s)
 									}
 								}
@@ -1502,7 +1508,7 @@ func (l *launcher) drawConfigPanel() {
 			imgui.PushItemFlag(imgui.ItemFlags(imgui.ItemFlagsDisabled), false)
 		}
 
-		if imgui.ButtonV("Edit", vec2(-1, 0)) {
+		if imgui.ButtonV(i18n.T("Edit")+"##editcfg", vec2(-1, 0)) {
 			l.openCurrentSettingsEditor()
 		}
 
@@ -1518,7 +1524,7 @@ func (l *launcher) drawConfigPanel() {
 			if imgui.BeginTable("rfa", 1) {
 				imgui.TableNextColumn()
 
-				imgui.TextUnformatted("Name:")
+				imgui.TextUnformatted(i18n.T("Name:"))
 
 				imgui.SameLine()
 
@@ -1536,7 +1542,8 @@ func (l *launcher) drawConfigPanel() {
 
 				cPos := imgui.CursorPos()
 
-				imgui.SetCursorPos(vec2(cPos.X+(imgui.ContentRegionAvail().X-imgui.CalcTextSizeV("Save", false, 0).X-imgui.CurrentStyle().FramePadding().X*2)/2, cPos.Y))
+				saveLabel := i18n.T("Save")
+				imgui.SetCursorPos(vec2(cPos.X+(imgui.ContentRegionAvail().X-imgui.CalcTextSizeV(saveLabel, false, 0).X-imgui.CurrentStyle().FramePadding().X*2)/2, cPos.Y))
 
 				e := l.newCloneName == ""
 
@@ -1544,10 +1551,10 @@ func (l *launcher) drawConfigPanel() {
 					imgui.PushItemFlag(imgui.ItemFlags(imgui.ItemFlagsDisabled), true)
 				}
 
-				if imgui.Button("Save##newclone") || (!e && (imgui.IsKeyPressedBool(imgui.KeyEnter) || imgui.IsKeyPressedBool(imgui.KeyKeypadEnter))) {
+				if imgui.Button(saveLabel+"##newclone") || (!e && (imgui.IsKeyPressedBool(imgui.KeyEnter) || imgui.IsKeyPressedBool(imgui.KeyKeypadEnter))) {
 					_, err := os.Stat(filepath.Join(env.ConfigDir(), l.newCloneName+".json"))
 					if err == nil {
-						showMessage(mError, "Config with that name already exists!\nPlease pick a different name")
+						showMessage(mError, "%s", i18n.T("Config with that name already exists!\nPlease pick a different name"))
 					} else {
 						log.Println("ok")
 						switch l.configManiMode {
@@ -1594,7 +1601,7 @@ func (l *launcher) openCurrentSettingsEditor() {
 		l.currentConfig.Save("", false)
 
 		if !compareDirs(l.currentConfig.General.OsuSongsDir, settings.General.OsuSongsDir) {
-			showMessage(mInfo, "This config has different osu! Songs directory.\nRestart the launcher to see updated maps")
+			showMessage(mInfo, i18n.T("This config has different osu! Songs directory.\nRestart the launcher to see updated maps"))
 		}
 	}
 
@@ -1695,7 +1702,7 @@ func (l *launcher) createConfigList() {
 func (l *launcher) loadConfig(name string) (*settings.Config, error) {
 	f, err := os.Open(filepath.Join(env.ConfigDir(), name+".json"))
 	if err != nil {
-		return nil, fmt.Errorf("invalid file state. Please don't modify the folder while launcher is running. Error: %s", err)
+		return nil, fmt.Errorf(i18n.T("invalid file state. Please don't modify the folder while launcher is running. Error: %s"), err)
 	}
 
 	defer f.Close()
@@ -1707,10 +1714,10 @@ func (l *launcher) setConfig(s string) {
 	eConfig, err := l.loadConfig(s)
 
 	if err != nil {
-		showMessage(mError, "Failed to read \"%s\" profile. Error: %s", s, err)
+		showMessage(mError, i18n.T("Failed to read \"%s\" profile. Error: %s"), s, err)
 	} else {
 		if !compareDirs(eConfig.General.OsuSongsDir, settings.General.OsuSongsDir) {
-			showMessage(mInfo, "This config has different osu! Songs directory.\nRestart the launcher to see updated maps")
+			showMessage(mInfo, i18n.T("This config has different osu! Songs directory.\nRestart the launcher to see updated maps"))
 		}
 
 		l.bld.config = s
@@ -1735,14 +1742,13 @@ type recordProgressSnapshot struct {
 
 func (s recordProgressSnapshot) statusText() string {
 	if s.recordStatus == "Done in %s" {
-		return fmt.Sprintf("Done in %s", s.recordDoneDuration)
+		return i18n.Tf("Done in %s", s.recordDoneDuration)
 	}
 	if s.recordStatus == "Preparing..." || s.recordStatus == "Finalizing..." {
-		return s.recordStatus
+		return i18n.T(s.recordStatus)
 	}
 	return s.recordStatus
 }
-
 
 func (l *launcher) snapshotRecordProgress() recordProgressSnapshot {
 	l.recordMu.Lock()
@@ -2157,7 +2163,7 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 		_ = rFile.Close()
 		_ = oFile.Close()
 		l.completeDanserState(nil, false, false)
-		showMessage(mError, "danser failed to start! %s", err.Error())
+		showMessage(mError, i18n.T("danser failed to start! %s"), err.Error())
 		return
 	}
 
@@ -2324,7 +2330,7 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 				gcontext.Restore()
 				gcontext.Focus()
 
-				showMessage(mError, "danser crashed! %s\n\n%s", waitErr.Error(), pMsg)
+				showMessage(mError, i18n.T("danser crashed! %s\n\n%s"), waitErr.Error(), pMsg)
 			})
 		} else if exitOK && !canceled && pMode != Watch && cMode != Play {
 			if showFileAfter && resultFile != "" {
@@ -2426,7 +2432,7 @@ func (l *launcher) loadOSZs(names []string) {
 
 			err := files.MoveFile(name, filepath.Join(settings.General.GetSongsDir(), fileName))
 			if err != nil {
-				showMessage(mError, "Failed to move \"%s\" to Songs folder: %s", name, err)
+				showMessage(mError, i18n.T("Failed to move \"%s\" to Songs folder: %s"), name, err)
 			} else {
 				reload = true
 			}
