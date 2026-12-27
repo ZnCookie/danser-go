@@ -362,7 +362,7 @@ func TestCompleteDanserStateUnscopedPreservesActiveChild(t *testing.T) {
 	if !l.isDanserRunning() || l.currentDanserCmd() != cmd {
 		t.Fatal("unscoped completion cleared the active run state")
 	}
-	activeCmd, activeDone := l.getActiveChild()
+	activeCmd, _, activeDone := l.getActiveChild()
 	if activeCmd != cmd || activeDone != done {
 		t.Fatalf("unscoped completion cleared active child: cmd=%p done=%v", activeCmd, activeDone)
 	}
@@ -375,7 +375,7 @@ func TestCompleteDanserStateUnscopedPreservesActiveChild(t *testing.T) {
 	if !cleared || canceled {
 		t.Fatalf("scoped completeDanserState(cmd, true, true) = (%v, %v), want (true, false)", cleared, canceled)
 	}
-	activeCmd, activeDone = l.getActiveChild()
+	activeCmd, _, activeDone = l.getActiveChild()
 	if activeCmd != nil || activeDone != nil {
 		t.Fatalf("scoped completion left active child: cmd=%p done=%v", activeCmd, activeDone)
 	}
