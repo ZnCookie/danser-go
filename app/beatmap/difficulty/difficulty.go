@@ -279,6 +279,25 @@ func (diff *Difficulty) RemoveMod(mods Modifier) {
 	diff.calculate()
 }
 
+// NonNilModInfos converts a replay's ScoreInfo.Mods slice to value ModInfo
+// entries, skipping nil elements. Returns nil when no non-nil mods exist so
+// callers fall back to the legacy Mods bitmask instead of SetMods2(empty).
+func NonNilModInfos(mods []*rplpa.ModInfo) []rplpa.ModInfo {
+	if len(mods) == 0 {
+		return nil
+	}
+	out := make([]rplpa.ModInfo, 0, len(mods))
+	for _, mod := range mods {
+		if mod != nil {
+			out = append(out, *mod)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (diff *Difficulty) SetMods2(mods []rplpa.ModInfo) {
 	clear(diff.modSettings)
 

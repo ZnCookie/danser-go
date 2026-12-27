@@ -58,6 +58,23 @@ type subControl struct {
 	modifiedMods bool
 }
 
+// candidateReplayMods resolves the mods used for knockout candidate pre-filtering
+// using the same legacy-vs-mods2 fallback as full replay loading.
+func candidateReplayMods(replayD *rplpa.Replay) difficulty.Modifier {
+	mods := difficulty.Modifier(replayD.Mods)
+	if replayD.OsuVersion >= 30000000 {
+		if replayD.ScoreInfo != nil {
+			if modsNew := difficulty.NonNilModInfos(replayD.ScoreInfo.Mods); len(modsNew) > 0 {
+				diff := difficulty.NewDifficulty(1, 1, 1, 1)
+				diff.SetMods2(modsNew)
+				mods = diff.Mods
+			}
+		}
+		mods |= difficulty.Lazer
+	}
+	return mods
+}
+
 func NewSubControl() *subControl {
 	control := new(subControl)
 	return control
@@ -127,13 +144,11 @@ func (controller *ReplayController) SetBeatMap(beatMap *beatmap.BeatMap) {
 		control.diff = beatMap.Diff.Clone()
 		control.diff.SetMods(difficulty.None)
 
-		if replay.ScoreInfo != nil && replay.ScoreInfo.Mods != nil && len(replay.ScoreInfo.Mods) > 0 {
-			modsNew := make([]rplpa.ModInfo, 0, len(replay.ScoreInfo.Mods))
-
-			for _, mod := range replay.ScoreInfo.Mods {
-				modsNew = append(modsNew, *mod)
-			}
-
+		var replayModInfos []*rplpa.ModInfo
+		if replay.ScoreInfo != nil {
+			replayModInfos = replay.ScoreInfo.Mods
+		}
+		if modsNew := difficulty.NonNilModInfos(replayModInfos); len(modsNew) > 0 {
 			control.diff.SetMods2(modsNew)
 		} else {
 			control.diff.SetMods(difficulty.Modifier(replay.Mods))
@@ -244,21 +259,7 @@ func (controller *ReplayController) getCandidates() (candidates []*rplpa.Replay)
 			return
 		}
 
-		mods := difficulty.Modifier(replayD.Mods)
-		if replayD.OsuVersion >= 30000000 {
-			if replayD.ScoreInfo != nil && len(replayD.ScoreInfo.Mods) > 0 {
-				modsNew := make([]rplpa.ModInfo, 0, len(replayD.ScoreInfo.Mods))
-				for _, mod := range replayD.ScoreInfo.Mods {
-					modsNew = append(modsNew, *mod)
-				}
-
-				diff := difficulty.NewDifficulty(1, 1, 1, 1)
-				diff.SetMods2(modsNew)
-				mods = diff.Mods
-			}
-
-			mods |= difficulty.Lazer
-		}
+		mods := candidateReplayMods(replayD)
 
 		if !mods.Compatible() {
 			log.Println("Excluding for incompatible mods:", replayD.Username)
