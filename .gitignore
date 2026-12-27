@@ -6,13 +6,16 @@
 /ffmpeg/
 /dist/
 /cache/
+/lazer-cache/
 /tools/ppcheck/
 settings.json
 settings-*
 *.db
+/danser-go
 danser
 danser-launcher
 danser*.exe
+danser.syso
 danser*.zip
 danser.log
 launcher.log
