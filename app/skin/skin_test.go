@@ -3,6 +3,7 @@ package skin
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -94,7 +95,9 @@ func TestInvalidLazerSkinDoesNotFallbackToSkinsDir(t *testing.T) {
 
 	writeTestSkinDir(t, filepath.Join(skinsDir, "SafeFallback"), "[General]\nName: Safe Fallback\n")
 	writeTestSkinDir(t, secretDir, "[General]\nName: Secret\n")
-	writeTestSkinDir(t, filepath.Join(skinsDir, "lazer:CON"), "[General]\nName: Reserved\n")
+	if runtime.GOOS != "windows" {
+		writeTestSkinDir(t, filepath.Join(skinsDir, "lazer:CON"), "[General]\nName: Reserved\n")
+	}
 
 	for _, bad := range []string{
 		settings.LazerSkinPrefix + "a/../../secret",

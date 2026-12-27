@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -82,7 +83,7 @@ func TestLoadLazerBeatmapErrors(t *testing.T) {
 		if strings.Contains(err.Error(), "empty") {
 			t.Errorf("unexpected empty path error: %v", err)
 		}
-		if !strings.Contains(err.Error(), realm) {
+		if !strings.Contains(err.Error(), realm) && !strings.Contains(err.Error(), strconv.Quote(realm)) {
 			t.Errorf("expected trimmed path error referencing %q, got %v", realm, err)
 		}
 	})
