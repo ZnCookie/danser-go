@@ -11,9 +11,18 @@ import (
 )
 
 func GetMixerRequiredBufferSize(seconds float64) int {
-	return int(C.BASS_ChannelSeconds2Bytes(masterMixer, C.double(seconds)))
+	var size int
+	withMixerRLock(func(mixer C.HSTREAM) {
+		size = int(C.BASS_ChannelSeconds2Bytes(mixer, C.double(seconds)))
+	})
+	return size
 }
 
 func ProcessMixer(buffer []byte) {
-	C.BASS_ChannelGetData(masterMixer, unsafe.Pointer(&buffer[0]), C.DWORD(len(buffer)))
+	if len(buffer) == 0 {
+		return
+	}
+	withMixerRLock(func(mixer C.HSTREAM) {
+		C.BASS_ChannelGetData(mixer, unsafe.Pointer(&buffer[0]), C.DWORD(len(buffer)))
+	})
 }

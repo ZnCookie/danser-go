@@ -30,6 +30,12 @@ type TrackBass struct {
 	addedToMixer      bool
 	baseFrequency     float64
 	relativeFrequency float64
+	// relativeVolume caches the last volume applied by SetVolumeRelative.
+	// All BASS_ATTRIB_VOL changes for channel must go through SetVolume or
+	// SetVolumeRelative, otherwise this cache goes stale.
+	volumeRelativeSet bool
+	relativeVolume    float64
+	fftCleared        bool
 }
 
 func NewTrack(path string) *TrackBass {
@@ -42,34 +48,38 @@ func NewTrack(path string) *TrackBass {
 
 	flags := C.BASS_STREAM_DECODE | C.BASS_STREAM_PRESCAN //| C.BASS_ASYNCFILE
 
-	if runtime.GOOS == "windows" {
-		wFile := utf16.Encode([]rune(path))
-		wFile = append(wFile, 0) // NULL terminated string
+	if !withInitRLock(func() {
+		if runtime.GOOS == "windows" {
+			wFile := utf16.Encode([]rune(path))
+			wFile = append(wFile, 0) // NULL terminated string
 
-		player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(&wFile[0]), 0, 0, C.DWORD(flags|C.BASS_UNICODE))
-	} else {
-		// For the time being, only Linux will use ASYNC flag as it recently got bugged on Windows
-		flags |= C.BASS_ASYNCFILE
+			player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(&wFile[0]), 0, 0, C.DWORD(flags|C.BASS_UNICODE))
+		} else {
+			// For the time being, only Linux will use ASYNC flag as it recently got bugged on Windows
+			flags |= C.BASS_ASYNCFILE
 
-		player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(C.CString(path)), 0, 0, C.DWORD(flags))
-	}
+			player.channel = C.BASS_StreamCreateFile(0, unsafe.Pointer(C.CString(path)), 0, 0, C.DWORD(flags))
+		}
 
-	if player.channel == 0 {
+		if player.channel == 0 {
+			return
+		}
+
+		player.channel = C.BASS_FX_TempoCreate(player.channel, C.BASS_FX_FREESOURCE|C.BASS_STREAM_DECODE)
+
+		setupFXChannel(player.channel)
+
+		var freq C.float
+
+		C.BASS_ChannelGetAttribute(player.channel, C.BASS_ATTRIB_FREQ, &freq)
+
+		player.baseFrequency = float64(freq)
+
+		if player.baseFrequency <= 0 {
+			player.baseFrequency = float64(sampleRate)
+		}
+	}) || player.channel == 0 {
 		return nil
-	}
-
-	player.channel = C.BASS_FX_TempoCreate(player.channel, C.BASS_FX_FREESOURCE|C.BASS_STREAM_DECODE)
-
-	setupFXChannel(player.channel)
-
-	var freq C.float
-
-	C.BASS_ChannelGetAttribute(player.channel, C.BASS_ATTRIB_FREQ, &freq)
-
-	player.baseFrequency = float64(freq)
-
-	if player.baseFrequency <= 0 {
-		player.baseFrequency = float64(sampleRate)
 	}
 
 	return player
@@ -83,73 +93,111 @@ func setupFXChannel(channel C.HSTREAM) {
 }
 
 func (track *TrackBass) AddSilence(seconds float64) {
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TAIL, C.float(seconds))
+	withInitRLock(func() {
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TAIL, C.float(seconds))
+	})
 }
 
 func (track *TrackBass) Play() {
-	track.SetVolume(settings.Audio.GeneralVolume * settings.Audio.MusicVolume)
+	withMixerRLock(func(mixer C.HSTREAM) {
+		vol := settings.Audio.GeneralVolume * settings.Audio.MusicVolume
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(vol))
+		track.volumeRelativeSet = false
 
-	C.BASS_Mixer_StreamAddChannel(masterMixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
+		C.BASS_Mixer_StreamAddChannel(mixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
 
-	track.playing = true
-	track.addedToMixer = true
+		track.playing = true
+		track.addedToMixer = true
+	})
 }
 
 func (track *TrackBass) PlayV(volume float64) {
-	track.SetVolume(volume)
+	withMixerRLock(func(mixer C.HSTREAM) {
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(volume))
+		track.volumeRelativeSet = false
 
-	track.playing = true
+		track.playing = true
 
-	C.BASS_Mixer_StreamAddChannel(masterMixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
-	track.addedToMixer = true
+		C.BASS_Mixer_StreamAddChannel(mixer, track.channel, C.BASS_MIXER_CHAN_NORAMPIN|C.BASS_MIXER_CHAN_BUFFER)
+		track.addedToMixer = true
+	})
 }
 
 func (track *TrackBass) Pause() {
 	track.playing = false
 
-	C.BASS_Mixer_ChannelFlags(track.channel, C.BASS_MIXER_CHAN_PAUSE, C.BASS_MIXER_CHAN_PAUSE)
+	withInitRLock(func() {
+		C.BASS_Mixer_ChannelFlags(track.channel, C.BASS_MIXER_CHAN_PAUSE, C.BASS_MIXER_CHAN_PAUSE)
+	})
 }
 
 func (track *TrackBass) Resume() {
 	track.playing = true
 
-	C.BASS_Mixer_ChannelFlags(track.channel, 0, C.BASS_MIXER_CHAN_PAUSE)
+	withInitRLock(func() {
+		C.BASS_Mixer_ChannelFlags(track.channel, 0, C.BASS_MIXER_CHAN_PAUSE)
+	})
 }
 
 func (track *TrackBass) Stop() {
 	track.playing = false
 	track.addedToMixer = false
 
-	C.BASS_ChannelStop(track.channel)
+	withInitRLock(func() {
+		C.BASS_ChannelStop(track.channel)
+	})
 }
 
 func (track *TrackBass) SetVolume(vol float64) {
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(vol))
+	withInitRLock(func() {
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(vol))
+	})
+
+	track.volumeRelativeSet = false
 }
 
+// SetVolumeRelative skips the BASS call if the combined volume is unchanged.
+// Do not set BASS_ATTRIB_VOL on channel directly, or the cached value will be stale.
 func (track *TrackBass) SetVolumeRelative(vol float64) {
 	combined := settings.Audio.GeneralVolume * settings.Audio.MusicVolume * vol
 
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(combined))
+	if track.volumeRelativeSet && track.relativeVolume == combined {
+		return
+	}
+
+	withInitRLock(func() {
+		if C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_VOL, C.float(combined)) != 0 {
+			track.relativeVolume = combined
+			track.volumeRelativeSet = true
+		}
+	})
 }
 
 func (track *TrackBass) GetLength() float64 {
-	return float64(C.BASS_ChannelBytes2Seconds(track.channel, C.BASS_ChannelGetLength(track.channel, C.BASS_POS_BYTE)))
+	var length float64
+	withInitRLock(func() {
+		length = float64(C.BASS_ChannelBytes2Seconds(track.channel, C.BASS_ChannelGetLength(track.channel, C.BASS_POS_BYTE)))
+	})
+	return length
 }
 
 func (track *TrackBass) SetPosition(pos float64) {
-	if track.addedToMixer {
-		C.BASS_Mixer_ChannelSetPosition(track.channel, C.BASS_ChannelSeconds2Bytes(track.channel, C.double(pos)), C.BASS_POS_BYTE)
-	} else {
-		C.BASS_ChannelSetPosition(track.channel, C.BASS_ChannelSeconds2Bytes(track.channel, C.double(pos)), C.BASS_POS_BYTE)
-	}
+	withInitRLock(func() {
+		if track.addedToMixer {
+			C.BASS_Mixer_ChannelSetPosition(track.channel, C.BASS_ChannelSeconds2Bytes(track.channel, C.double(pos)), C.BASS_POS_BYTE)
+		} else {
+			C.BASS_ChannelSetPosition(track.channel, C.BASS_ChannelSeconds2Bytes(track.channel, C.double(pos)), C.BASS_POS_BYTE)
+		}
+	})
 }
 
 func (track *TrackBass) GetPosition() float64 {
 	var bassPos float64
 
 	if track.addedToMixer {
-		bassPos = float64(C.BASS_ChannelBytes2Seconds(track.channel, C.BASS_Mixer_ChannelGetPosition(track.channel, C.BASS_POS_BYTE)))
+		withInitRLock(func() {
+			bassPos = float64(C.BASS_ChannelBytes2Seconds(track.channel, C.BASS_Mixer_ChannelGetPosition(track.channel, C.BASS_POS_BYTE)))
+		})
 	}
 
 	return bassPos
@@ -162,7 +210,9 @@ func (track *TrackBass) SetTempo(tempo float64) {
 
 	track.speed = tempo
 
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TEMPO, C.float((tempo-1.0)*100))
+	withInitRLock(func() {
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TEMPO, C.float((tempo-1.0)*100))
+	})
 }
 
 func (track *TrackBass) GetTempo() float64 {
@@ -176,7 +226,9 @@ func (track *TrackBass) SetPitch(pitch float64) {
 
 	track.pitch = pitch
 
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TEMPO_PITCH, C.float((pitch-1.0)*14.4))
+	withInitRLock(func() {
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_TEMPO_PITCH, C.float((pitch-1.0)*14.4))
+	})
 }
 
 func (track *TrackBass) GetPitch() float64 {
@@ -190,7 +242,9 @@ func (track *TrackBass) SetRelativeFrequency(rFreq float64) {
 
 	track.relativeFrequency = rFreq
 
-	C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_FREQ, C.float(rFreq*track.baseFrequency))
+	withInitRLock(func() {
+		C.BASS_ChannelSetAttribute(track.channel, C.BASS_ATTRIB_FREQ, C.float(rFreq*track.baseFrequency))
+	})
 }
 
 func (track *TrackBass) GetRelativeFrequency() float64 {
@@ -206,26 +260,47 @@ func (track *TrackBass) GetState() int {
 		return MusicStopped
 	}
 
-	state := int(C.BASS_ChannelIsActive(track.channel))
+	state := MusicStopped
+	withInitRLock(func() {
+		state = int(C.BASS_ChannelIsActive(track.channel))
 
-	if state == MusicPlaying && track.addedToMixer && C.BASS_Mixer_ChannelFlags(track.channel, 0, 0)&C.BASS_MIXER_CHAN_PAUSE > 0 {
-		return MusicPaused
-	}
+		if state == MusicPlaying && track.addedToMixer && C.BASS_Mixer_ChannelFlags(track.channel, 0, 0)&C.BASS_MIXER_CHAN_PAUSE > 0 {
+			state = MusicPaused
+		}
+	})
 
 	return state
 }
 
 func (track *TrackBass) Update() {
-	if track.playing {
+	if !track.playing {
+		// Zero the analysis data once, then skip until playback resumes
+		if !track.fftCleared {
+			clear(track.fft)
+
+			track.lowMax = 0
+			track.boost = 0
+			track.peak = 0
+			track.leftChannel = 0
+			track.rightChannel = 0
+
+			track.fftCleared = true
+		}
+
+		return
+	}
+
+	track.fftCleared = false
+
+	ok := withInitRLock(func() {
 		if track.addedToMixer {
 			C.BASS_Mixer_ChannelGetData(track.channel, unsafe.Pointer(&track.fft[0]), C.BASS_DATA_FFT1024)
 		} else {
 			C.BASS_ChannelGetData(track.channel, unsafe.Pointer(&track.fft[0]), C.BASS_DATA_FFT1024)
 		}
-	} else {
-		for i := range track.fft {
-			track.fft[i] = 0
-		}
+	})
+	if !ok {
+		return
 	}
 
 	toPeak := 0.0
@@ -252,13 +327,14 @@ func (track *TrackBass) Update() {
 	track.peak = toPeak
 
 	var level int
-
-	if track.playing {
+	if !withInitRLock(func() {
 		if track.addedToMixer {
 			level = int(C.BASS_Mixer_ChannelGetLevel(track.channel))
 		} else {
 			level = int(C.BASS_ChannelGetLevel(track.channel))
 		}
+	}) {
+		return
 	}
 
 	left := level & 65535

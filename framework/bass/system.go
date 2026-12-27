@@ -13,15 +13,57 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"sync"
 
 	"github.com/wieku/danser-go/app/settings"
 )
 
-var masterMixer C.HSTREAM
+var (
+	bassMu      sync.RWMutex
+	initialized bool
+	masterMixer C.HSTREAM
+	// bassEpoch is protected by bassMu and incremented whenever Close releases
+	// the BASS instance. Sample channels remember the epoch they were created
+	// in so handles from a previous Init/Close cycle are never reused.
+	bassEpoch uint64
+)
+
+// withMixerRLock invokes fn with the active master mixer while holding bassMu
+// read-locked so Close() cannot invoke BASS_Free concurrently. Callers must
+// not nest withMixerRLock or withInitRLock inside fn.
+func withMixerRLock(fn func(mixer C.HSTREAM)) bool {
+	bassMu.RLock()
+	defer bassMu.RUnlock()
+	if !initialized || masterMixer == 0 {
+		return false
+	}
+	fn(masterMixer)
+	return true
+}
+
+// withInitRLock invokes fn while BASS is initialized and read-locked so
+// Close() cannot invoke BASS_Free concurrently. Callers must not nest
+// withMixerRLock or withInitRLock inside fn.
+func withInitRLock(fn func()) bool {
+	bassMu.RLock()
+	defer bassMu.RUnlock()
+	if !initialized {
+		return false
+	}
+	fn()
+	return true
+}
 
 var sampleRate = 44100
 
 func Init(offscreen bool) {
+	bassMu.Lock()
+	defer bassMu.Unlock()
+
+	if initialized {
+		panic("Failed to run BASS, error id: 14, message: BASS_ERROR_ALREADY")
+	}
+
 	log.Println("Initializing BASS...")
 
 	playbackBufferLength := 100
@@ -61,13 +103,15 @@ func Init(offscreen bool) {
 	deviceId := -1 //default audio device
 	mixerFlags := C.BASS_MIXER_NONSTOP
 
+	targetRate := 44100
 	if offscreen {
-		sampleRate = 48000
+		targetRate = 48000
 		deviceId = 0 //If we're rendering, we don't want BASS to be tied to specific device, especially in headless system
 		mixerFlags |= C.BASS_SAMPLE_FLOAT | C.BASS_STREAM_DECODE
 	}
 
-	if C.BASS_Init(C.int(deviceId), C.DWORD(sampleRate), C.DWORD(0), nil, nil) != 0 {
+	if C.BASS_Init(C.int(deviceId), C.DWORD(targetRate), C.DWORD(0), nil, nil) != 0 {
+		sampleRate = targetRate
 		log.Println("BASS Initialized!")
 		log.Println("BASS Version:       ", parseVersion(int(C.BASS_GetVersion())))
 		log.Println("BASS FX Version:    ", parseVersion(int(C.BASS_FX_GetVersion())))
@@ -79,17 +123,47 @@ func Init(offscreen bool) {
 			log.Println("BASS Audio Latency: ", fmt.Sprintf("%dms", getLatency()))
 		}
 
-		masterMixer = C.BASS_Mixer_StreamCreate(C.DWORD(sampleRate), 2, C.DWORD(mixerFlags))
-		C.BASS_ChannelSetAttribute(masterMixer, C.BASS_ATTRIB_BUFFER, 0)
-		C.BASS_ChannelSetDevice(masterMixer, C.BASS_GetDevice())
+		mixer := C.BASS_Mixer_StreamCreate(C.DWORD(sampleRate), 2, C.DWORD(mixerFlags))
+		C.BASS_ChannelSetAttribute(mixer, C.BASS_ATTRIB_BUFFER, 0)
+		C.BASS_ChannelSetDevice(mixer, C.BASS_GetDevice())
 
 		if !offscreen {
-			C.BASS_ChannelPlay(masterMixer, 0)
+			C.BASS_ChannelPlay(mixer, 0)
 		}
+
+		masterMixer = mixer
+		initialized = true
 	} else {
 		err := GetError()
 		panic(fmt.Sprintf("Failed to run BASS, error id: %d, message: %s", err, err.Message()))
 	}
+}
+
+// Close frees BASS resources and open file handles if Init succeeded.
+// Calling Close when BASS is not initialized or multiple times is a no-op.
+func Close() {
+	bassMu.Lock()
+	defer bassMu.Unlock()
+	if !initialized {
+		return
+	}
+	initialized = false
+	masterMixer = 0
+	// Invalidates every SampleChannel from this BASS instance, including
+	// untracked non-loop channels.
+	bassEpoch++
+
+	// BASS_Free below releases every stream. Mark tracked loop channels freed
+	// so StopLoops/StopSample never pass their stale handles to BASS after a
+	// later Init. Lock ordering: always bassMu -> loopMu.
+	loopMu.Lock()
+	for channel := range loopingStreams {
+		channel.freed = true
+	}
+	clear(loopingStreams)
+	loopMu.Unlock()
+
+	C.BASS_Free()
 }
 
 func parseVersion(version int) string {
