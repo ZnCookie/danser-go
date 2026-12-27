@@ -39,10 +39,29 @@ func QuickRestart() {
 	cmd := exec.Command(danserPath, arguments...)
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
+	if isPipeFile(os.Stdout) {
+		// When launched by the launcher, os.Stdout is the launcher's pipe write
+		// end. Passing it to the replacement instance would keep the launcher's
+		// exec pipe open after this instance exits, and once the launcher's
+		// WaitDelay expires that pipe closes and kills/truncates the replacement's
+		// logging. The replacement still logs to danser.log via StartLogging.
+		cmd.Stdout = nil
+	} else {
+		cmd.Stdout = os.Stdout
+	}
 	cmd.Start()
 
 	goroutines.CallNonBlockMain(func() {
 		gcontext.SetShouldClose(true)
 	})
+}
+
+// isPipeFile reports whether f is backed by a pipe/FIFO rather than a terminal
+// character device or a regular file.
+func isPipeFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeNamedPipe != 0
 }
