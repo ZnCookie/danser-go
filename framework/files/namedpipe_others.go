@@ -70,7 +70,7 @@ func (namedPipe *NamedPipe) Close() (err error) {
 		return
 	}
 
-	return os.Remove(namedPipe.name)
+	return os.Remove(filepath.Join(namedPipe.path, namedPipe.name))
 }
 
 // Name returns a system name of the pipe to use in IPC

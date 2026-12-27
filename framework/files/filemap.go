@@ -2,6 +2,7 @@ package files
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -36,9 +37,16 @@ func NewFileMap(path string) (*FileMap, error) {
 	return fileMap, nil
 }
 
-func (f *FileMap) GetFile(path string) (string, error) {
+func (f *FileMap) GetFile(p string) (string, error) {
 	sPath := strings.ToLower(f.path)
-	fPath := strings.TrimPrefix(strings.ReplaceAll(strings.ToLower(path), "\\", "/"), sPath)
+	fPath := strings.TrimPrefix(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(p)), "\\", "/"), sPath)
+	if fPath == "" {
+		return "", os.ErrNotExist
+	}
+	fPath = path.Clean(fPath)
+	if fPath == "." || fPath == ".." || strings.HasPrefix(fPath, "../") {
+		return "", os.ErrNotExist
+	}
 
 	if resolved, ok := f.pathCache[fPath]; ok {
 		return filepath.Join(f.path, resolved), nil
