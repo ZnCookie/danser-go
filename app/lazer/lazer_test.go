@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wieku/danser-go/app/lazer/realm"
 )
@@ -501,6 +503,34 @@ func (b *syntheticRealmBuilder) uuidRef(labels []string) uint64 {
 	return b.node(false, 1, 1, uint32(payload.Len()), payload.Bytes())
 }
 
+// doubleRef builds a non-null TypeDouble leaf, matching lazer's double
+// properties such as Beatmap.Length/BPM/StarRating.
+func (b *syntheticRealmBuilder) doubleRef(vals []float64) uint64 {
+	bitsVals := make([]uint64, len(vals))
+	for i, v := range vals {
+		bitsVals[i] = math.Float64bits(v)
+	}
+	return b.bits(64, bitsVals)
+}
+
+// timestampRef builds a non-null TypeTimestamp leaf for whole-second UTC
+// values, matching lazer's required DateTimeOffset properties such as
+// BeatmapSet.DateAdded.
+func (b *syntheticRealmBuilder) timestampRef(secs []int64) uint64 {
+	const sentinel = uint64(0x7fffffff)
+	secVals := make([]uint64, 0, len(secs)+1)
+	secVals = append(secVals, sentinel)
+	nanos := make([]uint64, len(secs))
+	for i, s := range secs {
+		secVals = append(secVals, uint64(s))
+		nanos[i] = 0
+	}
+	return b.bits(32, []uint64{
+		b.bits(32, secVals),
+		b.bits(32, nanos),
+	})
+}
+
 type synthCol struct {
 	name    string
 	typ     realm.ColumnType
@@ -603,7 +633,9 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 	})
 	b.addTable("class_BeatmapMetadata", 2, []synthCol{
 		{name: "Title", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Osu Song", "Taiko Song"})},
+		{name: "TitleUnicode", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Osu Song (Unicode)", "Taiko Song (Unicode)"})},
 		{name: "Artist", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Artist A", "Artist B"})},
+		{name: "ArtistUnicode", typ: realm.TypeString, leafRef: b.stringRefs([]string{"Artist A (Unicode)", "Artist B (Unicode)"})},
 		{name: "AudioFile", typ: realm.TypeString, leafRef: b.stringRefs([]string{"audio.mp3", ""})},
 		{name: "BackgroundFile", typ: realm.TypeString, leafRef: b.stringRefs([]string{"", ""})},
 		{name: "Author", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1})},
@@ -617,6 +649,9 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 		{name: "Hidden", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 1, 0})},
 		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1, 2})},
 		{name: "Metadata", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: b.bits(16, []uint64{1, 1, 2})},
+		{name: "StarRating", typ: realm.TypeDouble, leafRef: b.doubleRef([]float64{4.25, 3.5, 5.0})},
+		{name: "BPM", typ: realm.TypeDouble, leafRef: b.doubleRef([]float64{180, 200, 160})},
+		{name: "Length", typ: realm.TypeDouble, leafRef: b.doubleRef([]float64{120000, 60000, 90000})},
 	})
 	set0BMs := b.bits(16, []uint64{0, 1})
 	set1BMs := b.bits(16, []uint64{2})
@@ -626,6 +661,7 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 		{name: "ID", typ: realm.TypeUUID, leafRef: b.uuidRef([]string{"set-osu", "set-taiko"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: b.stringRefs([]string{sha256HexOf("set-osu"), sha256HexOf("set-taiko")})},
 		{name: "OnlineID", typ: realm.TypeInt, leafRef: b.bits(32, []uint64{500, 600})},
+		{name: "DateAdded", typ: realm.TypeTimestamp, leafRef: b.timestampRef([]int64{1700000000, 1700000100})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: b.bits(1, []uint64{0, 0})},
 		{name: "Beatmaps", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{set0BMs, set1BMs})},
 		{name: "Files", typ: realm.TypeLink, attr: realm.AttrList, leafRef: b.bits(32, []uint64{set0Files, set1Files})},
@@ -652,6 +688,15 @@ func TestBeatmapsWithOptionsAndFindBeatmap(t *testing.T) {
 	}
 	if len(resolved) != 1 || !resolved[0].OSU.Exists || !resolved[0].Audio.Exists || len(resolved[0].SetFiles) != 2 {
 		t.Fatalf("unexpected resolved beatmaps: %+v", resolved)
+	}
+	if resolved[0].TitleUnicode != "Osu Song (Unicode)" || resolved[0].ArtistUnicode != "Artist A (Unicode)" {
+		t.Fatalf("unexpected unicode metadata: %+v", resolved[0])
+	}
+	if resolved[0].StarRating != 4.25 || resolved[0].BPM != 180 || resolved[0].Length != 120000 {
+		t.Fatalf("unexpected double metadata: %+v", resolved[0])
+	}
+	if !resolved[0].SetDateAdded.Equal(time.Unix(1700000000, 0).UTC()) {
+		t.Fatalf("SetDateAdded = %v, want 1700000000", resolved[0].SetDateAdded)
 	}
 
 	// FindBeatmap matches by onlineID and case-insensitive MD5.
