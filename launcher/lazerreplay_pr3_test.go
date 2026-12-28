@@ -76,7 +76,7 @@ func buildReplayListFilterRealm(t *testing.T) (string, [5]string) {
 		{name: "Artist", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"Artist", "Artist", "Artist", "Artist", "Artist"})},
 	})
 	rb.addTable("class_Beatmap", 5, []testSynthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"bm-0", "bm-1", "bm-2", "bm-3", "bm-4"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: rb.uuidRef([]string{"bm-0", "bm-1", "bm-2", "bm-3", "bm-4"})},
 		{name: "DifficultyName", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"Easy", "Easy", "Easy", "Easy", "Easy"})},
 		{name: "MD5Hash", typ: realm.TypeString, leafRef: rb.stringRefs(md5s)},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs(fileHashes)},
@@ -85,13 +85,13 @@ func buildReplayListFilterRealm(t *testing.T) (string, [5]string) {
 		{name: "Ruleset", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: rb.bits(16, []uint64{1, 1, 1, 1, 1})},
 		{name: "Metadata", typ: realm.TypeLink, attr: realm.AttrNullable, leafRef: rb.bits(16, []uint64{1, 2, 3, 4, 5})},
 	})
-	setIDs, setHashes := make([]string, 5), make([]string, 5)
+	setIDs := []string{"set-0", "set-1", "set-2", "set-3", "set-4"}
+	setHashes := make([]string, 5)
 	for i := 0; i < 5; i++ {
-		setIDs[i] = "set-" + string(rune('0'+i))
 		setHashes[i] = strings.Repeat(string(rune('a'+i)), 64)
 	}
 	rb.addTable("class_BeatmapSet", 5, []testSynthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs(setIDs)},
+		{name: "ID", typ: realm.TypeUUID, leafRef: rb.uuidRef(setIDs)},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs(setHashes)},
 		{name: "OnlineID", typ: realm.TypeInt, leafRef: rb.bits(32, []uint64{11, 12, 13, 14, 15})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: rb.bits(1, deleteVals)},

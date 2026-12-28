@@ -547,6 +547,32 @@ func (b *testRealmBuilder) stringRefs(vals []string) uint64 {
 	return b.bits(32, refs)
 }
 
+// testUUIDBytes maps a short fixture label to the 16 stored UUID bytes, so
+// launcher fixtures use the same Guid/TypeUUID layout as real lazer IDs.
+func testUUIDBytes(label string) [16]byte {
+	var slot [16]byte
+	copy(slot[:], []byte(label))
+	return slot
+}
+
+// uuidRef builds a non-null TypeUUID ArrayFixedBytes block leaf.
+func (b *testRealmBuilder) uuidRef(labels []string) uint64 {
+	const blockSlots = 8
+	var payload bytes.Buffer
+	for start := 0; start < len(labels); start += blockSlots {
+		end := start + blockSlots
+		if end > len(labels) {
+			end = len(labels)
+		}
+		payload.WriteByte(0x00) // null bitmap: every ID slot is present
+		for i := start; i < end; i++ {
+			slot := testUUIDBytes(labels[i])
+			payload.Write(slot[:])
+		}
+	}
+	return b.node(false, 1, 1, uint32(payload.Len()), payload.Bytes())
+}
+
 type testSynthCol struct {
 	name    string
 	typ     realm.ColumnType
@@ -656,7 +682,7 @@ func TestZeroMaterializationAndOnDemandSingleSet(t *testing.T) {
 		{name: "BackgroundFile", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"bg1.png", "bg2.png"})},
 	})
 	rb.addTable("class_Beatmap", 2, []testSynthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"bm-1", "bm-2"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: rb.uuidRef([]string{"bm-1", "bm-2"})},
 		{name: "DifficultyName", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"Easy", "Hard"})},
 		{name: "MD5Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"md5-alpha", "md5-beta"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{osu1Hash, osu2Hash})},
@@ -670,7 +696,7 @@ func TestZeroMaterializationAndOnDemandSingleSet(t *testing.T) {
 	set1Maps := rb.bits(16, []uint64{0})
 	set2Maps := rb.bits(16, []uint64{1})
 	rb.addTable("class_BeatmapSet", 2, []testSynthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"set-1", "set-2"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: rb.uuidRef([]string{"set-1", "set-2"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{set1Hash, set2Hash})},
 		{name: "OnlineID", typ: realm.TypeInt, leafRef: rb.bits(32, []uint64{500, 600})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: rb.bits(1, []uint64{0, 0})},
@@ -869,7 +895,7 @@ func buildTestTwoSetRealm(t *testing.T) (realmPath string) {
 		{name: "BackgroundFile", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"bg1.png", "bg2.png"})},
 	})
 	rb.addTable("class_Beatmap", 2, []testSynthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"bm-1", "bm-2"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: rb.uuidRef([]string{"bm-1", "bm-2"})},
 		{name: "DifficultyName", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"Easy", "Hard"})},
 		{name: "MD5Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"md5-alpha", "md5-beta"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{osu1Hash, osu2Hash})},
@@ -883,7 +909,7 @@ func buildTestTwoSetRealm(t *testing.T) (realmPath string) {
 	set1Maps := rb.bits(16, []uint64{0})
 	set2Maps := rb.bits(16, []uint64{1})
 	rb.addTable("class_BeatmapSet", 2, []testSynthCol{
-		{name: "ID", typ: realm.TypeString, leafRef: rb.stringRefs([]string{"set-1", "set-2"})},
+		{name: "ID", typ: realm.TypeUUID, leafRef: rb.uuidRef([]string{"set-1", "set-2"})},
 		{name: "Hash", typ: realm.TypeString, leafRef: rb.stringRefs([]string{set1Hash, set2Hash})},
 		{name: "OnlineID", typ: realm.TypeInt, leafRef: rb.bits(32, []uint64{500, 600})},
 		{name: "DeletePending", typ: realm.TypeBool, leafRef: rb.bits(1, []uint64{0, 0})},
