@@ -419,7 +419,7 @@ func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *boo
 
 	f.sPatch = fs.String("sPatch", "", i18n.T("Patches the currently loaded settings"))
 
-	f.lazerRealm = fs.String("lazerRealm", "", i18n.T("Specify the path to osu!lazer's client.realm file. Loads beatmaps from osu!lazer without using or modifying danser's beatmap database"))
+	f.lazerRealm = fs.String("lazerRealm", "", i18n.T("Load Lazer beatmaps read-only from osu!lazer's client.realm file"))
 
 	return f
 }

@@ -32,7 +32,7 @@ func initSkin() *skin {
 type skin struct {
 	CurrentSkin       string `combo:"true" comboSrc:"SkinOptions" search:"true" liveedit:"false"`
 	FallbackSkin      string `combo:"true" comboSrc:"SkinOptions" search:"true" liveedit:"false"`
-	UseLazerSkins     bool   `label:"Show Lazer skins" tooltip:"Show legacy skins imported from osu!lazer instead of Stable's Skins folder. New Lazer skin layouts are not supported" liveedit:"false"`
+	UseLazerSkins     bool   `label:"Show Lazer skins" tooltip:"Use legacy skins from osu!lazer (new layouts unsupported)" liveedit:"false"`
 	UseColorsFromSkin bool
 	UseBeatmapColors  bool
 

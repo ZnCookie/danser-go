@@ -744,8 +744,8 @@ func TestSkinOptionsProviderLanguageSwitchReloadsLabels(t *testing.T) {
 	}
 	wantZh := []string{
 		"default",
-		"lazer:dup11111|Same (Lazer 皮肤, dup11111)",
-		"lazer:dup22222|same (Lazer 皮肤, dup22222)",
+		"lazer:dup11111|Same (Lazer, dup11111)",
+		"lazer:dup22222|same (Lazer, dup22222)",
 	}
 	if got, ok := p.options(); !ok || !slices.Equal(got, gotOpts) || !slices.Equal(got, wantZh) {
 		t.Errorf("zh-CN options = (%v, %v), want %v", got, ok, wantZh)

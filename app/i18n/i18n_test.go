@@ -120,10 +120,10 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 	// Lazer data source keys must be present in every map.
 	for _, key := range []string{
 		"Show Lazer maps",
-		"Set the osu!lazer database file in Settings -> General to enable",
+		"Set osu!lazer database in Settings -> General",
 		"Loading Lazer maps...\nThis may take a while...",
 		"Failed to load Lazer maps: %s",
-		"Lazer load failed (hover for details)",
+		"Lazer load failed",
 		"Retry",
 		"Select Lazer replay",
 		"Loading Lazer replays...",
@@ -144,7 +144,7 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 		}
 	}
 	for _, key := range []string{
-		"Specify the path to osu!lazer's client.realm file. Loads beatmaps from osu!lazer without using or modifying danser's beatmap database",
+		"Load Lazer beatmaps read-only from osu!lazer's client.realm file",
 		"Failed to load osu!lazer beatmap: %s",
 		"osu!lazer realm path is empty",
 		"Failed to open osu!lazer database: %s",
@@ -167,19 +167,22 @@ func TestLanguageSwitchingAndTranslation(t *testing.T) {
 	if got := SettingLabel("osu!lazer database file"); got == "osu!lazer database file" {
 		t.Error("zhSettingsLabels missing osu!lazer database file")
 	}
-	if got := SettingTooltip("Path to client.realm inside the osu!lazer data directory. Enables loading beatmaps, replays, and legacy skins from osu!lazer read-only without modifying Lazer files or Stable folders"); got == "Path to client.realm inside the osu!lazer data directory. Enables loading beatmaps, replays, and legacy skins from osu!lazer read-only without modifying Lazer files or Stable folders" {
+	if got := SettingTooltip("Load beatmaps, replays, and legacy skins from osu!lazer (read-only)"); got == "Load beatmaps, replays, and legacy skins from osu!lazer (read-only)" {
 		t.Error("zhSettingsTooltips missing osu!lazer realm tooltip")
 	}
 	if got := SettingLabel("Show Lazer skins"); got == "Show Lazer skins" {
 		t.Error("zhSettingsLabels missing Show Lazer skins")
 	}
-	if got := SettingTooltip("Show legacy skins imported from osu!lazer instead of Stable's Skins folder. New Lazer skin layouts are not supported"); got == "Show legacy skins imported from osu!lazer instead of Stable's Skins folder. New Lazer skin layouts are not supported" {
+	if got := SettingTooltip("Use legacy skins from osu!lazer (new layouts unsupported)"); got == "Use legacy skins from osu!lazer (new layouts unsupported)" {
 		t.Error("zhSettingsTooltips missing Show Lazer skins tooltip")
 	}
 	for _, key := range []string{"Select osu!lazer database file", "osu!lazer database (*.realm)"} {
 		if got := SettingDialog(key); got == key {
 			t.Errorf("zhSettingsDialogs missing %q", key)
 		}
+	}
+	if got := SettingTooltip("1 (lowest quality) to 100 (highest quality)"); got != "1（最低画质）到 100（最高画质）" {
+		t.Errorf("Chinese SettingTooltip VideoToolbox quality = %q", got)
 	}
 }
 
@@ -406,10 +409,10 @@ func TestLazerSkinLabelTranslations(t *testing.T) {
 		args   []any
 		zhWant string
 	}{
-		{"%s (Lazer)", []any{"MySkin"}, "MySkin (Lazer 皮肤)"},
-		{"%s (Lazer, %s)", []any{"MySkin", "abcd1234"}, "MySkin (Lazer 皮肤, abcd1234)"},
-		{"%s (Lazer, hidden)", []any{"MySkin"}, "MySkin (Lazer 皮肤, 已隐藏)"},
-		{"%s (Lazer, unavailable)", []any{"MySkin"}, "MySkin (Lazer 皮肤, 不可用)"},
+		{"%s (Lazer)", []any{"MySkin"}, "MySkin (Lazer)"},
+		{"%s (Lazer, %s)", []any{"MySkin", "abcd1234"}, "MySkin (Lazer, abcd1234)"},
+		{"%s (Lazer, hidden)", []any{"MySkin"}, "MySkin (Lazer, 已隐藏)"},
+		{"%s (Lazer, unavailable)", []any{"MySkin"}, "MySkin (Lazer, 不可用)"},
 	}
 
 	SetLanguage(LangZhCN)

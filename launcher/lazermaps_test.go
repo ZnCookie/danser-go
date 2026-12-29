@@ -1188,7 +1188,7 @@ func TestLocalizedErrorTracksLanguageChanges(t *testing.T) {
 
 	i18n.SetLanguage(i18n.LangEn)
 	enMsg := errLazerRealmNotConfigured.Error()
-	if enMsg != "Set the osu!lazer database file in Settings -> General to enable" {
+	if enMsg != "Set osu!lazer database in Settings -> General" {
 		t.Fatalf("en err = %q", enMsg)
 	}
 
