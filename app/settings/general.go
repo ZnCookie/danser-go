@@ -33,7 +33,7 @@ type general struct {
 	OsuReplaysDir string `long:"true" label:"osu! Replays directory" path:"Select osu! Replays directory" tooltip:"Don't use replays directory inside danser's directory!"`
 
 	// Path to osu!lazer's client.realm database file
-	OsuLazerRealmPath string `long:"true" label:"osu!lazer database file" file:"Select osu!lazer database file" filter:"osu!lazer database (*.realm)|realm" tooltip:"Path to client.realm inside the osu!lazer data directory. Enables loading beatmaps, replays, and legacy skins from osu!lazer read-only without modifying Lazer files or Stable folders"`
+	OsuLazerRealmPath string `long:"true" label:"osu!lazer database file" file:"Select osu!lazer database file" filter:"osu!lazer database (*.realm)|realm" tooltip:"Load beatmaps, replays, and legacy skins from osu!lazer (read-only)"`
 
 	// Whether discord should show that danser is on
 	DiscordPresenceOn bool `label:"Discord Rich Presence"`

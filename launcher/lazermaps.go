@@ -54,7 +54,7 @@ func (e *localizedWrapError) Is(target error) bool {
 }
 
 var (
-	errLazerRealmNotConfigured = localizedError{key: "Set the osu!lazer database file in Settings -> General to enable"}
+	errLazerRealmNotConfigured = localizedError{key: "Set osu!lazer database in Settings -> General"}
 	errLazerNoLocalReplay      = localizedError{key: "No local replay file for this score"}
 	errLazerBeatmapUnavailable = localizedError{key: "The beatmap for this Lazer replay is not available"}
 	errLazerRealmChanged       = localizedError{key: "osu!lazer database changed while loading beatmaps; try again"}

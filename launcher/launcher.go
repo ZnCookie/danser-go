@@ -1327,7 +1327,7 @@ func (l *launcher) selectReplay() {
 
 	if showDisabledTooltip {
 		imgui.PushFont(Font, 20)
-		setTooltip(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
+		setTooltip(i18n.T("Set osu!lazer database in Settings -> General"))
 		imgui.PopFont()
 	}
 
@@ -1732,7 +1732,7 @@ func (l *launcher) drawLazerSourceToggle() {
 	if !hasPath {
 		imgui.EndDisabled()
 		if imgui.IsItemHoveredV(imgui.HoveredFlagsAllowWhenDisabled) {
-			setTooltip(i18n.T("Set the osu!lazer database file in Settings -> General to enable"))
+			setTooltip(i18n.T("Set osu!lazer database in Settings -> General"))
 		}
 	}
 
@@ -1749,7 +1749,7 @@ func (l *launcher) drawLazerSourceToggle() {
 		}
 
 		imgui.PushStyleColorVec4(imgui.ColText, vec4(1, 0.4, 0.4, 1))
-		imgui.TextUnformatted(i18n.T("Lazer load failed (hover for details)"))
+		imgui.TextUnformatted(i18n.T("Lazer load failed"))
 		imgui.PopStyleColor()
 		if imgui.IsItemHovered() {
 			setTooltip(i18n.Tf("Failed to load Lazer maps: %s", l.lazerMapsErr))
