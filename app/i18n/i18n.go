@@ -13,9 +13,11 @@ const (
 )
 
 var (
-	mu             sync.RWMutex
-	configuredLang = LangAuto
-	activeLang     = LangEn
+	mu                     sync.RWMutex
+	configuredLang         = LangAuto
+	activeLang             = LangEn
+	systemLanguageDetector = detectSystemLanguage
+	langSeq                uint64
 )
 
 func init() {
@@ -42,13 +44,31 @@ func SetLanguage(lang string) {
 	norm := NormalizeLanguage(lang)
 
 	mu.Lock()
+	langSeq++
+	seq := langSeq
+	detector := systemLanguageDetector
+
+	if norm != LangAuto {
+		configuredLang = norm
+		activeLang = norm
+		mu.Unlock()
+		return
+	}
+	mu.Unlock()
+
+	if detector == nil {
+		detector = detectSystemLanguage
+	}
+	resolved := detector()
+
+	mu.Lock()
 	defer mu.Unlock()
 
-	configuredLang = norm
-	if norm == LangAuto {
-		activeLang = detectSystemLanguage()
-	} else {
-		activeLang = norm
+	// Only publish a resolved "auto" language if no later SetLanguage call
+	// superseded this one while detection was running outside the lock.
+	if langSeq == seq {
+		configuredLang = norm
+		activeLang = resolved
 	}
 }
 

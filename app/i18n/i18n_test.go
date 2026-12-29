@@ -1,6 +1,9 @@
 package i18n
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestNormalizeLanguage(t *testing.T) {
 	cases := map[string]string{
@@ -417,5 +420,115 @@ func TestLazerSkinLabelTranslations(t *testing.T) {
 	SetLanguage(LangEn)
 	if got := Tf("%s (Lazer, hidden)", "MySkin"); got != "MySkin (Lazer, hidden)" {
 		t.Errorf("English Tf fallback = %q, want %q", got, "MySkin (Lazer, hidden)")
+	}
+}
+
+func TestSetLanguageDoesNotHoldLockDuringSystemDetection(t *testing.T) {
+	origLang := GetConfiguredLanguage()
+	origDetector := systemLanguageDetector
+	t.Cleanup(func() {
+		systemLanguageDetector = origDetector
+		SetLanguage(origLang)
+	})
+
+	SetLanguage(LangEn)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	systemLanguageDetector = func() string {
+		// Calling read helpers synchronously inside the detector would deadlock
+		// immediately if SetLanguage held mu.Lock().
+		if got := GetLanguage(); got != LangEn {
+			t.Errorf("GetLanguage() during detection = %q, want %q", got, LangEn)
+		}
+		if got := T("Select map"); got != "Select map" {
+			t.Errorf("T() during detection = %q, want Select map", got)
+		}
+		close(entered)
+		<-release
+		return LangZhCN
+	}
+
+	done := make(chan struct{})
+	go func() {
+		SetLanguage(LangAuto)
+		close(done)
+	}()
+
+	<-entered
+
+	readerDone := make(chan struct{})
+	go func() {
+		if got := GetLanguage(); got != LangEn {
+			t.Errorf("concurrent GetLanguage() = %q, want %q", got, LangEn)
+		}
+		if got := T("Select map"); got != "Select map" {
+			t.Errorf("concurrent T() = %q, want Select map", got)
+		}
+		close(readerDone)
+	}()
+
+	<-readerDone
+	close(release)
+	<-done
+
+	if got := GetConfiguredLanguage(); got != LangAuto {
+		t.Fatalf("GetConfiguredLanguage() = %q, want %q", got, LangAuto)
+	}
+	if got := GetLanguage(); got != LangZhCN {
+		t.Fatalf("GetLanguage() = %q, want %q", got, LangZhCN)
+	}
+}
+
+func TestSetLanguageAutoDoesNotOverwriteLaterExplicitLanguage(t *testing.T) {
+	origLang := GetConfiguredLanguage()
+	origDetector := systemLanguageDetector
+	t.Cleanup(func() {
+		systemLanguageDetector = origDetector
+		SetLanguage(origLang)
+	})
+
+	SetLanguage(LangEn)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	systemLanguageDetector = func() string {
+		close(entered)
+		<-release
+		return LangZhCN
+	}
+
+	autoDone := make(chan struct{})
+	go func() {
+		SetLanguage(LangAuto)
+		close(autoDone)
+	}()
+
+	<-entered
+
+	explicitDone := make(chan struct{})
+	go func() {
+		SetLanguage(LangEn)
+		close(explicitDone)
+	}()
+
+	select {
+	case <-explicitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetLanguage(LangEn) blocked behind in-flight auto detection")
+	}
+
+	close(release)
+	select {
+	case <-autoDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetLanguage(LangAuto) did not finish after releasing detection")
+	}
+
+	if got := GetConfiguredLanguage(); got != LangEn {
+		t.Errorf("GetConfiguredLanguage() = %q, want %q", got, LangEn)
+	}
+	if got := GetLanguage(); got != LangEn {
+		t.Errorf("GetLanguage() = %q, want %q", got, LangEn)
 	}
 }
