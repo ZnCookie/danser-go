@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package launcher
 
@@ -77,9 +77,19 @@ func testLauncherSignalTerminates(t *testing.T, sig syscall.Signal) {
 		envLauncherSignalReady+"="+readyFile,
 		envLauncherSignalChildPID+"="+childPIDFile,
 	)
+	// Some CI runners and shells ignore SIGHUP/SIGINT (SIG_IGN), which execve
+	// preserves. Temporarily catching sig resets it to SIG_DFL across execve so
+	// the helper always sees the default disposition. Do this unconditionally:
+	// signal.Notify clears Go's internal ignored flag and signal.Stop does not
+	// restore it, so signal.Ignored can return false on later runs even though
+	// the inherited disposition is still SIG_IGN.
+	resetCh := make(chan os.Signal, 1)
+	signal.Notify(resetCh, sig)
+	defer signal.Stop(resetCh)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	signal.Stop(resetCh)
 
 	waitCh := make(chan error, 1)
 	go func() {
