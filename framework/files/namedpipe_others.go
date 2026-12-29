@@ -8,13 +8,11 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/wieku/danser-go/framework/util"
 )
 
 type NamedPipe struct {
-	file *os.File
+	handle *namedPipeHandle
 
 	path string
 	name string
@@ -39,33 +37,29 @@ func NewNamedPipe(path, name string) (*NamedPipe, error) {
 		return nil, err
 	}
 
-	file, err := os.OpenFile(fPath, os.O_RDWR, os.ModeNamedPipe)
+	handle, err := openNamedPipeHandle(fPath)
 	if err != nil {
-		return nil, err
-	}
-
-	_, err = unix.FcntlInt(file.Fd(), unix.F_SETPIPE_SZ, 65536)
-	if err != nil {
+		_ = os.Remove(fPath)
 		return nil, err
 	}
 
 	return &NamedPipe{
-		file: file,
-		path: path,
-		name: name,
+		handle: handle,
+		path:   path,
+		name:   name,
 	}, nil
 }
 
 func (namedPipe *NamedPipe) Read(p []byte) (n int, err error) {
-	return namedPipe.file.Read(p)
+	return namedPipe.handle.Read(p)
 }
 
 func (namedPipe *NamedPipe) Write(p []byte) (n int, err error) {
-	return namedPipe.file.Write(p)
+	return namedPipe.handle.Write(p)
 }
 
 func (namedPipe *NamedPipe) Close() (err error) {
-	err = namedPipe.file.Close()
+	err = namedPipe.handle.Close()
 	if err != nil {
 		return
 	}

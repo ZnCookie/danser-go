@@ -126,6 +126,7 @@ func saveFFmpegStopState(t *testing.T) {
 // blockingWriteCloser blocks every Write until Close is called. It simulates a
 // pipe whose consumer stopped reading while the writer is still busy.
 type blockingWriteCloser struct {
+	startOnce sync.Once
 	started   chan struct{}
 	unblock   chan struct{}
 	closeOnce sync.Once
@@ -140,10 +141,9 @@ func newBlockingWriteCloser() *blockingWriteCloser {
 }
 
 func (b *blockingWriteCloser) Write(p []byte) (int, error) {
-	select {
-	case b.started <- struct{}{}:
-	default:
-	}
+	b.startOnce.Do(func() {
+		close(b.started)
+	})
 	<-b.unblock
 	return 0, errors.New("writer closed")
 }
