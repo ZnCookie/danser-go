@@ -15,20 +15,16 @@
 danser-go is a GUI/CLI visualisation tool for osu!standard maps. It can also record osu! mode (stable and lazer) replays to mp4.
 
 > [!IMPORTANT]
-> This repository is an **unofficial fork** of [Wieku/danser-go](https://github.com/Wieku/danser-go), not the official version of danser. If you encounter any issues while using this fork, **please report them in [this repository's Issues](https://github.com/ZnCookie/danser-go/issues) and do not report them directly to upstream** (unless you have verified that the issue also occurs in the official release).
+> This is an **unofficial fork** of [Wieku/danser-go](https://github.com/Wieku/danser-go). Report issues to [this repository's Issues](https://github.com/ZnCookie/danser-go/issues), not upstream.
 
 As danser is in development phase, some things may break. If that happens please fill an issue with as much detail as possible.
 
-**WARNING**: Because of MacOS' poor OpenGL support, danser-go won't run on that platform. Please use dual-booted Windows/Linux instead.
-
 ## Differences from upstream
 
-This repository is an unofficial fork of [Wieku/danser-go](https://github.com/Wieku/danser-go), differing mainly in:
-
-* **Language and fonts**: Adds Simplified Chinese UI, `-lang` / `DANSER_LANG` switching with bilingual search, and CJK font auto-discovery and merging.
-* **Lazer integration**: Adds read-only `client.realm` support (`-lazerRealm` and launcher Lazer map/replay/skin browsing) plus the read-only `tools/lazerinspect` utility.
-* **Updates and releases**: Disables automatic update checks by default, points updates and release links to `ZnCookie/danser-go`, and uses fork-specific version and release rules.
-* **General fixes**: Includes extra BASS, OpenGL/SDL, settings reload, beatmap parser, FFmpeg, and child-process fixes and optimizations. Report issues in this repository's Issues.
+* **Language and fonts**: Simplified Chinese UI, `-lang` / `DANSER_LANG` switching, and CJK fonts.
+* **Lazer integration**: Read-only `client.realm` support (`-lazerRealm`, Lazer maps/replays/skins in the launcher, and `tools/lazerinspect`).
+* **Updates and releases**: Auto-update is off by default; releases are published on `ZnCookie/danser-go`.
+* **macOS support (experimental)**: Apple Silicon macOS 26+, VideoToolbox encoding. Ad-hoc signed only (if Gatekeeper blocks it: `xattr -dr com.apple.quarantine <dir>`).
 
 ## Examples
 * [Omoi - Chiisana Koi no Uta (Synth Rock Cover) [Kroytz's EX EX] - TAG2 Mirror Collage](https://youtu.be/Vo0Pbpu113Y)
@@ -41,7 +37,7 @@ This repository is an unofficial fork of [Wieku/danser-go](https://github.com/Wi
 
 ## Running Danser
 
-You can download the newest Windows/Linux 64-bit binaries from [releases](https://github.com/ZnCookie/danser-go/releases) (upstream English builds are available at [Wieku/danser-go releases](https://github.com/Wieku/danser-go/releases)).
+Download Windows/Linux 64-bit binaries (and experimental macOS arm64 builds when available) from [Releases](https://github.com/ZnCookie/danser-go/releases).
 
 After unpacking it to your desired directory, you need to run it using launcher (using `danser` executable) or
 a command-line application/terminal:
@@ -59,15 +55,14 @@ danser-cli <arguments>
 If you try to run *danser-cli* without any arguments there's a surprise waiting for you ;)
 
 ## CLI run arguments
-* `-lang=zh-CN` - sets the language of CLI help and messages (`auto`, `en`, `zh-CN`); defaults to `auto` (uses `DANSER_LANG` when non-`auto`, otherwise system/locale settings)
+* `-lang=zh-CN` - CLI language (`auto`, `en`, `zh-CN`; default `auto`, or `DANSER_LANG`)
 * `-artist="NOMA"` or `-a="NOMA"`
 * `-title="Brain Power"` or `-t="Brain Power"`
 * `-difficulty="Overdrive"` or `-d="Overdrive"`
 * `-creator="Skystar"` or `-c="Skystar"`
 * `-md5=hash` - overrides all map selection arguments and attempts to find `.osu` file matching the specified MD5 hash
 * `-id=433005` - overrides all map selection arguments and attempts to find `.osu` file with matching BeatmapID (not BeatmapSetID!)
-* `-lazerRealm="/path/to/osu!lazer/client.realm"` - loads the beatmap from osu!lazer's read-only `client.realm` database instead of Stable's `Songs` folder and danser's beatmap database (use with `-md5` or `-id`, or pass `-replay` to look up by the replay's MD5). The referenced `files/` directory next to `client.realm` is read as-is; beatmap sets (and selected Lazer skins) are materialized on demand into a temporary session directory under `<danser data dir>/lazer-cache` and cleaned up on exit, never written back to the Lazer installation, Stable folders, or danser's database. The launcher passes this automatically when "Show Lazer maps" is enabled on the main screen (or when selecting a replay via "Select Lazer replay").
-  When "Show Lazer maps" is enabled with a configured `client.realm` path in the launcher, danser does **not** scan the Stable beatmap database at startup; it is loaded lazily on demand when switching back to Stable maps or when a replay lookup misses the loaded maps. Do **not** manually edit files inside `lazer-cache/`: materialized media files may be hard links sharing the same inode with osu!lazer's read-only source `files/` blobs (editing them in place could modify lazer files), and `lazer-cache` contents are managed, evicted, and reclaimed automatically by danser.
+* `-lazerRealm="/path/to/osu!lazer/client.realm"` - load osu!lazer maps read-only (with `-md5`/`-id`/`-replay` or the launcher). Do not edit `lazer-cache/` (files may hard-link Lazer blobs).
 * `-cursors=2` - number of cursors used in mirror collage
 * `-tag=2` - number of cursors in TAG mode
 * `-speed=1.5` - music speed. Value of 1.5 is equal to osu!'s DoubleTime mod. Ignored if in `-play` mode with speed changing mods
@@ -75,7 +70,7 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
   with speed 1.5
 * `-settings=name` - settings filename - for example `settings/name.json` instead of `settings/default.json`
 * `-debug` - shows additional info when running Danser, overrides `Graphics.ShowFPS` setting
-* `-gldebug` - turns on OpenGL debug logging (may reduce performance heavily)
+* `-gldebug` - enable OpenGL debug logging (slow)
 * `-play` - play through the map in osu!standard mode
 * `-skip` - skips map's intro like in osu!
 * `-start=20.5` - start the map at a given time (in seconds)
@@ -93,10 +88,10 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
   trigger cursordance with replay UI. Does not override `-replay` mods (use `-mods2` to override replay mods)
 * `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - displays the map with given mods. It's using lazer's mod structure to support mod settings. If specified, it will override `-replay` mods. As above, adding AT will
   trigger cursordance with replay UI
-* `-skin` - overrides `Skin.CurrentSkin` in settings (also accepts `lazer:<ID>`, which requires `-lazerRealm` or `General.OsuLazerRealmPath` and appears in the launcher Settings dropdown when "Show Lazer skins" is enabled; only legacy user skins from osu!lazer are supported, new lazer skin layouts are not)
+* `-skin` - overrides `Skin.CurrentSkin` in settings (also accepts `lazer:<ID>` with `-lazerRealm` for legacy Lazer skins)
 * `-cs`, `-ar`, `-od`, `-hp` - overrides maps' difficulty settings (values outside of osu!'s normal limits accepted). Ignored if DA (Difficulty Adjust) mod is specified in `-mods2`
-* `-nodbcheck` - skips full database validation and only imports new beatmap sets (useful on slow drives)
-* `-noupdatecheck` - skips checking GitHub for updates on startup (default; pass `-noupdatecheck=false` to enable update checks)
+* `-nodbcheck` - skips full database validation and only imports new beatmap sets
+* `-noupdatecheck` - skips checking for updates (default; use `-noupdatecheck=false` to enable)
 * `-ss=20.5` - creates a screenshot at the given time in .png format
 * `-quickstart` - skips intro (`-skip` flag), sets `LeadInTime` and `LeadInHold` to 0.
 * `-offset=20` - local audio offset in ms, applies to recordings unlike `Audio.Offset`. ~~Inverted compared to stable~~ not anymore.
@@ -126,10 +121,11 @@ You need to clone it or download as a .zip (and unpack it to desired directory)
 
 #### Prerequisites
 
-* 64-bit [Go](https://go.dev/dl/) matching [go.mod](go.mod) (currently Go `1.27.0` with toolchain `go1.27.2`; with the default `GOTOOLCHAIN=auto`, Go can download the required toolchain on first build)
+* 64-bit [Go](https://go.dev/dl/) matching [go.mod](go.mod) (`1.27.0` / toolchain `go1.27.2`)
 * gcc/g++ (Linux/Unix), [WinLibs](http://winlibs.com/) MSVCRT+POSIX (Windows, TDM-GCC won't work, mingw-w64 is outdated)
 * OpenGL library (shipped with drivers, `libgl1-mesa-dev` when building on Linux servers)
 * xorg-dev, libgtk-3 and libgtk-3-dev (Linux)
+* macOS (experimental): Apple Silicon macOS 26+, Xcode CLT (`clang`), Homebrew (`meson ninja cmake bison flex llvm libclc spirv-llvm-translator spirv-tools pkg-config`), and [scripts/build-deps-macos-arm64.sh](scripts/build-deps-macos-arm64.sh) (package with `dist-macos.sh`)
 
 #### Building and running the project
 
@@ -141,7 +137,7 @@ When you're running it for the first time or if you made any changes type:
 go build
 ```
 
-This will download the required Go toolchain (when needed and enabled) and compile dependencies automatically.
+This will automatically download and build needed dependencies.
 
 Afterwards type:
 
@@ -150,7 +146,7 @@ Afterwards type:
 ```
 
 Running without arguments (as opposed in [Running Danser](#running-danser)) will give you the launcher, though you can't
-use drag&drop on the executable to preload a replay. If that ability is desired, build danser using dist scripts.
+use drag&drop on the executable to preload a replay. If that ability is desired, build danser using dist scripts (on macOS, drop replays inside the launcher window or pass them via CLI).
 
 
 ## Credits and License
