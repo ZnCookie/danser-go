@@ -1,11 +1,41 @@
 package settings
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/wieku/danser-go/framework/env"
 )
+
+func TestLoadConfigPreservesUserPaths(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	err := os.WriteFile(configPath, []byte(`{"General":{"OsuSongsDir":"/custom/songs","OsuSkinsDir":"/custom/skins","OsuReplaysDir":"/custom/replays"}}`), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	file, err := os.Open(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	cfg, err := LoadConfig(file)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+
+	if cfg.General.OsuSongsDir != "/custom/songs" {
+		t.Errorf("OsuSongsDir = %q, want user value", cfg.General.OsuSongsDir)
+	}
+	if cfg.General.OsuSkinsDir != "/custom/skins" {
+		t.Errorf("OsuSkinsDir = %q, want user value", cfg.General.OsuSkinsDir)
+	}
+	if cfg.General.OsuReplaysDir != "/custom/replays" {
+		t.Errorf("OsuReplaysDir = %q, want user value", cfg.General.OsuReplaysDir)
+	}
+}
 
 func TestGetLazerRealmPath(t *testing.T) {
 	env.Init("danser")
