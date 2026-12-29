@@ -4,39 +4,43 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	LangAuto = "auto"
 	LangEn   = "en"
 	LangZhCN = "zh-CN"
+
+	// Default cooldown before retrying a failed auto language probe. Failure
+	// results are not cached as initialized so a transient timeout can recover,
+	// while the cooldown prevents probing on every UI frame during an outage.
+	autoLanguageRetryCooldownDefault = 30 * time.Second
 )
 
 var (
-	mu                     sync.RWMutex
-	configuredLang         = LangAuto
-	activeLang             = LangEn
-	systemLanguageDetector = detectSystemLanguage
-	langSeq                uint64
+	mu                        sync.RWMutex
+	configuredLang            = LangAuto
+	activeLang                = LangEn
+	activeInitialized         bool
+	autoRetryAfter            time.Time
+	autoLanguageRetryCooldown = autoLanguageRetryCooldownDefault
+	systemLanguageDetector    = detectSystemLanguageStatus
+	langSeq                   uint64
 )
 
-func init() {
-	activeLang = detectSystemLanguage()
-}
-
 // NormalizeLanguage normalizes a language tag into one of LangAuto, LangEn, or LangZhCN.
+// Non-auto tags use the same locale boundary rules as environment detection
+// (matchSupportedLocale) so -lang and DANSER_LANG treat e.g. "zhx" identically.
 func NormalizeLanguage(lang string) string {
 	l := strings.ToLower(strings.TrimSpace(lang))
-	switch {
-	case l == "" || l == "auto":
+	if l == "" || l == "auto" {
 		return LangAuto
-	case strings.HasPrefix(l, "zh"):
-		return LangZhCN
-	case strings.HasPrefix(l, "en"):
-		return LangEn
-	default:
-		return LangEn
 	}
+	if norm, ok := matchSupportedLocale(l); ok {
+		return norm
+	}
+	return LangEn
 }
 
 // SetLanguage sets the configured language ("auto", "en", or "zh-CN") and updates the active language.
@@ -47,19 +51,23 @@ func SetLanguage(lang string) {
 	langSeq++
 	seq := langSeq
 	detector := systemLanguageDetector
+	// Explicit SetLanguage calls probe immediately, bypassing any cooldown from
+	// an earlier failed auto probe.
+	autoRetryAfter = time.Time{}
 
 	if norm != LangAuto {
 		configuredLang = norm
 		activeLang = norm
+		activeInitialized = true
 		mu.Unlock()
 		return
 	}
 	mu.Unlock()
 
 	if detector == nil {
-		detector = detectSystemLanguage
+		detector = detectSystemLanguageStatus
 	}
-	resolved := detector()
+	resolved, ok := detector()
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -69,6 +77,13 @@ func SetLanguage(lang string) {
 	if langSeq == seq {
 		configuredLang = norm
 		activeLang = resolved
+		if ok {
+			activeInitialized = true
+			autoRetryAfter = time.Time{}
+		} else {
+			activeInitialized = false
+			autoRetryAfter = time.Now().Add(autoLanguageRetryCooldown)
+		}
 	}
 }
 
@@ -81,10 +96,53 @@ func GetConfiguredLanguage() string {
 }
 
 // GetLanguage returns the active resolved language ("en" or "zh-CN").
+// System language detection is deferred until the first read while in auto
+// mode so explicit -lang flags never spawn subprocesses unnecessarily.
+// A failed probe returns the English fallback immediately without caching it as
+// initialized, retrying only after autoLanguageRetryCooldown has elapsed.
 func GetLanguage() string {
 	mu.RLock()
-	defer mu.RUnlock()
+	if activeInitialized || configuredLang != LangAuto {
+		lang := activeLang
+		mu.RUnlock()
+		return lang
+	}
+	if !autoRetryAfter.IsZero() && time.Now().Before(autoRetryAfter) {
+		lang := activeLang
+		mu.RUnlock()
+		return lang
+	}
+	seq := langSeq
+	detector := systemLanguageDetector
+	mu.RUnlock()
 
+	if detector == nil {
+		detector = detectSystemLanguageStatus
+	}
+	resolved, ok := detector()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if configuredLang != LangAuto {
+		return activeLang
+	}
+	if !activeInitialized {
+		if langSeq == seq {
+			activeLang = resolved
+			if ok {
+				activeInitialized = true
+				autoRetryAfter = time.Time{}
+			} else {
+				activeInitialized = false
+				autoRetryAfter = time.Now().Add(autoLanguageRetryCooldown)
+			}
+			return activeLang
+		}
+		// A concurrent SetLanguage(LangAuto) incremented langSeq and is still
+		// detecting, so activeLang is only the uninitialized placeholder.
+		// Return this call's resolved value without publishing a stale result.
+		return resolved
+	}
 	return activeLang
 }
 

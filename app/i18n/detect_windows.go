@@ -24,3 +24,7 @@ func detectSystemLanguage() string {
 
 	return LangEn
 }
+
+func detectSystemLanguageStatus() (string, bool) {
+	return detectSystemLanguage(), true
+}
