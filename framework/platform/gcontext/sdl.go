@@ -29,14 +29,18 @@ type OptionalProps struct {
 }
 
 var (
-	sdlWindow      *sdl.Window
-	sdlLoaded      atomic.Bool
-	sdlShouldClose atomic.Bool
-	offscreenCtx   bool
-	hovered        bool
-	keyMap         = make(map[sdl.Keycode]bool)
-	kMutex         sync.RWMutex
-	fullscreen     bool
+	sdlWindow         *sdl.Window
+	sdlLoaded         atomic.Bool
+	sdlShouldClose    atomic.Bool
+	offscreenCtx      bool
+	hovered           bool
+	keyMap            = make(map[sdl.Keycode]bool)
+	kMutex            sync.RWMutex
+	fullscreen        bool
+	startProgressWarn sync.Once
+	stopProgressWarn  sync.Once
+	errorProgressWarn sync.Once
+	setProgressWarn   sync.Once
 )
 
 func Initialize(offscreen bool) error {
@@ -356,25 +360,33 @@ func SetTitle(title string) {
 
 func StartProgress() {
 	if err := sdlWindow.SetProgressState(sdl.PROGRESS_STATE_NORMAL); err != nil {
-		panic(err)
+		startProgressWarn.Do(func() {
+			log.Printf("Failed to set progress state (further errors suppressed): %v", err)
+		})
 	}
 }
 
 func StopProgress() {
 	if err := sdlWindow.SetProgressState(sdl.PROGRESS_STATE_NONE); err != nil {
-		panic(err)
+		stopProgressWarn.Do(func() {
+			log.Printf("Failed to clear progress state (further errors suppressed): %v", err)
+		})
 	}
 }
 
 func ErrorProgress() {
 	if err := sdlWindow.SetProgressState(sdl.PROGRESS_STATE_ERROR); err != nil {
-		panic(err)
+		errorProgressWarn.Do(func() {
+			log.Printf("Failed to set error progress state (further errors suppressed): %v", err)
+		})
 	}
 }
 
 func SetProgress(value float32) {
 	if err := sdlWindow.SetProgressValue(value); err != nil {
-		panic(err)
+		setProgressWarn.Do(func() {
+			log.Printf("Failed to set progress value (further errors suppressed): %v", err)
+		})
 	}
 }
 
