@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package i18n
 
@@ -8,4 +8,8 @@ func detectSystemLanguage() string {
 	}
 
 	return LangEn
+}
+
+func detectSystemLanguageStatus() (string, bool) {
+	return detectSystemLanguage(), true
 }

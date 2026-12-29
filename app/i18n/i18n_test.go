@@ -1,22 +1,27 @@
 package i18n
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestNormalizeLanguage(t *testing.T) {
 	cases := map[string]string{
-		"":        LangAuto,
-		"auto":    LangAuto,
-		"AUTO":    LangAuto,
-		"zh":      LangZhCN,
-		"zh-CN":   LangZhCN,
-		"zh_CN":   LangZhCN,
-		"zh-Hans": LangZhCN,
-		"en":      LangEn,
-		"en-US":   LangEn,
-		"fr":      LangEn,
+		"":         LangAuto,
+		"auto":     LangAuto,
+		"AUTO":     LangAuto,
+		"zh":       LangZhCN,
+		"zh-CN":    LangZhCN,
+		"zh_CN":    LangZhCN,
+		"zh-Hans":  LangZhCN,
+		"zhx":      LangEn, // same boundary rule as DANSER_LANG / matchSupportedLocale
+		"zh.UTF-8": LangZhCN,
+		"en":       LangEn,
+		"en-US":    LangEn,
+		"enx":      LangEn,
+		"fr":       LangEn,
 	}
 
 	for in, want := range cases {
@@ -425,9 +430,13 @@ func TestLazerSkinLabelTranslations(t *testing.T) {
 
 func TestSetLanguageDoesNotHoldLockDuringSystemDetection(t *testing.T) {
 	origLang := GetConfiguredLanguage()
+	mu.Lock()
 	origDetector := systemLanguageDetector
+	mu.Unlock()
 	t.Cleanup(func() {
+		mu.Lock()
 		systemLanguageDetector = origDetector
+		mu.Unlock()
 		SetLanguage(origLang)
 	})
 
@@ -435,7 +444,8 @@ func TestSetLanguageDoesNotHoldLockDuringSystemDetection(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	systemLanguageDetector = func() string {
+	mu.Lock()
+	systemLanguageDetector = func() (string, bool) {
 		// Calling read helpers synchronously inside the detector would deadlock
 		// immediately if SetLanguage held mu.Lock().
 		if got := GetLanguage(); got != LangEn {
@@ -446,8 +456,9 @@ func TestSetLanguageDoesNotHoldLockDuringSystemDetection(t *testing.T) {
 		}
 		close(entered)
 		<-release
-		return LangZhCN
+		return LangZhCN, true
 	}
+	mu.Unlock()
 
 	done := make(chan struct{})
 	go func() {
@@ -482,29 +493,48 @@ func TestSetLanguageDoesNotHoldLockDuringSystemDetection(t *testing.T) {
 
 func TestSetLanguageAutoDoesNotOverwriteLaterExplicitLanguage(t *testing.T) {
 	origLang := GetConfiguredLanguage()
+	mu.Lock()
 	origDetector := systemLanguageDetector
+	mu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	autoDone := make(chan struct{})
 	t.Cleanup(func() {
+		// Release the detector and wait for the auto goroutine to exit before
+		// restoring globals so it cannot observe a restored detector.
+		releaseOnce()
+		select {
+		case <-autoDone:
+		case <-time.After(5 * time.Second):
+		}
+		mu.Lock()
 		systemLanguageDetector = origDetector
+		mu.Unlock()
 		SetLanguage(origLang)
 	})
 
 	SetLanguage(LangEn)
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	systemLanguageDetector = func() string {
+	mu.Lock()
+	systemLanguageDetector = func() (string, bool) {
 		close(entered)
 		<-release
-		return LangZhCN
+		return LangZhCN, true
 	}
+	mu.Unlock()
 
-	autoDone := make(chan struct{})
 	go func() {
 		SetLanguage(LangAuto)
 		close(autoDone)
 	}()
 
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetLanguage(LangAuto) did not start system detection")
+	}
 
 	explicitDone := make(chan struct{})
 	go func() {
@@ -518,7 +548,7 @@ func TestSetLanguageAutoDoesNotOverwriteLaterExplicitLanguage(t *testing.T) {
 		t.Fatal("SetLanguage(LangEn) blocked behind in-flight auto detection")
 	}
 
-	close(release)
+	releaseOnce()
 	select {
 	case <-autoDone:
 	case <-time.After(5 * time.Second):
@@ -530,5 +560,179 @@ func TestSetLanguageAutoDoesNotOverwriteLaterExplicitLanguage(t *testing.T) {
 	}
 	if got := GetLanguage(); got != LangEn {
 		t.Errorf("GetLanguage() = %q, want %q", got, LangEn)
+	}
+}
+
+// TestGetLanguageAutoConcurrentDetectionReturnsResolvedLanguage reproduces the
+// startup race where GetLanguage finishes detecting while a concurrent
+// SetLanguage(LangAuto) has already bumped langSeq but has not published
+// activeLang yet. GetLanguage must return its resolved language instead of the
+// uninitialized "en" placeholder and must not publish its stale result.
+func TestGetLanguageAutoConcurrentDetectionReturnsResolvedLanguage(t *testing.T) {
+	mu.Lock()
+	origConfigured := configuredLang
+	origActive := activeLang
+	origInit := activeInitialized
+	origDetector := systemLanguageDetector
+	origSeq := langSeq
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		configuredLang = origConfigured
+		activeLang = origActive
+		activeInitialized = origInit
+		systemLanguageDetector = origDetector
+		langSeq = origSeq
+		mu.Unlock()
+	})
+
+	aEntered := make(chan struct{})
+	aRelease := make(chan struct{})
+	bEntered := make(chan struct{})
+	bRelease := make(chan struct{})
+	aReleaseOnce := sync.OnceFunc(func() { close(aRelease) })
+	bReleaseOnce := sync.OnceFunc(func() { close(bRelease) })
+	defer aReleaseOnce()
+	defer bReleaseOnce()
+
+	var calls atomic.Int32
+	mu.Lock()
+	configuredLang = LangAuto
+	activeLang = LangEn
+	activeInitialized = false
+	langSeq = 0
+	systemLanguageDetector = func() (string, bool) {
+		switch calls.Add(1) {
+		case 1:
+			// A: GetLanguage's lazy detection.
+			close(aEntered)
+			<-aRelease
+		case 2:
+			// B: SetLanguage(LangAuto) detection, started after A entered.
+			close(bEntered)
+			<-bRelease
+		default:
+			t.Errorf("systemLanguageDetector called more than twice")
+		}
+		return LangZhCN, true
+	}
+	mu.Unlock()
+
+	waitFor := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+		}
+	}
+
+	aDone := make(chan string, 1)
+	go func() {
+		aDone <- GetLanguage()
+	}()
+	waitFor("GetLanguage detector entry", aEntered)
+
+	bDone := make(chan struct{})
+	go func() {
+		SetLanguage(LangAuto)
+		close(bDone)
+	}()
+	waitFor("SetLanguage(LangAuto) detector entry", bEntered)
+
+	// B has incremented langSeq but has not published activeLang yet, so
+	// activeInitialized is still false. Let A finish first.
+	aReleaseOnce()
+
+	var gotA string
+	select {
+	case gotA = <-aDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetLanguage did not finish after releasing its detector")
+	}
+	if gotA != LangZhCN {
+		t.Errorf("GetLanguage() = %q during concurrent auto detection, want %q", gotA, LangZhCN)
+	}
+
+	mu.RLock()
+	activeAfterA := activeLang
+	initAfterA := activeInitialized
+	mu.RUnlock()
+	if activeAfterA != LangEn || initAfterA {
+		t.Errorf("stale GetLanguage result published: activeLang=%q activeInitialized=%v, want %q/false", activeAfterA, initAfterA, LangEn)
+	}
+
+	bReleaseOnce()
+	waitFor("SetLanguage(LangAuto) completion", bDone)
+
+	if got := GetConfiguredLanguage(); got != LangAuto {
+		t.Errorf("GetConfiguredLanguage() = %q, want %q", got, LangAuto)
+	}
+	if got := GetLanguage(); got != LangZhCN {
+		t.Errorf("final GetLanguage() = %q, want %q", got, LangZhCN)
+	}
+}
+
+func TestLazySystemLanguageDetection(t *testing.T) {
+	mu.Lock()
+	origConfigured := configuredLang
+	origActive := activeLang
+	origInit := activeInitialized
+	origDetector := systemLanguageDetector
+	origSeq := langSeq
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		configuredLang = origConfigured
+		activeLang = origActive
+		activeInitialized = origInit
+		systemLanguageDetector = origDetector
+		langSeq = origSeq
+		mu.Unlock()
+	})
+
+	calls := 0
+	mu.Lock()
+	configuredLang = LangAuto
+	activeLang = LangEn
+	activeInitialized = false
+	systemLanguageDetector = func() (string, bool) {
+		// Must not hold mu when lazily detecting.
+		mu.RLock()
+		_ = configuredLang
+		mu.RUnlock()
+		calls++
+		return LangZhCN, true
+	}
+	mu.Unlock()
+
+	SetLanguage(LangEn)
+	if calls != 0 {
+		t.Fatalf("explicit SetLanguage(LangEn) invoked detector %d times, want 0", calls)
+	}
+	if got := GetLanguage(); got != LangEn {
+		t.Fatalf("GetLanguage() = %q, want %q", got, LangEn)
+	}
+	if calls != 0 {
+		t.Fatalf("GetLanguage() after explicit SetLanguage invoked detector %d times, want 0", calls)
+	}
+
+	mu.Lock()
+	configuredLang = LangAuto
+	activeLang = LangEn
+	activeInitialized = false
+	mu.Unlock()
+
+	if got := GetLanguage(); got != LangZhCN {
+		t.Fatalf("lazy GetLanguage() = %q, want %q", got, LangZhCN)
+	}
+	if calls != 1 {
+		t.Fatalf("lazy GetLanguage() invoked detector %d times, want 1", calls)
+	}
+	if got := GetLanguage(); got != LangZhCN {
+		t.Fatalf("cached GetLanguage() = %q, want %q", got, LangZhCN)
+	}
+	if calls != 1 {
+		t.Fatalf("cached GetLanguage() invoked detector %d times, want 1", calls)
 	}
 }
