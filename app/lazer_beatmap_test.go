@@ -199,6 +199,7 @@ func TestLazerSessionEnvAndCleanup(t *testing.T) {
 }
 
 func TestCloseHandlerBeforeSDLInitCleansSessionWithoutPanic(t *testing.T) {
+	preservePlayerDisposeState(t)
 	env.Init("danser")
 	t.Cleanup(func() {
 		appClosing.Store(false)
@@ -206,6 +207,11 @@ func TestCloseHandlerBeforeSDLInitCleansSessionWithoutPanic(t *testing.T) {
 	})
 
 	cleanupLazerSession()
+	setPlayer(nil)
+	playerMu.Lock()
+	playerDisposeDone = nil
+	playerMu.Unlock()
+	playerDisposeOK.Store(false)
 	t.Setenv(lazer.EnvSessionCacheDir, "")
 	s := initLazerSession()
 	if err := writeTestFile(filepath.Join(s.Root(), "beatmap-sets", "x", "a.osu"), []byte("x")); err != nil {
@@ -218,6 +224,26 @@ func TestCloseHandlerBeforeSDLInitCleansSessionWithoutPanic(t *testing.T) {
 	if _, err := os.Stat(s.Root()); !os.IsNotExist(err) {
 		t.Fatalf("session dir %q still exists after closeHandler: err=%v", s.Root(), err)
 	}
+}
+
+// preservePlayerDisposeState snapshots and restores player disposal globals.
+// It registers its cleanup before other cleanups so it runs last and restores
+// the exact pre-test state after callers' setPlayer/cleanup calls have run.
+func preservePlayerDisposeState(t *testing.T) {
+	t.Helper()
+	playerMu.Lock()
+	origPlayer := player
+	origDone := playerDisposeDone
+	playerMu.Unlock()
+	origOK := playerDisposeOK.Load()
+
+	t.Cleanup(func() {
+		playerMu.Lock()
+		player = origPlayer
+		playerDisposeDone = origDone
+		playerMu.Unlock()
+		playerDisposeOK.Store(origOK)
+	})
 }
 
 func writeTestFile(path string, data []byte) error {
@@ -299,6 +325,7 @@ var (
 )
 
 func TestDisposeStateAndWaitPlayerDispose(t *testing.T) {
+	preservePlayerDisposeState(t)
 	if !disposeState(nil) {
 		t.Error("disposeState(nil) = false, want true")
 	}
@@ -314,15 +341,8 @@ func TestDisposeStateAndWaitPlayerDispose(t *testing.T) {
 	}
 
 	playerMu.Lock()
-	savedDone := playerDisposeDone
 	playerDisposeDone = nil
 	playerMu.Unlock()
-	t.Cleanup(func() {
-		playerMu.Lock()
-		playerDisposeDone = savedDone
-		playerMu.Unlock()
-		playerDisposeOK.Store(false)
-	})
 
 	if !waitPlayerDispose(10 * time.Millisecond) {
 		t.Error("waitPlayerDispose with nil done = false, want true")
@@ -347,6 +367,7 @@ func TestDisposeStateAndWaitPlayerDispose(t *testing.T) {
 }
 
 func TestShouldCleanupLazerSessionAndCloseHandlerTimeout(t *testing.T) {
+	preservePlayerDisposeState(t)
 	for _, tc := range []struct {
 		loopStopped  bool
 		stateStopped bool
@@ -369,10 +390,13 @@ func TestShouldCleanupLazerSessionAndCloseHandlerTimeout(t *testing.T) {
 		cleanupLazerSession()
 		appClosing.Store(false)
 		gcontext.SetShouldClose(false)
-		playerDisposeOK.Store(false)
 	})
 	appClosing.Store(false)
 	setPlayer(nil)
+	playerMu.Lock()
+	playerDisposeDone = nil
+	playerMu.Unlock()
+	playerDisposeOK.Store(false)
 	t.Setenv(lazer.EnvSessionCacheDir, "")
 
 	s := initLazerSession()
