@@ -359,22 +359,35 @@ func materialize(ctx context.Context, cacheRoot, subDir, kind, key, sourceHash s
 	}
 
 	parent := filepath.Join(absRoot, subDir)
-	if rootParent := filepath.Dir(absRoot); rootParent != absRoot {
-		if err := checkRealDirIfExists(rootParent); err != nil {
-			return MaterializedCache{}, fmt.Errorf("unsafe cache ancestor: %w", err)
+	attemptedOwnerMarker := false
+	if err := retryCachePathOp(opCtx, 12, func() error {
+		if rootParent := filepath.Dir(absRoot); rootParent != absRoot {
+			if err := checkRealDirIfExists(rootParent); err != nil {
+				return fmt.Errorf("unsafe cache ancestor: %w", err)
+			}
 		}
-	}
-	if err := checkRealDirIfExists(absRoot); err != nil {
-		return MaterializedCache{}, fmt.Errorf("unsafe cache root: %w", err)
-	}
-	if err := ensureSessionOwnerMarkers(absRoot); err != nil {
-		return MaterializedCache{}, fmt.Errorf("write session owner marker: %w", err)
+		if err := checkRealDirIfExists(absRoot); err != nil {
+			return fmt.Errorf("unsafe cache root: %w", err)
+		}
+		attemptedOwnerMarker = true
+		if err := ensureSessionOwnerMarkersOnce(absRoot); err != nil {
+			return fmt.Errorf("write session owner marker: %w", err)
+		}
+		if err := checkRealDirIfExists(parent); err != nil {
+			return fmt.Errorf("unsafe cache parent: %w", err)
+		}
+		return nil
+	}); err != nil {
+		if attemptedOwnerMarker {
+			cleanupSessionOwnerMarkersOnce(absRoot)
+		}
+		if ctxErr := materializeContextErr(ctx, opCtx); ctxErr != nil {
+			return MaterializedCache{}, ctxErr
+		}
+		return MaterializedCache{}, err
 	}
 	if err := materializeContextErr(ctx, opCtx); err != nil {
 		return MaterializedCache{}, err
-	}
-	if err := checkRealDirIfExists(parent); err != nil {
-		return MaterializedCache{}, fmt.Errorf("unsafe cache parent: %w", err)
 	}
 	target := filepath.Join(parent, key)
 	unlock := lockTarget(target)
@@ -402,8 +415,11 @@ func materialize(ctx context.Context, cacheRoot, subDir, kind, key, sourceHash s
 		return MaterializedCache{Root: target, Kind: kind, Key: key, SourceHash: want.SourceHash, Files: names, Reused: true}, nil
 	}
 
-	tmp, err := createTempCacheDir(absRoot, parent, key)
+	tmp, err := createTempCacheDir(opCtx, absRoot, parent, key)
 	if err != nil {
+		if ctxErr := materializeContextErr(ctx, opCtx); ctxErr != nil {
+			return MaterializedCache{}, ctxErr
+		}
 		return MaterializedCache{}, err
 	}
 	committed := false
@@ -502,41 +518,38 @@ func materializeContextErr(callerCtx, opCtx context.Context) error {
 }
 
 // createTempCacheDir creates a .tmp-* directory under parent, retrying the whole
-// MkdirAll + MkdirTemp sequence when a concurrent non-recursive os.Remove of an
-// empty lazer-cache parent causes ENOENT inside MkdirAll.
-func createTempCacheDir(absRoot, parent, key string) (string, error) {
+// checks + MkdirAll + MkdirTemp sequence when a concurrent non-recursive
+// os.Remove of an empty lazer-cache parent causes ENOENT or (on Windows)
+// pending-delete ACCESS_DENIED inside directory creation.
+func createTempCacheDir(ctx context.Context, absRoot, parent, key string) (string, error) {
 	rootParent := filepath.Dir(absRoot)
-	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
+	var tmp string
+	err := retryCachePathOp(ctx, 12, func() error {
 		if rootParent != absRoot {
 			if err := checkRealDirIfExists(rootParent); err != nil {
-				return "", fmt.Errorf("unsafe cache ancestor: %w", err)
+				return fmt.Errorf("unsafe cache ancestor: %w", err)
 			}
 		}
 		if err := checkRealDirIfExists(absRoot); err != nil {
-			return "", fmt.Errorf("unsafe cache root: %w", err)
+			return fmt.Errorf("unsafe cache root: %w", err)
 		}
 		if err := checkRealDirIfExists(parent); err != nil {
-			return "", fmt.Errorf("unsafe cache parent: %w", err)
+			return fmt.Errorf("unsafe cache parent: %w", err)
 		}
 		if err := os.MkdirAll(parent, 0o755); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				lastErr = err
-				continue
-			}
-			return "", fmt.Errorf("create cache parent %q: %w", parent, err)
+			return fmt.Errorf("create cache parent %q: %w", parent, err)
 		}
-		tmp, err := os.MkdirTemp(parent, ".tmp-"+key+"-")
-		if err == nil {
-			return tmp, nil
+		dir, err := os.MkdirTemp(parent, ".tmp-"+key+"-")
+		if err != nil {
+			return fmt.Errorf("create temp cache dir: %w", err)
 		}
-		if errors.Is(err, os.ErrNotExist) {
-			lastErr = err
-			continue
-		}
-		return "", fmt.Errorf("create temp cache dir: %w", err)
+		tmp = dir
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("create temp cache dir under %q: parent kept disappearing: %w", parent, lastErr)
+	return tmp, nil
 }
 
 // shouldForceCopy returns true for small text files that callers may edit in
