@@ -68,6 +68,7 @@ var fileList []string
 
 func HandleEvents() {
 	var event sdl.Event
+	needsResize := false
 	for sdl.PollEvent(&event) {
 		switch event.Type {
 		case sdl.EVENT_KEY_DOWN, sdl.EVENT_KEY_UP:
@@ -127,6 +128,18 @@ func HandleEvents() {
 			hovered = true
 		case sdl.EVENT_WINDOW_MOUSE_LEAVE:
 			hovered = false
+		case sdl.EVENT_WINDOW_RESIZED, sdl.EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.EVENT_WINDOW_METAL_VIEW_RESIZED:
+			needsResize = true
+		case sdl.EVENT_WINDOW_DISPLAY_CHANGED, sdl.EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+			// The target display (and thus its refresh rate) may have changed;
+			// invalidate the cached swap interval state so the refresh rate is
+			// re-queried even when the requested interval did not change.
+			if shouldInvalidateSwapInterval(event.Type) {
+				platformInvalidateSwapInterval()
+			}
 		}
+	}
+	if needsResize {
+		platformSyncWindowSize()
 	}
 }

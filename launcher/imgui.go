@@ -458,7 +458,7 @@ func Begin() {
 	x, y := gcontext.GetCursorPosition()
 
 	w, h := int(settings.Graphics.GetWidth()), int(settings.Graphics.GetHeight()) //input.Win.GetFramebufferSize()
-	_, h1 := gcontext.GetFramebufferSize()
+	_, h1 := gcontext.GetLogicalSize()
 
 	scaling := float32(h1) / float32(h)
 

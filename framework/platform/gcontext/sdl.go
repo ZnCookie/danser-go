@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -44,21 +45,22 @@ var (
 )
 
 func Initialize(offscreen bool) error {
-	libPath := filepath.Join(env.LibDir(), "SDL3.dll")
-	if runtime.GOOS != "windows" {
-		libPath = filepath.Join(env.LibDir(), "libSDL3.so")
-	}
+	libDir := env.LibDir()
 
-	if err := sdl.LoadLibrary(libPath); err != nil {
+	configureGraphicsRuntime(libDir, offscreen)
+
+	if err := sdl.LoadLibrary(resolveSDLLibraryPath(libDir, runtime.GOOS, os.Stat)); err != nil {
 		return fmt.Errorf("sdl: couldn't load library: %w", err)
 	}
 	sdlLoaded.Store(true)
 
 	_ = sdl.SetHint(sdl.HINT_MOUSE_FOCUS_CLICKTHROUGH, "1")
 
-	if err := sdl.SetHint("SDL_WINDOWS_DPI_AWARENESS", "derptest"); err != nil {
-		return fmt.Errorf(`sdl: couldn't set hint "SDL_WINDOWS_DPI_AWARENESS": %w`, err)
-	} // we set garbage value here so we can set proper one just before creating the window
+	if runtime.GOOS == "windows" {
+		if err := sdl.SetHint("SDL_WINDOWS_DPI_AWARENESS", "derptest"); err != nil {
+			return fmt.Errorf(`sdl: couldn't set hint "SDL_WINDOWS_DPI_AWARENESS": %w`, err)
+		} // we set garbage value here so we can set proper one just before creating the window
+	}
 
 	if offscreen && runtime.GOOS != "windows" {
 		if err := sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen"); err != nil {
@@ -71,18 +73,70 @@ func Initialize(offscreen bool) error {
 	return sdl.Init(sdl.INIT_VIDEO) // preinitialize to get access to display info - it will be reinitialized during window creation
 }
 
+// resolveSDLLibraryPath selects the SDL3 shared library passed to
+// sdl.LoadLibrary. Release bundles keep it in libDir; macOS Dev builds fall
+// back to libDir/native/darwin-arm64. When no candidate exists, the standard
+// libDir path is returned so the loader reports the usual location.
+func resolveSDLLibraryPath(libDir, goos string, stat func(string) (os.FileInfo, error)) string {
+	for _, dir := range graphicsCandidateDirs(libDir, goos, stat) {
+		path := filepath.Join(dir, sdlLibraryName(goos))
+		if isRegularFile(path, stat) {
+			return path
+		}
+	}
+	return filepath.Join(libDir, sdlLibraryName(goos))
+}
+
+const (
+	sdlPropWindowCreateTitle                   = "SDL.window.create.title"
+	sdlPropWindowCreateWidth                   = "SDL.window.create.width"
+	sdlPropWindowCreateHeight                  = "SDL.window.create.height"
+	sdlPropWindowCreateFlags                   = "SDL.window.create.flags"
+	sdlPropWindowCreateExternalGraphicsContext = "SDL.window.create.external_graphics_context"
+)
+
+type windowPropertySetter interface {
+	SetStringProperty(name, value string) error
+	SetNumberProperty(name string, value int64) error
+	SetBooleanProperty(name string, value bool) error
+}
+
+var _ windowPropertySetter = sdl.PropertiesID(0)
+
+func populateExternalGraphicsWindowProperties(props windowPropertySetter, title string, width, height int, flags sdl.WindowFlags) error {
+	if err := props.SetStringProperty(sdlPropWindowCreateTitle, title); err != nil {
+		return err
+	}
+	if err := props.SetNumberProperty(sdlPropWindowCreateWidth, int64(width)); err != nil {
+		return err
+	}
+	if err := props.SetNumberProperty(sdlPropWindowCreateHeight, int64(height)); err != nil {
+		return err
+	}
+	if err := props.SetNumberProperty(sdlPropWindowCreateFlags, int64(flags)); err != nil {
+		return err
+	}
+	return props.SetBooleanProperty(sdlPropWindowCreateExternalGraphicsContext, true)
+}
+
 func SDLCreateWindow(width, height int, title string, props OptionalProps) {
+
+	// Release window-owned graphics resources before SDL destroys the old
+	// window; otherwise the macOS Metal view can keep using a stale SDL window.
+	platformDestroyWindowGraphics()
 
 	sdl.QuitSubSystem(sdl.INIT_VIDEO)
 
-	if props.ScaleToMonitor {
-		// We want the window to be rescaled
-		if err := sdl.SetHint("SDL_WINDOWS_DPI_AWARENESS", "unaware"); err != nil {
-			return
-		}
-	} else {
-		if err := sdl.SetHint("SDL_WINDOWS_DPI_AWARENESS", ""); err != nil {
-			return
+	if runtime.GOOS == "windows" {
+		if props.ScaleToMonitor {
+			// We want the window to be rescaled
+			if err := sdl.SetHint("SDL_WINDOWS_DPI_AWARENESS", "unaware"); err != nil {
+				return
+			}
+		} else {
+			if err := sdl.SetHint("SDL_WINDOWS_DPI_AWARENESS", ""); err != nil {
+				return
+			}
 		}
 	}
 
@@ -91,15 +145,7 @@ func SDLCreateWindow(width, height int, title string, props OptionalProps) {
 		log.Fatal(err2)
 	}
 
-	_ = sdl.GL_SetAttribute(sdl.GL_FRAMEBUFFER_SRGB_CAPABLE, 1)
-	_ = sdl.GL_SetAttribute(sdl.GL_CONTEXT_MAJOR_VERSION, 3)
-	_ = sdl.GL_SetAttribute(sdl.GL_CONTEXT_MINOR_VERSION, 3)
-	_ = sdl.GL_SetAttribute(sdl.GL_CONTEXT_PROFILE_MASK, sdl.GL_CONTEXT_PROFILE_CORE)
-
-	if props.BuiltinMSAA {
-		_ = sdl.GL_SetAttribute(sdl.GL_MULTISAMPLEBUFFERS, 1)
-		_ = sdl.GL_SetAttribute(sdl.GL_MULTISAMPLESAMPLES, 4)
-	}
+	platformConfigureWindowGraphics(props)
 
 	var flags sdl.WindowFlags
 
@@ -108,7 +154,7 @@ func SDLCreateWindow(width, height int, title string, props OptionalProps) {
 	}
 
 	var err error
-	sdlWindow, err = sdl.CreateWindow(title, width, height, sdl.WINDOW_OPENGL|sdl.WINDOW_HIDDEN|flags)
+	sdlWindow, err = platformCreateWindow(title, width, height, sdl.WINDOW_HIDDEN|flags)
 
 	if err != nil {
 		panic(err)
@@ -175,14 +221,39 @@ func SDLCreateWindow(width, height int, title string, props OptionalProps) {
 		loadIconsSDL(props.IconName)
 	}
 
-	_, err = sdl.GL_CreateContext(sdlWindow)
-	if err != nil {
-		panic(err)
+	platformCreateGLContext(sdlWindow, width, height, props)
+}
+
+// chooseWindowSize selects the window size query used for drawable/framebuffer
+// dimensions (windowDrawableSize, which backs GetFramebufferSize). macOS does
+// not request SDL_WINDOW_HIGH_PIXEL_DENSITY, so its logical and drawable sizes
+// match 1:1 and Size() is used; other platforms use the physical
+// SizeInPixels() size for the GL viewport and screenshots.
+// Cursor coordinates use the logical window size instead (GetCursorPosition,
+// GetLogicalSize, and windowLogicalSize).
+func chooseWindowSize(goos string, logical, pixels func() (int32, int32, error)) (int32, int32, error) {
+	if goos == "darwin" {
+		return logical()
 	}
+	return pixels()
+}
+
+// windowDrawableSize returns the size of the window's drawable/framebuffer.
+func windowDrawableSize(window *sdl.Window, goos string) (int, int, error) {
+	w, h, err := chooseWindowSize(goos, window.Size, window.SizeInPixels)
+	return int(w), int(h), err
+}
+
+// windowLogicalSize returns the window size in the coordinate space used by
+// SDL window Position() and global cursor positions (used by getWindowBounds
+// for cursor clamping). Unlike GetFramebufferSize, this stays in logical/window
+// coordinates on non-macOS platforms too.
+func windowLogicalSize(window *sdl.Window) (int32, int32, error) {
+	return window.Size()
 }
 
 func GetFramebufferSize() (int, int) {
-	w, h, err := sdlWindow.Size()
+	w, h, err := windowDrawableSize(sdlWindow, runtime.GOOS)
 	if err != nil {
 		panic(err)
 	}
@@ -190,13 +261,24 @@ func GetFramebufferSize() (int, int) {
 	return int(w), int(h)
 }
 
-func resolveFullscreenSize(mode *sdl.DisplayMode, sizeInPixels func() (int32, int32, error), desktopMode func() (*sdl.DisplayMode, error)) (int, int, bool) {
+// GetLogicalSize returns the window size in logical coordinates, matching
+// GetCursorPosition().
+func GetLogicalSize() (int, int) {
+	w, h, err := windowLogicalSize(sdlWindow)
+	if err != nil {
+		panic(err)
+	}
+
+	return int(w), int(h)
+}
+
+func resolveFullscreenSize(mode *sdl.DisplayMode, fallbackSize func() (int32, int32, error), desktopMode func() (*sdl.DisplayMode, error)) (int, int, bool) {
 	if mode != nil && mode.W > 0 && mode.H > 0 {
 		return int(mode.W), int(mode.H), true
 	}
 
-	if sizeInPixels != nil {
-		if w, h, err := sizeInPixels(); err == nil && w > 0 && h > 0 {
+	if fallbackSize != nil {
+		if w, h, err := fallbackSize(); err == nil && w > 0 && h > 0 {
 			return int(w), int(h), true
 		}
 	}
@@ -217,7 +299,9 @@ func GetFullscreenModeSize() (int, int, bool) {
 
 	return resolveFullscreenSize(
 		sdlWindow.FullscreenMode(),
-		sdlWindow.SizeInPixels,
+		func() (int32, int32, error) {
+			return chooseWindowSize(runtime.GOOS, sdlWindow.Size, sdlWindow.SizeInPixels)
+		},
 		func() (*sdl.DisplayMode, error) {
 			display := sdl.GetDisplayForWindow(sdlWindow)
 			if display == 0 {
@@ -267,7 +351,7 @@ func GetRelativePosition() (float32, float32) {
 
 func getWindowBounds() (tl, br vector.Vector2f) {
 	xW, yW, _ := sdlWindow.Position()
-	w, h, _ := sdlWindow.SizeInPixels()
+	w, h, _ := windowLogicalSize(sdlWindow)
 
 	return vector.NewVec2f(float32(xW), float32(yW)), vector.NewVec2f(float32(xW)+float32(w), float32(yW)+float32(h))
 }
@@ -554,4 +638,9 @@ func IsMainThread() bool {
 		return false
 	}
 	return sdl.IsMainThread()
+}
+
+// IsSDLLoaded reports whether the SDL3 shared library has been loaded.
+func IsSDLLoaded() bool {
+	return sdlLoaded.Load()
 }
