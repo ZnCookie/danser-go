@@ -18,7 +18,7 @@ import (
 func GLInit(debugLogs bool, additionalExtensions ...string) error {
 	log.Println("Initializing OpenGL...")
 
-	err := gl.Init()
+	err := initGL()
 	if err != nil {
 		return err
 	}

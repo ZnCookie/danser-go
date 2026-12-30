@@ -6,9 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-gl/gl/v3.3-core/gl"
 )
 
 const testEnvLibGLAlwaysSoftware = "LIBGL_ALWAYS_SOFTWARE"
@@ -536,6 +539,231 @@ func TestPlanGraphicsRuntimeEnvEGLPlatformForBothModes(t *testing.T) {
 	}
 }
 
+func TestDarwinEGLConstantsMatchKhronosRegistry(t *testing.T) {
+	data, err := os.ReadFile("egl_darwin.c")
+	if err != nil {
+		t.Fatalf("failed to read egl_darwin.c: %v", err)
+	}
+
+	// The minimal declarations in egl_darwin.c must match the EGL registry.
+	// EGL_CONTEXT_MINOR_VERSION_KHR is 0x30FB; 0x3099 is EGL_MULTISAMPLE_RESOLVE,
+	// so using it as the minor version makes eglCreateContext fail with
+	// EGL_BAD_ATTRIBUTE (0x3004).
+	want := map[string]string{
+		"EGL_PLATFORM_SURFACELESS_MESA":           "0x31DD",
+		"EGL_OPENGL_API":                          "0x30A2",
+		"EGL_OPENGL_BIT":                          "0x0008",
+		"EGL_PBUFFER_BIT":                         "0x0001",
+		"EGL_SURFACE_TYPE":                        "0x3033",
+		"EGL_RENDERABLE_TYPE":                     "0x3040",
+		"EGL_RED_SIZE":                            "0x3024",
+		"EGL_GREEN_SIZE":                          "0x3023",
+		"EGL_BLUE_SIZE":                           "0x3022",
+		"EGL_ALPHA_SIZE":                          "0x3021",
+		"EGL_DEPTH_SIZE":                          "0x3025",
+		"EGL_STENCIL_SIZE":                        "0x3026",
+		"EGL_SAMPLE_BUFFERS":                      "0x3032",
+		"EGL_SAMPLES":                             "0x3031",
+		"EGL_NONE":                                "0x3038",
+		"EGL_WIDTH":                               "0x3057",
+		"EGL_HEIGHT":                              "0x3056",
+		"EGL_CONTEXT_MAJOR_VERSION_KHR":           "0x3098",
+		"EGL_CONTEXT_MINOR_VERSION_KHR":           "0x30FB",
+		"EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR":     "0x30FD",
+		"EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR": "0x00000001",
+	}
+
+	found := make(map[string]bool)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "#define" {
+			continue
+		}
+		name, value := fields[1], fields[2]
+		expected, ok := want[name]
+		if !ok {
+			continue
+		}
+		found[name] = true
+		if !strings.EqualFold(value, expected) {
+			t.Errorf("%s = %s, want %s", name, value, expected)
+		}
+	}
+
+	for name := range want {
+		if !found[name] {
+			t.Errorf("egl_darwin.c is missing #define %s", name)
+		}
+	}
+}
+
+func TestDarwinMetalPresentGLConstantsMatchGLRegistry(t *testing.T) {
+	data, err := os.ReadFile("metal_present_darwin.m")
+	if err != nil {
+		t.Fatalf("failed to read metal_present_darwin.m: %v", err)
+	}
+
+	want := map[string]uint32{
+		"kGL_NO_ERROR":                  gl.NO_ERROR,
+		"kGL_READ_FRAMEBUFFER":          gl.READ_FRAMEBUFFER,
+		"kGL_READ_FRAMEBUFFER_BINDING":  gl.READ_FRAMEBUFFER_BINDING,
+		"kGL_PIXEL_PACK_BUFFER":         gl.PIXEL_PACK_BUFFER,
+		"kGL_PIXEL_PACK_BUFFER_BINDING": gl.PIXEL_PACK_BUFFER_BINDING,
+		"kGL_PACK_ALIGNMENT":            gl.PACK_ALIGNMENT,
+		"kGL_PACK_ROW_LENGTH":           gl.PACK_ROW_LENGTH,
+		"kGL_PACK_SWAP_BYTES":           gl.PACK_SWAP_BYTES,
+		"kGL_PACK_SKIP_ROWS":            gl.PACK_SKIP_ROWS,
+		"kGL_PACK_SKIP_PIXELS":          gl.PACK_SKIP_PIXELS,
+		"kGL_BGRA":                      gl.BGRA,
+		"kGL_UNSIGNED_INT_8_8_8_8_REV":  gl.UNSIGNED_INT_8_8_8_8_REV,
+	}
+
+	found := make(map[string]bool)
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "kGL_") || !strings.Contains(trimmed, "=") {
+			continue
+		}
+		parts := strings.SplitN(trimmed, "=", 2)
+		name := strings.TrimSpace(parts[0])
+		rawVal := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(parts[1]), ","))
+		expected, ok := want[name]
+		if !ok {
+			t.Errorf("metal_present_darwin.m defines unexpected constant %s = %s", name, rawVal)
+			continue
+		}
+		val, err := strconv.ParseUint(rawVal, 0, 32)
+		if err != nil {
+			t.Errorf("failed to parse %s value %q: %v", name, rawVal, err)
+			continue
+		}
+		found[name] = true
+		if uint32(val) != expected {
+			t.Errorf("%s = 0x%04X, want 0x%04X", name, val, expected)
+		}
+	}
+
+	for name := range want {
+		if !found[name] {
+			t.Errorf("metal_present_darwin.m is missing constant %s", name)
+		}
+	}
+}
+
+func TestMetalPresentSwapErrorIsSlotIndependentAndGLPointersCleared(t *testing.T) {
+	data, err := os.ReadFile("metal_present_darwin.m")
+	if err != nil {
+		t.Fatalf("failed to read metal_present_darwin.m: %v", err)
+	}
+	// Git on Windows (core.autocrlf) checks out text files with CRLF.
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+
+	if strings.Contains(src, "Metal presentation slot %d is not initialized") {
+		t.Error("metal_present_darwin.m still formats rotating slot index into swap error; dedup will be bypassed")
+	}
+	const staticErr = `"Metal presentation surface is not initialized"`
+	if got := strings.Count(src, staticErr); got != 2 {
+		t.Errorf("expected 2 static surface-not-initialized swap error sites, found %d", got)
+	}
+
+	shutdownStart := strings.Index(src, "void darwinMetalPresentShutdown(void) {")
+	if shutdownStart < 0 {
+		t.Fatal("darwinMetalPresentShutdown definition not found")
+	}
+	shutdownEnd := strings.Index(src[shutdownStart:], "\n}\n")
+	if shutdownEnd < 0 {
+		t.Fatal("darwinMetalPresentShutdown closing brace not found")
+	}
+	shutdownBody := src[shutdownStart : shutdownStart+shutdownEnd]
+	clearStart := strings.Index(src, "static void clearGLFunctions(void) {")
+	if clearStart < 0 {
+		t.Fatal("clearGLFunctions definition not found")
+	}
+	clearEnd := strings.Index(src[clearStart:], "\n}\n")
+	if clearEnd < 0 {
+		t.Fatal("clearGLFunctions closing brace not found")
+	}
+	clearBody := src[clearStart : clearStart+clearEnd]
+	if !strings.Contains(shutdownBody, "clearGLFunctions();") {
+		t.Error("darwinMetalPresentShutdown does not call clearGLFunctions()")
+	}
+	for _, fn := range []string{"pfn_glGetError", "pfn_glReadPixels", "pfn_glGetIntegerv", "pfn_glBindFramebuffer", "pfn_glBindBuffer", "pfn_glPixelStorei"} {
+		if !strings.Contains(shutdownBody, fn+" = NULL;") && !strings.Contains(clearBody, fn+" = NULL;") {
+			t.Errorf("darwinMetalPresentShutdown does not clear %s", fn)
+		}
+	}
+}
+
+func TestDarwinNativeFailuresReleaseResources(t *testing.T) {
+	readSource := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", name, err)
+		}
+		return strings.ReplaceAll(string(data), "\r\n", "\n")
+	}
+	functionBody := func(t *testing.T, src, signature string) string {
+		t.Helper()
+		start := strings.Index(src, signature)
+		if start < 0 {
+			t.Fatalf("function %q not found", signature)
+		}
+		end := strings.Index(src[start:], "\n}\n")
+		if end < 0 {
+			t.Fatalf("closing brace for %q not found", signature)
+		}
+		return src[start : start+end]
+	}
+
+	egl := readSource("egl_darwin.c")
+	eglInit := functionBody(t, egl, "int darwinEGLInit(const char *lib_dir, int width, int height, int request_msaa, int *used_msaa) {")
+	if strings.Count(eglInit, "unload_egl_library();") < 8 {
+		t.Errorf("darwinEGLInit has %d unload_egl_library() calls, want one per failure path", strings.Count(eglInit, "unload_egl_library();"))
+	}
+	if !strings.Contains(egl, "static void unload_egl_library(void) {") {
+		t.Error("egl_darwin.c is missing unload_egl_library")
+	}
+
+	metal := readSource("metal_present_darwin.m")
+	metalInit := functionBody(t, metal, "int darwinMetalPresentInit(const char *sdl_library_path, void *sdl_window, int width, int height) {")
+	returnCount := strings.Count(metalInit, "return -1;")
+	if returnCount == 0 {
+		t.Fatal("darwinMetalPresentInit has no failure returns")
+	}
+	if got := strings.Count(metalInit, "releaseSDLFallback();"); got != returnCount {
+		t.Errorf("darwinMetalPresentInit has %d releaseSDLFallback() calls, want %d matching failure paths", got, returnCount)
+	}
+	if !strings.Contains(metal, "static void releaseSDLFallback(void) {") {
+		t.Error("metal_present_darwin.m is missing releaseSDLFallback")
+	}
+	swap := functionBody(t, metal, "int darwinMetalPresentSwap(void) {")
+	if !strings.Contains(swap, "Metal presentation bridge is not initialized") {
+		t.Error("darwinMetalPresentSwap does not report an uninitialized bridge distinctly")
+	}
+	if strings.Contains(swap, "return 0;\n    }") {
+		t.Error("darwinMetalPresentSwap still returns 0 (success) for an uninitialized bridge")
+	}
+}
+
+func TestDarwinMetalPresentSemaphoreWaitsAreBounded(t *testing.T) {
+	data, err := os.ReadFile("metal_present_darwin.m")
+	if err != nil {
+		t.Fatalf("failed to read metal_present_darwin.m: %v", err)
+	}
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+
+	if strings.Contains(src, "DISPATCH_TIME_FOREVER") {
+		t.Error("metal_present_darwin.m must not wait on Metal semaphores forever on the main thread")
+	}
+	if !strings.Contains(src, "waitSlotSemaphore(sem, \"acquire slot\")") {
+		t.Error("darwinMetalPresentSwap does not wait for its slot semaphore with a timeout")
+	}
+	if !strings.Contains(src, "kSemaphoreWaitTimeoutNanoseconds") {
+		t.Error("metal_present_darwin.m is missing a semaphore wait timeout constant")
+	}
+}
+
 func TestExtensionCheckErrorDarwinHints(t *testing.T) {
 	err := extensionCheckError("darwin", []string{"GL_ARB_direct_state_access"})
 	if err == nil {
@@ -700,6 +928,221 @@ func TestPlanGraphicsRuntimeEnvTopLevelLibGalliumNonDarwinIgnoresNativeFallback(
 	}
 	if driversPath != libDir {
 		t.Fatalf("linux libDir %s = %q, want %q", graphicsEnvLibGLDriversPath, driversPath, libDir)
+	}
+}
+
+// TestDarwinMetalPresentSemaphoreReleaseContract guards the GPU timeout path:
+// a slot whose wait timed out may still have an in-flight command buffer, so
+// releasing its semaphore can abort libdispatch or signal a freed object.
+func TestDarwinMetalPresentSemaphoreReleaseContract(t *testing.T) {
+	data, err := os.ReadFile("metal_present_darwin.m")
+	if err != nil {
+		t.Fatalf("failed to read metal_present_darwin.m: %v", err)
+	}
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+
+	functionBody := func(t *testing.T, signature string) string {
+		t.Helper()
+		start := strings.Index(src, signature)
+		if start < 0 {
+			t.Fatalf("function %q not found", signature)
+		}
+		end := strings.Index(src[start:], "\n}\n")
+		if end < 0 {
+			t.Fatalf("closing brace for %q not found", signature)
+		}
+		return src[start : start+end]
+	}
+
+	destroy := functionBody(t, "static void destroyMetalPresent(int release_semaphores) {")
+	releaseGuard := strings.Index(destroy, "if (release_semaphores)")
+	if releaseGuard < 0 {
+		t.Fatal("destroyMetalPresent does not check release_semaphores")
+	}
+	releaseCall := strings.Index(destroy, "dispatch_release(")
+	if releaseCall < 0 {
+		t.Fatal("destroyMetalPresent no longer releases slot semaphores")
+	}
+	if releaseCall < releaseGuard {
+		t.Error("destroyMetalPresent calls dispatch_release() without checking release_semaphores")
+	}
+	if !strings.Contains(destroy, "gSlotSemaphores[i] = nil;") {
+		t.Error("destroyMetalPresent does not clear the abandoned semaphore pointer")
+	}
+	if strings.Contains(src, "destroyMetalPresent();") {
+		t.Error("metal_present_darwin.m still calls destroyMetalPresent() without a semaphore release flag")
+	}
+
+	// matchingBrace returns the index of the closing brace matching openBrace.
+	matchingBrace := func(s string, openBrace int) int {
+		depth := 0
+		for i := openBrace; i < len(s); i++ {
+			switch s[i] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+
+	// poolWrapsBody verifies that a function body's first statement is an
+	// @autoreleasepool block whose matching close brace ends the body. Inner
+	// pools and formatting changes are allowed.
+	poolWrapsBody := func(fn string) bool {
+		brace := strings.Index(fn, "{")
+		if brace < 0 {
+			return false
+		}
+		inner := strings.TrimSpace(fn[brace+1:])
+		if !strings.HasPrefix(inner, "@autoreleasepool") {
+			return false
+		}
+		poolBrace := strings.Index(inner, "{")
+		if poolBrace < 0 {
+			return false
+		}
+		closeBrace := matchingBrace(inner, poolBrace)
+		return closeBrace >= 0 && strings.TrimSpace(inner[closeBrace+1:]) == ""
+	}
+
+	// idleGatedDestroy verifies that the first destroyMetalPresent after
+	// darwinMetalPresentWaitIdle() passes a `<expr> ? 1 : 0` argument rather
+	// than an unconditional literal 1. Variable names and spacing are free.
+	idleGatedDestroy := func(fn string) bool {
+		waitIdx := strings.Index(fn, "darwinMetalPresentWaitIdle()")
+		if waitIdx < 0 {
+			return false
+		}
+		rest := fn[waitIdx:]
+		callIdx := strings.Index(rest, "destroyMetalPresent(")
+		if callIdx < 0 {
+			return false
+		}
+		argStart := callIdx + len("destroyMetalPresent(")
+		argEnd := strings.Index(rest[argStart:], ")")
+		if argEnd < 0 {
+			return false
+		}
+		arg := strings.Join(strings.Fields(rest[argStart:argStart+argEnd]), "")
+		return strings.HasSuffix(arg, "?1:0") && len(arg) > len("?1:0")
+	}
+
+	shutdown := functionBody(t, "void darwinMetalPresentShutdown(void) {")
+	if !poolWrapsBody(shutdown) {
+		t.Error("darwinMetalPresentShutdown body is not wrapped in @autoreleasepool")
+	}
+	if !idleGatedDestroy(shutdown) {
+		t.Error("darwinMetalPresentShutdown does not gate semaphore release on the wait result")
+	}
+
+	init := functionBody(t, "int darwinMetalPresentInit(const char *sdl_library_path, void *sdl_window, int width, int height) {")
+	if !poolWrapsBody(init) {
+		t.Error("darwinMetalPresentInit body is not wrapped in @autoreleasepool from the start")
+	}
+	if !idleGatedDestroy(init) {
+		t.Error("darwinMetalPresentInit does not gate old semaphore release on the wait result")
+	}
+
+	setInterval := functionBody(t, "void darwinMetalPresentSetSwapInterval(int interval, double refresh_rate) {")
+	poolIdx := strings.Index(setInterval, "@autoreleasepool")
+	writeIdx := strings.Index(setInterval, "gLayer.displaySyncEnabled =")
+	if poolIdx < 0 || writeIdx < 0 || writeIdx < poolIdx {
+		t.Error("darwinMetalPresentSetSwapInterval does not wrap the displaySyncEnabled write in @autoreleasepool")
+	} else {
+		poolBrace := strings.Index(setInterval[poolIdx:], "{")
+		poolEnd := -1
+		if poolBrace >= 0 {
+			poolEnd = matchingBrace(setInterval, poolIdx+poolBrace)
+		}
+		if poolEnd < 0 || poolEnd < writeIdx {
+			t.Error("gLayer.displaySyncEnabled write is outside the @autoreleasepool scope")
+		}
+	}
+
+	wait := functionBody(t, "static int waitSlotSemaphore(dispatch_semaphore_t sem, const char *context) {")
+	if !strings.Contains(wait, "dispatch_semaphore_wait(sem, deadline) == 0") {
+		t.Error("waitSlotSemaphore no longer reports a successful wait as 0")
+	}
+	compactWait := strings.Join(strings.Fields(wait), "")
+	throttle := strings.Index(compactWait, ">=kSemaphoreTimeoutLogIntervalSeconds")
+	timeoutLog := strings.Index(compactWait, "fprintf(stderr")
+	if throttle < 0 || timeoutLog < 0 || timeoutLog < throttle {
+		t.Error("waitSlotSemaphore timeout logging is not throttled by kSemaphoreTimeoutLogIntervalSeconds")
+	}
+	if strings.Contains(wait, "dispatch_semaphore_signal") {
+		t.Error("waitSlotSemaphore must not signal a semaphore it failed to acquire")
+	}
+}
+
+func TestDarwinEGLReleaseThreadIsResolvedAndCalledBeforeUnload(t *testing.T) {
+	data, err := os.ReadFile("egl_darwin.c")
+	if err != nil {
+		t.Fatalf("failed to read egl_darwin.c: %v", err)
+	}
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+
+	if !strings.Contains(src, "typedef EGLBoolean (*PFNEGLRELEASETHREADPROC)(void);") {
+		t.Error("egl_darwin.c is missing the PFNEGLRELEASETHREADPROC typedef")
+	}
+	if !strings.Contains(src, "static PFNEGLRELEASETHREADPROC pfn_eglReleaseThread = NULL;") {
+		t.Error("egl_darwin.c is missing the pfn_eglReleaseThread pointer")
+	}
+
+	functionBody := func(t *testing.T, signature string) string {
+		t.Helper()
+		start := strings.Index(src, signature)
+		if start < 0 {
+			t.Fatalf("function %q not found", signature)
+		}
+		end := strings.Index(src[start:], "\n}\n")
+		if end < 0 {
+			t.Fatalf("closing brace for %q not found", signature)
+		}
+		return src[start : start+end]
+	}
+
+	load := functionBody(t, "static int load_egl_symbols(void *handle) {")
+	if !strings.Contains(load, `dlsym(handle, "eglReleaseThread")`) {
+		t.Error("load_egl_symbols does not resolve eglReleaseThread")
+	}
+	if strings.Contains(load, "pfn_eglReleaseThread == NULL") {
+		t.Error("eglReleaseThread must be optional and must not fail initialization when missing")
+	}
+
+	clear := functionBody(t, "static void clear_egl_symbols(void) {")
+	if !strings.Contains(clear, "pfn_eglReleaseThread = NULL;") {
+		t.Error("clear_egl_symbols does not clear pfn_eglReleaseThread")
+	}
+
+	destroy := functionBody(t, "static void destroy_egl(void) {")
+	if !strings.Contains(destroy, "if (pfn_eglReleaseThread != NULL)") {
+		t.Error("destroy_egl does not null-check pfn_eglReleaseThread")
+	}
+	terminate := strings.Index(destroy, "pfn_eglTerminate(gDisplay);")
+	releaseThread := strings.Index(destroy, "pfn_eglReleaseThread();")
+	if releaseThread < 0 {
+		t.Fatal("destroy_egl does not call eglReleaseThread")
+	}
+	if terminate < 0 || releaseThread < terminate {
+		t.Error("destroy_egl must call eglReleaseThread after eglTerminate")
+	}
+
+	unload := functionBody(t, "static void unload_egl_library(void) {")
+	clearIdx := strings.Index(unload, "clear_egl_symbols();")
+	closeIdx := strings.Index(unload, "dlclose(gEGLLibrary);")
+	if clearIdx < 0 || closeIdx < 0 || clearIdx > closeIdx {
+		t.Error("unload_egl_library must clear EGL symbols before dlclose")
+	}
+	shutdown := functionBody(t, "void darwinEGLShutdown(void) {")
+	destroyIdx := strings.Index(shutdown, "destroy_egl();")
+	unloadIdx := strings.Index(shutdown, "unload_egl_library();")
+	if destroyIdx < 0 || unloadIdx < 0 || destroyIdx > unloadIdx {
+		t.Error("darwinEGLShutdown must destroy EGL (releasing the thread) before unloading libEGL")
 	}
 }
 
