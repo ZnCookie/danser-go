@@ -1,8 +1,18 @@
 package bass
 
 /*
-#cgo CFLAGS: -I/usr/include -I.
-#cgo LDFLAGS: -Wl,-rpath,$ORIGIN -L${SRCDIR} -L${SRCDIR}/../../ -L/usr/lib/danser -L/usr/lib -lbass -lbass_fx -lbassmix
+// Go's cgo flag safelist rejects -Wl,-rpath,@loader_path and
+// -Wl,-rpath,@executable_path (CVE-2025-22867, golang/go#70923), so the
+// development build points rpath at the module root and native/darwin-arm64.
+// For isolated smoke tests and packaging add -ldflags "-extldflags '-Wl,-rpath,@loader_path
+// -Wl,-rpath,@executable_path'" (not checked by the cgo safelist) or use
+// install_name_tool -add_rpath @loader_path.
+#cgo !darwin CFLAGS: -I/usr/include -I.
+#cgo darwin CFLAGS: -I.
+#cgo !darwin LDFLAGS: -Wl,-rpath,$ORIGIN -L${SRCDIR} -L${SRCDIR}/../../ -L/usr/lib/danser -L/usr/lib -lbass -lbass_fx -lbassmix
+// Search native/darwin-arm64 before the module root so stale .dylib files at the
+// repo root cannot shadow the packaged macOS arm64 native libraries.
+#cgo darwin LDFLAGS: -L${SRCDIR}/../../native/darwin-arm64 -L${SRCDIR} -L${SRCDIR}/../../ -Wl,-rpath,${SRCDIR}/../../native/darwin-arm64 -Wl,-rpath,${SRCDIR}/../../ -lbass -lbass_fx -lbassmix
 #include "bass.h"
 #include "bass_fx.h"
 #include "bassmix.h"
