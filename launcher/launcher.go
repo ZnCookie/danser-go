@@ -27,7 +27,6 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/go-gl/gl/v3.3-core/gl"
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/sqweek/dialog"
 	"github.com/wieku/rplpa"
 
 	"github.com/wieku/danser-go/app/beatmap"
@@ -193,6 +192,7 @@ type launcher struct {
 	activeChildDone    chan struct{}
 	pendingWatchCancel chan struct{}
 	shuttingDown       atomic.Bool
+	closeConfirmOpen   atomic.Bool
 	popupStack         []iPopup
 
 	selectWindow *songSelectPopup
@@ -230,7 +230,31 @@ var (
 	launcherCloseMu      sync.Mutex
 	launcherMainLoopMu   sync.Mutex
 	launcherMainLoopDone chan struct{}
+	launcherClosing      atomic.Bool
 )
+
+// launcherMainLoopDoneChan returns the channel that is closed when the launcher
+// main loop exits, or nil if it has not started.
+func launcherMainLoopDoneChan() <-chan struct{} {
+	launcherMainLoopMu.Lock()
+	loopDone := launcherMainLoopDone
+	launcherMainLoopMu.Unlock()
+	return loopDone
+}
+
+// finishLauncherMainLoop closes and clears launcherMainLoopDone exactly once.
+// closeHandler runs on the crashing worker goroutine and ends in os.Exit(1), so
+// it cannot rely on RunMain's deferred cleanup to unblock waitMainLoop.
+func finishLauncherMainLoop() {
+	launcherMainLoopMu.Lock()
+	ch := launcherMainLoopDone
+	launcherMainLoopDone = nil
+	launcherMainLoopMu.Unlock()
+
+	if ch != nil {
+		close(ch)
+	}
+}
 
 func (l *launcher) bgContext() stdctx.Context {
 	if l != nil && l.bgCtx != nil {
@@ -245,7 +269,16 @@ func (l *launcher) cancelBg() {
 	}
 }
 
+// shouldIgnoreCloseEvent reports whether a close event should be ignored
+// because shutdown is already in progress. Ignoring late close events keeps
+// them from clearing ShouldClose or reopening the exit confirmation.
+func (l *launcher) shouldIgnoreCloseEvent() bool {
+	return l != nil && l.shuttingDown.Load()
+}
+
 func StartLauncher() {
+	launcherClosing.Store(false)
+
 	defer func() {
 		var err any
 		var stackTrace []string
@@ -254,7 +287,7 @@ func StartLauncher() {
 			stackTrace = goroutines.GetStackTrace(4)
 		}
 
-		closeHandler(err, stackTrace)
+		closeHandlerWithFinish(err, stackTrace, true, finishLauncherMainLoop)
 	}()
 
 	goroutines.SetCrashHandler(closeHandler)
@@ -297,24 +330,20 @@ func StartLauncher() {
 	assets.Init(build.Stream == "Dev")
 
 	goroutines.RunMain(func() {
-		defer func() {
-			if err := recover(); err != nil {
-				stackTrace := goroutines.GetStackTrace(4)
-				closeHandler(err, stackTrace)
-			}
-		}()
-
 		loopDone := make(chan struct{})
 		launcherMainLoopMu.Lock()
 		launcherMainLoopDone = loopDone
 		launcherMainLoopMu.Unlock()
+		defer finishLauncherMainLoop()
+
+		// A panic on this worker goroutine must close loopDone itself (via
+		// closeHandlerWithFinish) because its deferred finishLauncherMainLoop
+		// would otherwise never run before closeHandler's os.Exit.
 		defer func() {
-			launcherMainLoopMu.Lock()
-			if launcherMainLoopDone == loopDone {
-				launcherMainLoopDone = nil
+			if err := recover(); err != nil {
+				stackTrace := goroutines.GetStackTrace(4)
+				closeHandlerWithFinish(err, stackTrace, gcontext.IsMainThread(), finishLauncherMainLoop)
 			}
-			launcherMainLoopMu.Unlock()
-			close(loopDone)
 		}()
 
 		goroutines.CallMain(launcher.startContext)
@@ -330,6 +359,7 @@ func StartLauncher() {
 				} else {
 					gcontext.SetSwapInterval(int(launcher.refreshRate / 10))
 				}
+				drainPendingDialogCallbacks()
 				launcher.Draw()
 				gcontext.SwapBuffers()
 				gcontext.HandleEvents()
@@ -353,11 +383,20 @@ func StartLauncher() {
 	cleanupLauncherSessions()
 }
 
+// closeHandler handles panics on non-RunMain background goroutines. It leaves
+// the main loop running until signalShutdown and setShouldClose stop it
+// naturally, so waitMainLoop synchronizes crash cleanup against main loop exit.
 func closeHandler(err any, stackTrace []string) {
+	closeHandlerWithFinish(err, stackTrace, gcontext.IsMainThread(), nil)
+}
+
+func closeHandlerWithFinish(err any, stackTrace []string, onMainThread bool, finishMainLoop func()) {
 	if err == nil {
 		log.Println("Exiting normally.")
 		return
 	}
+
+	launcherClosing.Store(true)
 
 	launcherCloseMu.Lock()
 	defer launcherCloseMu.Unlock()
@@ -368,25 +407,35 @@ func closeHandler(err any, stackTrace []string) {
 		log.Println(s)
 	}
 
-	signalLauncherShutdown()
-	gcontext.SetShouldClose(true)
+	runCrashShutdown(
+		crashDialogNeedsMainLoop,
+		onMainThread,
+		func(cb crashDialogCallbacks) {
+			showCrashMessage(cb, i18n.T("Launcher crashed with message:\n %s"), err)
+		},
+		finishMainLoop,
+		signalLauncherShutdown,
+		func() {
+			gcontext.SetShouldClose(true)
+		},
+		func() bool {
+			launcherMainLoopMu.Lock()
+			loopDone := launcherMainLoopDone
+			launcherMainLoopMu.Unlock()
 
-	launcherMainLoopMu.Lock()
-	loopDone := launcherMainLoopDone
-	launcherMainLoopMu.Unlock()
+			if loopDone == nil {
+				return true
+			}
 
-	mainStopped := true
-	if loopDone != nil && !gcontext.IsMainThread() {
-		select {
-		case <-loopDone:
-			mainStopped = true
-		case <-time.After(1500 * time.Millisecond):
-			mainStopped = false
-		}
-	}
-
-	cleanupLauncherSessionsMode(mainStopped)
-	showMessage(mError, i18n.T("Launcher crashed with message:\n %s"), err)
+			select {
+			case <-loopDone:
+				return true
+			case <-time.After(1500 * time.Millisecond):
+				return false
+			}
+		},
+		cleanupLauncherSessionsMode,
+	)
 
 	os.Exit(1)
 }
@@ -513,20 +562,30 @@ func (l *launcher) startContext() {
 			})
 
 			gcontext.RegisterListener(func(_ gcontext.CloseEvent) {
+				if l.shouldIgnoreCloseEvent() {
+					return
+				}
 				if cmd, childSession, done := l.getActiveChild(); cmd != nil {
 					gcontext.SetShouldClose(false)
+					if !l.closeConfirmOpen.CompareAndSwap(false, true) {
+						return
+					}
 
 					goroutines.Run(func() {
+						defer l.closeConfirmOpen.Store(false)
 						if showMessage(mQuestion, "%s", i18n.T("Recording is in progress, do you want to exit?")) {
+							launcherClosing.Store(true)
 							if l.killDanser(cmd) {
 								waitAndCleanupChild(childSession, done, 3*time.Second)
 							}
 
+							l.shuttingDown.Store(true)
 							gcontext.SetShouldClose(true)
 						}
 					})
 				} else {
 					l.shuttingDown.Store(true)
+					launcherClosing.Store(true)
 					l.cancelPendingWatchLaunch()
 					l.cancelBg()
 				}
@@ -1231,10 +1290,21 @@ func (l *launcher) selectReplay() {
 			dir = env.DataDir()
 		}
 
-		p, err := dialog.File().Filter(i18n.T("osu! replay file (*.osr)"), "osr").Title(i18n.T("Select replay file")).SetStartDir(dir).Load()
-		if err == nil {
-			l.trySelectReplayFromPath(p)
+		handleResult := func(p string, err error) {
+			if err == nil {
+				l.trySelectReplayFromPath(p)
+			} else if isFileDialogError(err) {
+				showMessage(mError, i18n.T("Failed to open file dialog: %s"), err)
+			}
 		}
+
+		p, err := showOpenFileDialogOrAsync(
+			i18n.T("Select replay file"),
+			dir,
+			handleResult,
+			dialogFilter{name: i18n.T("osu! replay file (*.osr)"), extensions: []string{"osr"}},
+		)
+		handleResult(p, err)
 	}
 
 	imgui.SameLine()
@@ -1436,13 +1506,24 @@ func (l *launcher) newKnockout() {
 			kPath = env.DataDir()
 		}
 
-		p, err := dialog.File().Filter(i18n.T("osu! replay file (*.osr)"), "osr").Title(i18n.T("Select replay files")).SetStartDir(kPath).LoadMultiple()
-		if err == nil {
-			launcherConfig.LastKnockoutPath = getRelativeOrABSPath(filepath.Dir(p[0]))
-			saveLauncherConfig()
+		handleResult := func(p []string, err error) {
+			if err == nil && len(p) > 0 {
+				launcherConfig.LastKnockoutPath = getRelativeOrABSPath(filepath.Dir(p[0]))
+				saveLauncherConfig()
 
-			l.trySelectReplaysFromPaths(p)
+				l.trySelectReplaysFromPaths(p)
+			} else if isFileDialogError(err) {
+				showMessage(mError, i18n.T("Failed to open file dialog: %s"), err)
+			}
 		}
+
+		p, err := showOpenFilesDialogOrAsync(
+			i18n.T("Select replay files"),
+			kPath,
+			handleResult,
+			dialogFilter{name: i18n.T("osu! replay file (*.osr)"), extensions: []string{"osr"}},
+		)
+		handleResult(p, err)
 	}
 
 	imgui.PopFont()

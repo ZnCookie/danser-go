@@ -88,6 +88,8 @@ func setLauncherSignalHook(fn func()) {
 // signalLauncherShutdown only triggers atomic state and context cancellation,
 // so it is safe to call from a crashing background goroutine.
 func signalLauncherShutdown() {
+	launcherClosing.Store(true)
+
 	launcherSessionMu.Lock()
 	signal := activeLauncherSignal
 	launcherSessionMu.Unlock()
@@ -1031,6 +1033,7 @@ func (l *launcher) switchBeatmapSource(showLazer bool) {
 }
 
 func (l *launcher) signalShutdown() {
+	launcherClosing.Store(true)
 	l.shuttingDown.Store(true)
 	l.cancelPendingWatchLaunch()
 	l.cancelBg()

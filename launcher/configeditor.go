@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/AllenDang/cimgui-go/imgui"
-	"github.com/sqweek/dialog"
 
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/osuapi"
@@ -1096,24 +1095,48 @@ func (editor *settingsEditor) buildString(jsonPath string, f reflect.Value, d re
 						dir = env.DataDir()
 					}
 
+					capturedConfig := editor.current
+					initialBase := base
 					var p string
 					var err error
 
-					if okP {
-						p, err = dialog.Directory().Title(i18n.SettingDialog(pDesc)).SetStartDir(dir).Browse()
-					} else {
-						spl := strings.Split(d.Tag.Get("filter"), "|")
-						p, err = dialog.File().Title(i18n.SettingDialog(fDesc)).Filter(i18n.SettingDialog(spl[0]), strings.Split(spl[1], ",")...).SetStartDir(dir).Load()
-					}
+					handleResult := func(p string, err error) {
+						if err == nil {
+							if !editor.opened || editor.current != capturedConfig || !f.CanSet() {
+								return
+							}
+							cur := f.String()
+							if cur != initialBase {
+								return
+							}
+							oD := strings.TrimSuffix(strings.ReplaceAll(cur, "\\", "/"), "/")
+							nD := strings.TrimSuffix(strings.ReplaceAll(p, "\\", "/"), "/")
 
-					if err == nil {
-						oD := strings.TrimSuffix(strings.ReplaceAll(base, "\\", "/"), "/")
-						nD := strings.TrimSuffix(strings.ReplaceAll(p, "\\", "/"), "/")
-
-						if nD != oD {
-							f.SetString(getRelativeOrABSPath(p))
+							if nD != oD {
+								f.SetString(getRelativeOrABSPath(p))
+							}
+						} else if isFileDialogError(err) {
+							showMessage(mError, i18n.T("Failed to open file dialog: %s"), err)
 						}
 					}
+
+					if okP {
+						p, err = showOpenDirectoryDialogOrAsync(i18n.SettingDialog(pDesc), dir, handleResult)
+					} else {
+						filterName, filterExts, _ := strings.Cut(d.Tag.Get("filter"), "|")
+						var exts []string
+						if filterExts != "" {
+							exts = strings.Split(filterExts, ",")
+						}
+						p, err = showOpenFileDialogOrAsync(
+							i18n.SettingDialog(fDesc),
+							dir,
+							handleResult,
+							dialogFilter{name: i18n.SettingDialog(filterName), extensions: exts},
+						)
+					}
+
+					handleResult(p, err)
 				}
 
 				imgui.EndTable()
