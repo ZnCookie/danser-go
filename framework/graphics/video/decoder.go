@@ -206,10 +206,16 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 		panic(err)
 	}
 
+	// Capture bounded stderr so asynchronous dyld/ld.so failures (which exit
+	// after a successful Start and surface via cmd.Wait in the reader) can be
+	// diagnosed instead of silently producing zero frames.
+	stderrBuf := &limitedStderrBuffer{limit: decoderStderrCaptureLimit}
+	cmd.Stderr = stderrBuf
+
 	err = cmd.Start()
 	if err != nil {
-		if strings.Contains(err.Error(), "127") || strings.Contains(strings.ToLower(err.Error()), "0xc0000135") {
-			panic(fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err))
+		if isMissingSharedLibraryError(err) {
+			panic(fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so, libs/*.dylib or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err))
 		}
 
 		panic(fmt.Sprintf("Failed to start ffmpeg decoder. Error: %s", err))
@@ -237,9 +243,18 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 
 	goroutines.RunOS(func() {
 		defer func() {
+			stoppedBeforeEOF := false
+			select {
+			case <-stopCh:
+				stoppedBeforeEOF = true
+			default:
+			}
 			dec.finished.Store(true)
 			close(eofCh)
-			_ = cmd.Wait()
+			waitErr := cmd.Wait()
+			if hint := decoderMissingLibraryHint(waitErr, stderrBuf.Bytes(), stoppedBeforeEOF); hint != "" {
+				log.Println(hint)
+			}
 			close(readerDone)
 		}()
 
