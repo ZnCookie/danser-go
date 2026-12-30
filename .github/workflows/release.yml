@@ -20,6 +20,11 @@ on:
         type: boolean
         required: false
         default: false
+      include_macos:
+        description: 'Include macOS arm64 build'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   build_windows:
@@ -56,6 +61,7 @@ jobs:
           (cd tools/assets && go vet ./...)
           (cd tools/pack && go vet ./...)
           (cd tools/config-extractor && go vet ./...)
+          (cd tools/licenses && go vet ./... && go test -count=1 ./...)
 
       - name: Validate signing configuration
         if: ${{ inputs.sign == true || inputs.sign == 'true' }}
@@ -76,6 +82,10 @@ jobs:
           INPUT_SIGN: ${{ inputs.sign }}
         run: |
           set -euo pipefail
+          if [[ "$INPUT_VERSION" == *$'\n'* || "$INPUT_VERSION" == *$'\r'* ]]; then
+            echo "Error: version must be a single line" >&2
+            exit 1
+          fi
           set -f
           read -r -a parts <<< "$INPUT_VERSION"
           if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
@@ -134,6 +144,10 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          if [[ "$INPUT_VERSION" == *$'\n'* || "$INPUT_VERSION" == *$'\r'* ]]; then
+            echo "Error: version must be a single line" >&2
+            exit 1
+          fi
           set -f
           read -r -a parts <<< "$INPUT_VERSION"
           if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
@@ -194,12 +208,17 @@ jobs:
           (cd tools/assets && go vet ./...)
           (cd tools/pack && go vet ./...)
           (cd tools/config-extractor && go vet ./...)
+          (cd tools/licenses && go vet ./... && go test -count=1 ./...)
 
       - name: Build danser
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          if [[ "$INPUT_VERSION" == *$'\n'* || "$INPUT_VERSION" == *$'\r'* ]]; then
+            echo "Error: version must be a single line" >&2
+            exit 1
+          fi
           set -f
           read -r -a parts <<< "$INPUT_VERSION"
           if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
@@ -228,12 +247,618 @@ jobs:
           name: danser-linux
           path: dist/artifacts/*
 
+  build_macos:
+    name: Building macOS arm64 version
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    if: ${{ inputs.include_macos == true || inputs.include_macos == 'true' }}
+    steps:
+      - name: Install CircleCI CLI
+        env:
+          CIRCLECI_CLI_VERSION: '1.23.0'
+          CIRCLECI_CLI_SHA256: '263a30dec51382018aec019ea0a67a0cb5b6bc263a4a9589a4422461ccdd6e99'
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="circleci-cli_${CIRCLECI_CLI_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$tmp/$archive" \
+            "https://github.com/CircleCI-Public/circleci-cli/releases/download/v${CIRCLECI_CLI_VERSION}/${archive}"
+          echo "${CIRCLECI_CLI_SHA256}  $tmp/$archive" | sha256sum -c -
+          tar -xzf "$tmp/$archive" -C "$tmp" circleci
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmp/circleci" "$HOME/.local/bin/circleci"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Trigger CircleCI macOS build and fetch artifact
+        env:
+          CIRCLE_TOKEN: ${{ secrets.CIRCLECI_TOKEN }}
+          CIRCLECI_PROJECT_SLUG_VAR: ${{ vars.CIRCLECI_PROJECT_SLUG }}
+          CIRCLECI_PIPELINE_DEFINITION_VAR: ${{ vars.CIRCLECI_PIPELINE_DEFINITION }}
+          CIRCLE_NO_INTERACTIVE: "1"
+          CIRCLE_NO_UPDATE_CHECK: "1"
+          NO_COLOR: "1"
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REF_NAME: ${{ github.ref_name }}
+          INPUT_REF_TYPE: ${{ github.ref_type }}
+          INPUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          if [[ "$INPUT_VERSION" == *$'\n'* || "$INPUT_VERSION" == *$'\r'* ]]; then
+            echo "Error: version must be a single line" >&2
+            exit 1
+          fi
+          set -f
+          read -r -a parts <<< "$INPUT_VERSION"
+          set +f
+          if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
+            echo "Error: version must be '<version>' or '<version> <snapshot>'" >&2
+            exit 1
+          fi
+          if [[ ! ${parts[0]} =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
+            echo "Error: version '${parts[0]}' must have 1 to 4 dot-separated numeric parts" >&2
+            exit 1
+          fi
+          IFS='.' read -r -a ver_parts <<< "${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 && ${#ver_parts[@]} -ge 4 ]]; then
+            echo "Error: cannot combine a 4-part version with snapshot '${parts[1]}'" >&2
+            exit 1
+          fi
+          if [[ ${#parts[@]} -eq 2 && ! ${parts[1]} =~ ^[0-9]+$ ]]; then
+            echo "Error: invalid snapshot number '${parts[1]}'" >&2
+            exit 1
+          fi
+          check_version_bound() {
+            local val=$1 max=$2
+            val=${val#"${val%%[!0]*}"}
+            val=${val:-0}
+            if (( ${#val} > 5 || 10#$val > max )); then
+              return 1
+            fi
+          }
+          for seg in "${ver_parts[@]}"; do
+            if ! check_version_bound "$seg" 4095; then
+              echo "Error: version segment '$seg' out of range (0..4095)" >&2
+              exit 1
+            fi
+          done
+          if [[ ${#parts[@]} -eq 2 ]] && ! check_version_bound "${parts[1]}" 32766; then
+            echo "Error: snapshot number '${parts[1]}' out of range (0..32766)" >&2
+            exit 1
+          fi
+          project_slug="${CIRCLECI_PROJECT_SLUG_VAR:-gh/$GITHUB_REPOSITORY}"
+
+          if [[ -z "${CIRCLE_TOKEN:-}" ]]; then
+            echo "Error: repository secret CIRCLECI_TOKEN is not set" >&2
+            exit 1
+          fi
+
+          normalized_ver="${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 ]]; then
+            normalized_ver+=" ${parts[1]}"
+          fi
+
+          trigger_args=(
+            run trigger
+            --project "$project_slug"
+            --param "run_macos=true"
+            --param "macos_version=v$normalized_ver"
+            --json
+          )
+          if [[ "$INPUT_REF_TYPE" == "tag" ]]; then
+            trigger_args+=(--tag="$INPUT_REF_NAME")
+          else
+            trigger_args+=(--branch="$INPUT_REF_NAME")
+          fi
+          if [[ -n "${CIRCLECI_PIPELINE_DEFINITION_VAR:-}" ]]; then
+            trigger_args+=(--definition "$CIRCLECI_PIPELINE_DEFINITION_VAR")
+          fi
+
+          trigger_json="$(circleci "${trigger_args[@]}")"
+          echo "$trigger_json"
+          run_id="$(python3 -c 'import json,sys; rid=json.loads(sys.argv[1]).get("id"); sys.exit("CircleCI trigger response missing run id") if not rid else print(rid)' "$trigger_json")"
+          echo "Triggered CircleCI run: $run_id"
+
+          watch_deadline=$((SECONDS + 180))
+          while true; do
+            if circleci run watch "$run_id" --timeout 120m 2>&1 | tee "$RUNNER_TEMP/circleci-watch.out"; then
+              break
+            fi
+            if grep -q 'No run found for' "$RUNNER_TEMP/circleci-watch.out" && (( SECONDS < watch_deadline )); then
+              echo "CircleCI run $run_id is not indexed yet; retrying in 5s..."
+              sleep 5
+              continue
+            fi
+            circleci run get "$run_id" --failure-report || true
+            exit 1
+          done
+
+          run_json="$(circleci run get "$run_id" --json)"
+          python3 -c 'import json,re,sys; d=json.loads(sys.argv[1]); got=str(d.get("revision","")).lower(); phase=str(d.get("phase","")).lower(); outcome=str(d.get("outcome") or d.get("current_outcome") or "").lower(); expected=sys.argv[2].lower(); ok=phase=="ended" and outcome=="succeeded" and bool(re.fullmatch(r"[0-9a-f]{7,40}", got)) and expected.startswith(got); sys.exit(0 if ok else f"CircleCI run phase {phase} outcome {outcome}, built revision {got!r}, expected {expected!r}; re-run the workflow on the latest branch head")' "$run_json" "$INPUT_SHA"
+
+          artifact_dir="$RUNNER_TEMP/circleci-artifacts"
+          rm -rf "$artifact_dir"
+          circleci run artifacts "$run_id" -o "$artifact_dir"
+
+          commit_sha_file="$(find "$artifact_dir" -type f -name "commit.sha" -print -quit)"
+          if [[ -z "$commit_sha_file" || ! -f "$commit_sha_file" ]]; then
+            echo "Error: commit.sha not found in CircleCI artifacts" >&2
+            exit 1
+          fi
+          built_sha="$(tr -d '[:space:]' < "$commit_sha_file" | tr '[:upper:]' '[:lower:]')"
+          expected_sha="$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$built_sha" =~ ^[0-9a-f]{40}$ || "$built_sha" != "$expected_sha" ]]; then
+            echo "Error: CircleCI artifact commit.sha ($built_sha) does not match expected full SHA ($expected_sha)" >&2
+            exit 1
+          fi
+
+          exec_ver="${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 ]]; then
+            exec_ver+="-s${parts[1]}"
+          fi
+          zip_name="danser-${exec_ver}-macos-arm64.zip"
+          zip_path="$(find "$artifact_dir" -type f -name "$zip_name" -print -quit)"
+          if [[ -z "$zip_path" || ! -f "$zip_path" ]]; then
+            echo "Error: $zip_name not found in CircleCI artifacts" >&2
+            exit 1
+          fi
+
+          build_ver="${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 ]]; then
+            build_ver+="-snapshot${parts[1]}"
+          fi
+          python3 - "$zip_path" "$build_ver" <<'PY'
+          import fnmatch, struct, sys, zipfile
+
+          zip_path, expected_ver = sys.argv[1], sys.argv[2]
+
+          def is_arm64_macho(data):
+              if len(data) < 8:
+                  return False
+              magic = struct.unpack_from("<I", data, 0)[0]
+              if magic == 0xFEEDFACF:  # MH_MAGIC_64 (little-endian)
+                  cputype = struct.unpack_from("<I", data, 4)[0]
+                  return cputype == 0x0100000C  # CPU_TYPE_ARM64
+              if magic == 0xBEBAFECA:  # FAT_MAGIC (big-endian)
+                  nfat = struct.unpack_from(">I", data, 4)[0]
+                  if nfat != 1 or len(data) < 8 + nfat * 20:
+                      return False
+                  cputype = struct.unpack_from(">I", data, 8)[0]
+                  return cputype == 0x0100000C
+              return False
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              bad = zf.testzip()
+              if bad is not None:
+                  raise SystemExit(f"Corrupt entry in {zip_path}: {bad}")
+              names = set(zf.namelist())
+              required = [
+                  "danser",
+                  "danser-cli",
+                  "libdanser-core.dylib",
+                  "libbass.dylib",
+                  "libbass_fx.dylib",
+                  "libbassmix.dylib",
+                  "libyuv.dylib",
+                  "libSDL3.dylib",
+                  "libEGL.dylib",
+                  "libvulkan.1.dylib",
+                  "libvulkan_kosmickrisp.dylib",
+                  "kosmickrisp_mesa_icd.json",
+                  "assets.dpak",
+                  "native-manifest.txt",
+                  "ffmpeg/bin/ffmpeg",
+                  "ffmpeg/bin/ffprobe",
+                  "LICENSE",
+                  "CREDITS.md",
+                  "LICENSES/MANIFEST.txt",
+                  "LICENSES/FFmpeg-COPYING.GPLv2",
+                  "LICENSES/FFmpeg-COPYING.GPLv3",
+                  "LICENSES/FFmpeg-COPYING.LGPLv2.1",
+                  "LICENSES/FFmpeg-COPYING.LGPLv3",
+                  "LICENSES/FFmpeg-LICENSE.md",
+                  "LICENSES/FFmpeg-CREDITS",
+                  "LICENSES/Vulkan-Headers-LICENSE.md",
+                  "LICENSES/MoltenVK-LICENSE.txt",
+              ]
+              missing = [r for r in required if r not in names]
+              if missing:
+                  raise SystemExit(f"macOS zip missing required entries: {missing}")
+              if "dri/zink_dri.so" not in names and not any(fnmatch.fnmatch(n, "libgallium-*.dylib") for n in names):
+                  raise SystemExit("macOS zip missing Mesa Zink driver (dri/zink_dri.so or libgallium-*.dylib)")
+              for label, candidates in (
+                  ("Vulkan-Loader license", ("LICENSES/Vulkan-Loader-LICENSE.txt", "LICENSES/Apache-2.0-Vulkan-Loader.txt")),
+                  ("Mesa/KosmicKrisp license", ("LICENSES/Mesa-MIT.txt", "LICENSES/MIT-Mesa-KosmicKrisp.txt")),
+                  ("SDL3 license", ("LICENSES/SDL3-LICENSE.txt", "LICENSES/zlib-SDL3.txt")),
+                  ("libyuv license", ("LICENSES/libyuv-LICENSE.txt", "LICENSES/BSD-3-Clause-libyuv.txt")),
+              ):
+                  if not any(c in names for c in candidates):
+                      raise SystemExit(f"macOS zip missing {label} (expected one of {candidates})")
+              for bin_name in ("danser", "danser-cli", "libdanser-core.dylib"):
+                  data = zf.read(bin_name)
+                  if not is_arm64_macho(data):
+                      raise SystemExit(f"{bin_name} in macOS zip is not a single-arch arm64 Mach-O binary")
+              core_data = zf.read("libdanser-core.dylib")
+              if expected_ver.encode("utf-8") not in core_data:
+                  raise SystemExit(f"libdanser-core.dylib does not contain expected build version {expected_ver!r}")
+          print(f"Verified {zip_path}: structure, arm64 Mach-O, licenses, and version {expected_ver} OK.")
+          PY
+
+          mkdir -p dist/artifacts
+          cp -f "$zip_path" "dist/artifacts/$zip_name"
+          (cd dist/artifacts && sha256sum "$zip_name" > "${zip_name}.sha256")
+          ls -lh "dist/artifacts/$zip_name" "dist/artifacts/${zip_name}.sha256"
+        id: build
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        if: ${{ success() }}
+        with:
+          name: danser-macos
+          path: dist/artifacts/*
+
+  build_source:
+    name: Bundle macOS Corresponding Source
+    permissions:
+      contents: write
+    needs: [build_windows, build_linux, build_macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: ${{ (inputs.include_macos == true || inputs.include_macos == 'true') && (inputs.draft == true || inputs.draft == 'true') }}
+    concurrency:
+      group: macos-deps-source-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Validate version input
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$INPUT_VERSION" == *$'\n'* || "$INPUT_VERSION" == *$'\r'* ]]; then
+            echo "Error: version must be a single line" >&2
+            exit 1
+          fi
+          set -f
+          read -r -a parts <<< "$INPUT_VERSION"
+          set +f
+          if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
+            echo "Error: version must be '<version>' or '<version> <snapshot>'" >&2
+            exit 1
+          fi
+          if [[ ! ${parts[0]} =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
+            echo "Error: version '${parts[0]}' must have 1 to 4 dot-separated numeric parts" >&2
+            exit 1
+          fi
+          IFS='.' read -r -a ver_parts <<< "${parts[0]}"
+          if [[ ${#parts[@]} -eq 2 && ${#ver_parts[@]} -ge 4 ]]; then
+            echo "Error: cannot combine a 4-part version with snapshot '${parts[1]}'" >&2
+            exit 1
+          fi
+          if [[ ${#parts[@]} -eq 2 && ! ${parts[1]} =~ ^[0-9]+$ ]]; then
+            echo "Error: invalid snapshot number '${parts[1]}'" >&2
+            exit 1
+          fi
+          check_version_bound() {
+            local val=$1 max=$2
+            val=${val#"${val%%[!0]*}"}
+            val=${val:-0}
+            if (( ${#val} > 5 || 10#$val > max )); then
+              return 1
+            fi
+          }
+          for seg in "${ver_parts[@]}"; do
+            if ! check_version_bound "$seg" 4095; then
+              echo "Error: version segment '$seg' out of range (0..4095)" >&2
+              exit 1
+            fi
+          done
+          if [[ ${#parts[@]} -eq 2 ]] && ! check_version_bound "${parts[1]}" 32766; then
+            echo "Error: snapshot number '${parts[1]}' out of range (0..32766)" >&2
+            exit 1
+          fi
+      - name: Ensure permanent deps Corresponding Source release
+        id: deps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fetch-macos-source-archives.sh
+          deps_list_sha="$(tr -d '\r' < scripts/macos-source-archives.txt | sha256sum | awk '{print $1}')"
+          deps_hash="${deps_list_sha:0:12}"
+          deps_tag="macos-deps-source-${deps_hash}"
+          deps_name="danser-macos-arm64-deps-source-${deps_hash}.tar.xz"
+          deps_sum="${deps_name}.sha256"
+          deps_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${deps_tag}/${deps_name}"
+          deps_title="macOS arm64 deps Corresponding Source (${deps_hash})"
+          deps_notes="Immutable third-party Corresponding Source archive for scripts/macos-source-archives.txt (sha256=${deps_list_sha}). Referenced by macOS arm64 releases under GPLv3 section 6(d)."
+
+          work_tmp="${RUNNER_TEMP}/deps-source-work"
+          rm -rf "$work_tmp"
+          mkdir -p "$work_tmp"
+          trap 'rm -rf "$work_tmp"' EXIT
+
+          download_asset_with_retry() {
+            local pattern=$1 dest=$2 attempt
+            for attempt in 1 2 3; do
+              if gh release download "$deps_tag" -p "$pattern" -D "$dest" >/dev/null; then
+                return 0
+              fi
+              if (( attempt < 3 )); then
+                echo "Retrying download of $pattern ($attempt/3) in 5s..." >&2
+                sleep 5
+              fi
+            done
+            return 1
+          }
+
+          # If the remote git tag already exists, it must point to a commit whose
+          # scripts/macos-source-archives.txt has the exact same content hash.
+          # gh release create ignores --target when the tag exists, so without this
+          # check a stale/orphan tag would silently pin an unrelated commit.
+          if tag_ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${deps_tag}" 2>"$work_tmp/tag-err.log")"; then
+            tag_commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${deps_tag}" --jq '.sha')"
+            if [[ ! "$tag_commit" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Error: could not resolve tag $deps_tag to a 40-char commit SHA (got '$tag_commit')." >&2
+              exit 1
+            fi
+            tag_list_sha="$(gh api "repos/${GITHUB_REPOSITORY}/contents/scripts/macos-source-archives.txt?ref=${tag_commit}" --jq '.content' \
+              | tr -d '\n' | base64 -d | tr -d '\r' | sha256sum | awk '{print $1}')"
+            if [[ "$tag_list_sha" != "$deps_list_sha" ]]; then
+              echo "Error: existing tag $deps_tag points to commit $tag_commit whose scripts/macos-source-archives.txt sha256 ($tag_list_sha) differs from the current list ($deps_list_sha). Refusing to reuse or overwrite it; delete the stale tag or bump the source list." >&2
+              exit 1
+            fi
+            echo "Existing tag $deps_tag (commit $tag_commit) matches the current dependency source list."
+          else
+            if ! grep -q "HTTP 404\|Not Found" "$work_tmp/tag-err.log"; then
+              cat "$work_tmp/tag-err.log" >&2
+              echo "Error: failed to query remote tag $deps_tag." >&2
+              exit 1
+            fi
+          fi
+
+          # Verify that asset <deps_name> in a release JSON file has content
+          # matching expected SHA-256. Uses GitHub's asset digest when present
+          # and falls back to downloading the archive when digest is null.
+          archive_matches_sha() {
+            local json_file=$1 expected_sha=$2 asset_digest dl_dir
+            asset_digest="$(python3 - "$json_file" "$deps_name" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          target = sys.argv[2]
+          matches = [a for a in (data.get("assets") or []) if a.get("name") == target and int(a.get("size") or 0) > 0]
+          if not matches:
+              raise SystemExit(1)
+          print(str(matches[0].get("digest") or "").strip().lower())
+          PY
+            )" || return 1
+            if [[ -n "$asset_digest" ]]; then
+              [[ "$asset_digest" == "sha256:${expected_sha}" ]] && return 0
+              echo "Asset $deps_name digest ($asset_digest) does not match expected sha256:$expected_sha" >&2
+              return 1
+            fi
+            dl_dir="$(mktemp -d "$work_tmp/dl.XXXXXX")" || return 1
+            if ! download_asset_with_retry "$deps_name" "$dl_dir"; then
+              echo "Failed to download $deps_name for digest fallback verification" >&2
+              return 1
+            fi
+            local actual_sha
+            actual_sha="$(sha256sum "$dl_dir/$deps_name" | awk '{print $1}')" || return 1
+            if [[ "$actual_sha" != "$expected_sha" ]]; then
+              echo "Downloaded $deps_name sha256 ($actual_sha) != expected $expected_sha" >&2
+              return 1
+            fi
+            return 0
+          }
+
+          # Verify an existing release has a valid .sha256 asset and that its
+          # recorded hash matches the actual archive asset. Sets verified_sha on
+          # success. Explicitly handles failures because callers use `if`.
+          verified_sha=""
+          verify_existing_release() {
+            local sum_dir sum_sha
+            sum_dir="$(mktemp -d "$work_tmp/sum.XXXXXX")" || return 1
+            download_asset_with_retry "$deps_sum" "$sum_dir" || {
+              echo "Could not download $deps_sum for verification." >&2
+              return 1
+            }
+            if [[ ! -f "$sum_dir/$deps_sum" ]]; then
+              echo "Downloaded checksum file $deps_sum not found." >&2
+              return 1
+            fi
+            sum_sha="$(python3 - "$sum_dir/$deps_sum" "$deps_name" <<'PY'
+          import re, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              lines = [ln.strip() for ln in f if ln.strip()]
+          if len(lines) != 1:
+              raise SystemExit(1)
+          m = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?([^\s*]+)", lines[0])
+          if not m or m.group(2) != sys.argv[2]:
+              raise SystemExit(1)
+          print(m.group(1).lower())
+          PY
+            )" || {
+              echo "Malformed checksum line in $deps_sum." >&2
+              return 1
+            }
+            if ! archive_matches_sha "$work_tmp/release.json" "$sum_sha"; then
+              return 1
+            fi
+            verified_sha="$sum_sha"
+            return 0
+          }
+
+          # Parse isDraft strictly from release JSON so missing/malformed
+          # metadata fails closed instead of treating a draft as published.
+          release_is_draft() {
+            python3 - "$1" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          val = data.get("isDraft")
+          if not isinstance(val, bool):
+              raise SystemExit(2)
+          print("true" if val else "false")
+          PY
+          }
+
+          release_exists=0
+          existing_is_draft="false"
+          if gh release view "$deps_tag" --json assets,isDraft > "$work_tmp/release.json" 2>"$work_tmp/release-err.log"; then
+            release_exists=1
+            existing_is_draft="$(release_is_draft "$work_tmp/release.json")" || {
+              echo "Error: could not determine draft state for release $deps_tag." >&2
+              exit 1
+            }
+            if [[ "$existing_is_draft" == "true" ]]; then
+              echo "Deps Corresponding Source release $deps_tag exists as an unpublished draft; will upload verified assets and publish it."
+            elif verify_existing_release; then
+              echo "Reusing verified deps Corresponding Source release: $deps_tag"
+            else
+              echo "Error: published immutable deps Corresponding Source release $deps_tag failed verification; refusing to rebuild or overwrite it." >&2
+              exit 1
+            fi
+          else
+            if ! grep -qi "release not found\|HTTP 404\|Not Found" "$work_tmp/release-err.log"; then
+              cat "$work_tmp/release-err.log" >&2
+              echo "Error: failed to query GitHub release $deps_tag." >&2
+              exit 1
+            fi
+          fi
+
+          if [[ -z "$verified_sha" ]]; then
+            echo "Deps Corresponding Source release $deps_tag missing or draft; building and uploading..."
+            sudo apt-get update
+            sudo apt-get install -y subversion
+            deps_dir="$work_tmp/deps-build"
+            mkdir -p "$deps_dir"
+            # Third-party sources do not depend on danser-go's version string.
+            SOURCE_REPO_URL="$SOURCE_REPO_URL" INCLUDE_PROJECT_SOURCE=0 INCLUDE_DEPS=1 \
+              ./scripts/fetch-macos-source-archives.sh "$deps_dir/$deps_name"
+            (cd "$deps_dir" && sha256sum "$deps_name" > "$deps_sum")
+            local_build_sha="$(awk '{print tolower($1)}' "$deps_dir/$deps_sum")"
+            if [[ ! "$local_build_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Error: invalid locally computed SHA-256 '$local_build_sha'." >&2
+              exit 1
+            fi
+
+            if [[ "$release_exists" == "1" ]]; then
+              # Only unpublished draft releases reach this branch; published
+              # immutable releases fail closed above.
+              gh release upload "$deps_tag" --clobber "$deps_dir/$deps_name" "$deps_dir/$deps_sum"
+              gh release view "$deps_tag" --json assets,isDraft > "$work_tmp/release.json"
+              if ! archive_matches_sha "$work_tmp/release.json" "$local_build_sha"; then
+                echo "Error: uploaded $deps_name failed verification before publishing draft release $deps_tag." >&2
+                exit 1
+              fi
+              gh release edit "$deps_tag" --draft=false --latest=false --target "$GITHUB_SHA" -t "$deps_title" --notes "$deps_notes"
+              verified_sha="$local_build_sha"
+            else
+              if gh release create "$deps_tag" \
+                --draft \
+                --latest=false \
+                --target "$GITHUB_SHA" \
+                -t "$deps_title" \
+                --notes "$deps_notes" \
+                "$deps_dir/$deps_name" "$deps_dir/$deps_sum"; then
+                gh release view "$deps_tag" --json assets,isDraft > "$work_tmp/release.json"
+                if ! archive_matches_sha "$work_tmp/release.json" "$local_build_sha"; then
+                  echo "Error: uploaded $deps_name failed verification before publishing new draft release $deps_tag." >&2
+                  exit 1
+                fi
+                gh release edit "$deps_tag" --draft=false --latest=false --target "$GITHUB_SHA" -t "$deps_title" --notes "$deps_notes"
+                verified_sha="$local_build_sha"
+              else
+                # Another run may have created the release concurrently.
+                gh release view "$deps_tag" --json assets,isDraft > "$work_tmp/release.json" 2>/dev/null || {
+                  echo "Error: gh release create failed and release $deps_tag still does not exist." >&2
+                  exit 1
+                }
+                fallback_is_draft="$(release_is_draft "$work_tmp/release.json")" || {
+                  echo "Error: could not determine draft state for release $deps_tag after create failure." >&2
+                  exit 1
+                }
+                if [[ "$fallback_is_draft" == "false" ]]; then
+                  if ! verify_existing_release; then
+                    echo "Error: concurrently published release $deps_tag failed verification; refusing to overwrite." >&2
+                    exit 1
+                  fi
+                else
+                  gh release upload "$deps_tag" --clobber "$deps_dir/$deps_name" "$deps_dir/$deps_sum"
+                  gh release view "$deps_tag" --json assets,isDraft > "$work_tmp/release.json"
+                  if ! archive_matches_sha "$work_tmp/release.json" "$local_build_sha"; then
+                    echo "Error: uploaded $deps_name failed verification before publishing draft release $deps_tag." >&2
+                    exit 1
+                  fi
+                  gh release edit "$deps_tag" --draft=false --latest=false --target "$GITHUB_SHA" -t "$deps_title" --notes "$deps_notes"
+                  verified_sha="$local_build_sha"
+                fi
+              fi
+            fi
+
+            # Re-verify against fresh release metadata so a partial, raced, or
+            # still-draft release can never publish an unverified or 404 Deps-URL.
+            gh release view "$deps_tag" --json assets,isDraft > "$work_tmp/release.json"
+            final_is_draft="$(release_is_draft "$work_tmp/release.json")" || {
+              echo "Error: could not determine final draft state for release $deps_tag." >&2
+              exit 1
+            }
+            if [[ "$final_is_draft" != "false" ]]; then
+              echo "Error: release $deps_tag is still a draft; refusing to emit non-public Deps-URL." >&2
+              exit 1
+            fi
+            if ! archive_matches_sha "$work_tmp/release.json" "$verified_sha"; then
+              echo "Error: post-upload verification of $deps_name failed for release $deps_tag." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "tag=$deps_tag"
+            echo "name=$deps_name"
+            echo "url=$deps_url"
+            echo "sha256=$verified_sha"
+            echo "list_sha256=$deps_list_sha"
+          } >> "$GITHUB_OUTPUT"
+      - name: Package project Corresponding Source archive
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          SOURCE_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref_name }}
+          INCLUDE_PROJECT_SOURCE: "1"
+          INCLUDE_DEPS: "0"
+          EXTERNAL_DEPS_TAG: ${{ steps.deps.outputs.tag }}
+          EXTERNAL_DEPS_ARCHIVE_NAME: ${{ steps.deps.outputs.name }}
+          EXTERNAL_DEPS_ARCHIVE_URL: ${{ steps.deps.outputs.url }}
+          EXTERNAL_DEPS_ARCHIVE_SHA256: ${{ steps.deps.outputs.sha256 }}
+          EXTERNAL_DEPS_LIST_SHA256: ${{ steps.deps.outputs.list_sha256 }}
+        run: |
+          set -euo pipefail
+          SOURCE_VERSION="$INPUT_VERSION"
+          export SOURCE_VERSION
+          mkdir -p dist/artifacts
+          out_name="danser-macos-arm64-corresponding-source.tar.xz"
+          ./scripts/fetch-macos-source-archives.sh "dist/artifacts/$out_name"
+          (cd dist/artifacts && sha256sum "$out_name" > "${out_name}.sha256")
+          ls -lh "dist/artifacts/$out_name" "dist/artifacts/${out_name}.sha256"
+      - name: Upload source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: danser-macos-source
+          path: dist/artifacts/*
+          retention-days: 7
+
   publish_release:
     name: Publish draft release
     permissions:
       contents: write
-    if: ${{ !cancelled() && needs.build_windows.result == 'success' && needs.build_linux.result == 'success' && (inputs.draft == true || inputs.draft == 'true') }}
-    needs: [build_windows, build_linux]
+    if: ${{ !cancelled() && needs.build_windows.result == 'success' && needs.build_linux.result == 'success' && (needs.build_macos.result == 'success' || needs.build_macos.result == 'skipped') && (needs.build_macos.result == 'skipped' || needs.build_source.result == 'success') && (needs.build_source.result == 'success' || needs.build_source.result == 'skipped') && (inputs.draft == true || inputs.draft == 'true') }}
+    needs: [build_windows, build_linux, build_macos, build_source]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -249,8 +874,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_INCLUDE_MACOS: ${{ inputs.include_macos }}
         run: |
           set -euo pipefail
+          if [[ "$INPUT_VERSION" == *$'\n'* || "$INPUT_VERSION" == *$'\r'* ]]; then
+            echo "Error: version must be a single line" >&2
+            exit 1
+          fi
           set -f
           read -r -a parts <<< "$INPUT_VERSION"
           if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
@@ -269,10 +899,107 @@ jobs:
 
           set +f
           shopt -s nullglob
-          artifacts=(artifacts/*.zip artifacts/*.tar.xz)
+          artifacts=(artifacts/*.zip artifacts/*.tar.xz artifacts/*.tar.gz)
           if [[ ${#artifacts[@]} -eq 0 ]]; then
             echo "Error: no release artifacts found" >&2
             exit 1
           fi
 
-          gh release create "$TAGNAME" --draft -t "$NAME" --target "$GITHUB_SHA" "${extra_args[@]}" "${artifacts[@]}"
+          include_macos="${INPUT_INCLUDE_MACOS:-}"
+          macos_zips=(artifacts/*-macos-arm64.zip)
+          notes_args=()
+          if [[ "$include_macos" == "true" || ${#macos_zips[@]} -gt 0 ]]; then
+            expected_macos_zip="artifacts/danser-${TAGNAME}-macos-arm64.zip"
+            if [[ ${#macos_zips[@]} -eq 0 || ! -s "$expected_macos_zip" ]]; then
+              echo "Error: macOS release requested or present, but '$expected_macos_zip' is missing or empty" >&2
+              exit 1
+            fi
+            expected_macos_sum="${expected_macos_zip}.sha256"
+            if [[ ! -s "$expected_macos_sum" ]]; then
+              echo "Error: missing checksum file '$expected_macos_sum'" >&2
+              exit 1
+            fi
+            source_archive="artifacts/danser-macos-arm64-corresponding-source.tar.xz"
+            if [[ ! -s "$source_archive" ]]; then
+              echo "Error: macOS build present but '$source_archive' is missing or empty; refusing to publish (GPLv3 section 6(d))" >&2
+              exit 1
+            fi
+            for sumfile in "$expected_macos_sum" artifacts/*-macos-arm64.zip.sha256 "artifacts/danser-macos-arm64-corresponding-source.tar.xz.sha256"; do
+              if [[ ! -s "$sumfile" ]]; then
+                echo "Error: missing checksum file '$sumfile'" >&2
+                exit 1
+              fi
+              (cd artifacts && sha256sum -c "$(basename "$sumfile")")
+              if [[ " ${artifacts[*]} " != *" ${sumfile} "* ]]; then
+                artifacts+=("$sumfile")
+              fi
+            done
+            notes_file="$RUNNER_TEMP/release-notes.txt"
+            python3 - "$source_archive" "$GITHUB_SHA" "$notes_file" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" <<'PY'
+          import hashlib, re, sys, tarfile, urllib.request
+          archive, expected_sha, notes_path, server_url, repo = sys.argv[1], sys.argv[2].lower(), sys.argv[3], sys.argv[4].rstrip("/"), sys.argv[5].strip("/")
+          expected_deps_prefix = f"{server_url}/{repo}/releases/download/"
+          with tarfile.open(archive, "r:xz") as tf:
+              members = tf.getmembers()
+              names = {m.name for m in members}
+              sources_member = next((m for m in members if m.name in ("SOURCES.txt", "./SOURCES.txt")), None)
+              if sources_member is None or not sources_member.isfile():
+                  raise SystemExit("Corresponding Source archive missing regular file SOURCES.txt")
+              extracted = tf.extractfile(sources_member)
+              if extracted is None:
+                  raise SystemExit("Corresponding Source archive SOURCES.txt could not be extracted")
+              content = extracted.read().decode("utf-8", errors="replace")
+              lines = content.splitlines()
+              commits = [
+                  line.split(":", 1)[1].strip().lower()
+                  for line in lines
+                  if line.lower().startswith("commit:")
+              ]
+              if commits != [expected_sha]:
+                  raise SystemExit(f"SOURCES.txt commit {commits!r} does not match release commit {expected_sha!r}")
+              if not any(n in ("danser-go-source.tar", "./danser-go-source.tar") for n in names):
+                  raise SystemExit("Corresponding Source archive missing danser-go-source.tar")
+              deps_urls = [line.split(":", 1)[1].strip() for line in lines if line.startswith("Deps-URL:")]
+              deps_shas = [line.split(":", 1)[1].strip().lower() for line in lines if line.startswith("Deps-SHA256:")]
+              notes = (
+                  f"macOS arm64 build included (commit {expected_sha}).\n\n"
+                  "The matching `danser-go` source code and build/packaging scripts are attached as "
+                  "`danser-macos-arm64-corresponding-source.tar.xz` (GPLv3 section 6(d))."
+              )
+              if len(deps_urls) != 1 or not deps_urls[0].startswith(expected_deps_prefix):
+                  raise SystemExit(f"Invalid or missing same-repo Deps-URL in SOURCES.txt: {deps_urls!r} (expected prefix {expected_deps_prefix!r})")
+              if len(deps_shas) != 1 or not re.fullmatch(r"[0-9a-f]{64}", deps_shas[0]):
+                  raise SystemExit(f"Invalid or missing Deps-SHA256 in SOURCES.txt: {deps_shas!r}")
+              # Verify the external deps archive is downloadable anonymously
+              # (no Authorization header) and matches its pinned SHA-256 before
+              # referencing it in public release notes (GPLv3 section 6(d)).
+              deps_sha_actual = hashlib.sha256()
+              try:
+                  with urllib.request.urlopen(deps_urls[0], timeout=120) as resp:
+                      if getattr(resp, "status", 200) != 200:
+                          raise SystemExit(f"Deps-URL returned HTTP {resp.status}: {deps_urls[0]}")
+                      for chunk in iter(lambda: resp.read(1024 * 1024), b""):
+                          deps_sha_actual.update(chunk)
+              except Exception as e:
+                  raise SystemExit(f"Anonymous download of Deps-URL failed ({deps_urls[0]}): {e}")
+              if deps_sha_actual.hexdigest() != deps_shas[0]:
+                  raise SystemExit(
+                      f"Deps-URL SHA-256 mismatch ({deps_urls[0]}): "
+                      f"got {deps_sha_actual.hexdigest()}, want {deps_shas[0]}"
+                  )
+              print(f"Anonymous Deps-URL download verified OK: {deps_urls[0]}")
+              notes += (
+                  "\n\nThe third-party Corresponding Source archives (jellyfin-ffmpeg/FFmpeg, "
+                  "statically linked FFmpeg libraries, Mesa, SDL3, Vulkan-Headers, Vulkan-Loader, "
+                  "libyuv, and MoltenVK headers) are hosted on this repository at:\n"
+                  f"- {deps_urls[0]}\n"
+                  f"- SHA-256: `{deps_shas[0]}`\n"
+              )
+              with open(notes_path, "w", encoding="utf-8") as nf:
+                  nf.write(notes + "\n")
+          print(f"Verified {archive} matches release commit {expected_sha}.")
+          PY
+            notes_args+=(--notes-file "$notes_file")
+          fi
+
+          gh release create "$TAGNAME" --draft -t "$NAME" --target "$GITHUB_SHA" "${extra_args[@]}" "${notes_args[@]}" "${artifacts[@]}"

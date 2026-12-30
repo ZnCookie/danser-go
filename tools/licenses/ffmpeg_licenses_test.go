@@ -648,18 +648,35 @@ func TestDistMacOSLicenseAuditAcceptsUpstreamFiles(t *testing.T) {
 		}
 	}
 
+	releaseData, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release.yml: %v", err)
+	}
 	requiredLicenses := []string{
 		`"LICENSES/Vulkan-Headers-LICENSE.md",`,
 		`"LICENSES/MoltenVK-LICENSE.txt",`,
 	}
-	altIdx := strings.Index(script, `("Vulkan-Loader license"`)
-	for _, want := range requiredLicenses {
-		idx := strings.Index(script, want)
-		if altIdx < 0 || idx < 0 || idx > altIdx {
-			t.Errorf("dist-macos.sh audit required list missing unconditional entry %s", want)
+	for _, audit := range []struct {
+		name    string
+		content string
+	}{
+		{"dist-macos.sh", script},
+		{"release.yml", string(releaseData)},
+	} {
+		altIdx := strings.Index(audit.content, `("Vulkan-Loader license"`)
+		if altIdx < 0 {
+			t.Errorf("%s audit missing Vulkan-Loader alternative check", audit.name)
+			continue
+		}
+		for _, want := range requiredLicenses {
+			idx := strings.Index(audit.content, want)
+			if idx < 0 || idx > altIdx {
+				t.Errorf("%s audit required list missing unconditional entry %s", audit.name, want)
+			}
 		}
 	}
 }
+
 func TestBuildDepsRejectsPartialFFmpegVersionOverride(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash script test runs on POSIX")
