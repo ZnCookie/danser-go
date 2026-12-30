@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -270,19 +271,35 @@ func ValidateSessionCacheDir(dataDir, sessionDir string) (string, error) {
 			return "", fmt.Errorf("unsafe session cache dir name %q: %w", rawBase, err)
 		}
 	}
-	if pinfo, err := os.Lstat(absParent); err == nil {
+	if err := retryCachePathOp(context.Background(), 12, func() error {
+		pinfo, err := os.Lstat(absParent)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat cache root %q: %w", absParent, err)
+		}
 		if pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
-			return "", fmt.Errorf("cache root %q is not a real directory", absParent)
+			return fmt.Errorf("cache root %q is not a real directory", absParent)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("stat cache root %q: %w", absParent, err)
+		return nil
+	}); err != nil {
+		return "", err
 	}
-	if info, err := os.Lstat(absSession); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return "", fmt.Errorf("session cache dir %q is not a real directory", absSession)
+	if err := retryCachePathOp(context.Background(), 12, func() error {
+		info, err := os.Lstat(absSession)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat session cache dir %q: %w", absSession, err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("stat session cache dir %q: %w", absSession, err)
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("session cache dir %q is not a real directory", absSession)
+		}
+		return nil
+	}); err != nil {
+		return "", err
 	}
 	return absSession, nil
 }
@@ -299,6 +316,89 @@ func checkRealDirIfExists(p string) error {
 		return fmt.Errorf("%q is not a real directory", p)
 	}
 	return nil
+}
+
+// isTransientCachePathErr reports filesystem errors caused by a concurrent
+// removal of a parent directory. On Windows a directory being deleted stays in
+// a pending-delete state until all open handles close, so operations under it
+// fail with ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, or ERROR_DIR_NOT_EMPTY
+// instead of ENOENT.
+func isTransientCachePathErr(err error) bool {
+	return isTransientCachePathErrForOS(runtime.GOOS, err)
+}
+
+func isTransientCachePathErrForOS(goos string, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if goos == "windows" {
+		// syscall.Errno(32) is ERROR_SHARING_VIOLATION;
+		// syscall.Errno(145) is ERROR_DIR_NOT_EMPTY.
+		return errors.Is(err, os.ErrPermission) ||
+			errors.Is(err, syscall.Errno(32)) ||
+			errors.Is(err, syscall.Errno(145))
+	}
+	return false
+}
+
+func waitCachePathRetry(ctx context.Context, attempt int) bool {
+	delay := time.Duration(attempt+1) * 5 * time.Millisecond
+	if delay > 25*time.Millisecond {
+		delay = 25 * time.Millisecond
+	}
+	if ctx == nil {
+		time.Sleep(delay)
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+type nonRetryableCachePathErr struct {
+	err error
+}
+
+func (e *nonRetryableCachePathErr) Error() string { return e.err.Error() }
+func (e *nonRetryableCachePathErr) Unwrap() error { return e.err }
+
+func retryCachePathOp(ctx context.Context, attempts int, op func() error) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := op()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		var nonRetryable *nonRetryableCachePathErr
+		if errors.As(err, &nonRetryable) {
+			return err
+		}
+		if !isTransientCachePathErr(err) || attempt+1 >= attempts {
+			return err
+		}
+		if !waitCachePathRetry(ctx, attempt) {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			break
+		}
+	}
+	return lastErr
 }
 
 func generateSessionToken() string {
@@ -355,14 +455,44 @@ func NewSessionCacheAt(dataDir, sessionDir, token string) *SessionCache {
 		log.Printf("WARNING: missing ownership token for lazer session cache dir %q; falling back to a new session cache", sessionDir)
 		return NewSessionCache(dataDir)
 	}
-	if _, statErr := os.Lstat(validRoot); statErr == nil {
-		marker, ok, mErr := readSessionOwnerMarker(validRoot)
-		if mErr != nil || !ok || marker.Token != token {
-			log.Printf("WARNING: lazer session cache dir %q lacks a matching owner marker (marker found=%v, err=%v); falling back to a new session cache", sessionDir, ok, mErr)
-			return NewSessionCache(dataDir)
+	var existed bool
+	var marker sessionOwnerMarker
+	var ok bool
+	_, readFn := getOwnerMarkerHooks()
+	if checkErr := retryCachePathOp(context.Background(), 12, func() error {
+		existed = false
+		marker = sessionOwnerMarker{}
+		ok = false
+		if _, statErr := os.Lstat(validRoot); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
+			return statErr
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		log.Printf("WARNING: stat lazer session cache dir %q: %v; falling back to a new session cache", sessionDir, statErr)
+		existed = true
+		m, _, found, mErr := readFn(validRoot)
+		if mErr != nil {
+			return mErr
+		}
+		if !found {
+			// A missing marker Lstat returns found=false even when validRoot
+			// itself was removed between the two Lstat calls. Only accept
+			// "existing dir without marker" when validRoot is still present;
+			// otherwise return the transient stat error so retryCachePathOp
+			// retries instead of immediately falling back to a new session.
+			if _, statErr := os.Lstat(validRoot); statErr != nil {
+				return statErr
+			}
+		}
+		marker = m
+		ok = found
+		return nil
+	}); checkErr != nil {
+		log.Printf("WARNING: lazer session cache dir %q check failed: %v; falling back to a new session cache", sessionDir, checkErr)
+		return NewSessionCache(dataDir)
+	}
+	if existed && (!ok || marker.Token != token) {
+		log.Printf("WARNING: lazer session cache dir %q lacks a matching owner marker (marker found=%v); falling back to a new session cache", sessionDir, ok)
 		return NewSessionCache(dataDir)
 	}
 	s := &SessionCache{
@@ -392,29 +522,34 @@ func (s *SessionCache) Root() string {
 }
 
 func readSessionOwnerMarker(root string) (sessionOwnerMarker, bool, error) {
+	m, _, ok, err := readSessionOwnerMarkerRaw(root)
+	return m, ok, err
+}
+
+func readSessionOwnerMarkerRaw(root string) (sessionOwnerMarker, []byte, bool, error) {
 	path := filepath.Join(root, sessionOwnerMarkerName)
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return sessionOwnerMarker{}, false, nil
+			return sessionOwnerMarker{}, nil, false, nil
 		}
-		return sessionOwnerMarker{}, false, err
+		return sessionOwnerMarker{}, nil, false, err
 	}
 	if !info.Mode().IsRegular() {
-		return sessionOwnerMarker{}, false, fmt.Errorf("owner marker %q is not a regular file", path)
+		return sessionOwnerMarker{}, nil, false, fmt.Errorf("owner marker %q is not a regular file", path)
 	}
 	var m sessionOwnerMarker
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return sessionOwnerMarker{}, false, err
+		return sessionOwnerMarker{}, nil, false, err
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
-		return sessionOwnerMarker{}, false, fmt.Errorf("decode owner marker: %w", err)
+		return sessionOwnerMarker{}, nil, false, fmt.Errorf("decode owner marker: %w", err)
 	}
 	if strings.TrimSpace(m.Token) == "" || m.PID <= 0 {
-		return sessionOwnerMarker{}, false, errors.New("owner marker has empty token or invalid pid")
+		return sessionOwnerMarker{}, nil, false, errors.New("owner marker has empty token or invalid pid")
 	}
-	return m, true, nil
+	return m, data, true, nil
 }
 
 // ensureOwnerMarker records the actual current process PID and session token
@@ -424,50 +559,142 @@ func (s *SessionCache) ensureOwnerMarker() error {
 	if s == nil || s.root == "" {
 		return nil
 	}
-	s.ownerMu.Lock()
-	defer s.ownerMu.Unlock()
-	if s.ownerDone {
-		return nil
-	}
 	// Concurrent session Cleanup calls perform a non-recursive os.Remove of
 	// parentRoot (lazer-cache) once empty, which can remove parentRoot between
-	// our checks and MkdirAll / marker writes and produce ENOENT. Retry the
-	// whole prepare+write sequence on ENOENT like createTempCacheDir does.
+	// our checks and MkdirAll / marker writes and produce ENOENT (or transient
+	// ACCESS_DENIED on Windows while deletion is pending). Retry the whole
+	// prepare+write sequence on transient path errors.
 	var lastErr error
-	for attempt := 0; attempt < 6; attempt++ {
+	for attempt := 0; attempt < 12; attempt++ {
 		if s.ctx != nil && s.ctx.Err() != nil {
+			if attempt > 0 {
+				s.cleanupEmptyRootIfPending()
+			}
 			return errors.Join(ErrSessionClosed, s.ctx.Err())
 		}
-		retry, err := s.writeOwnerMarkerOnce()
+		retry, err := s.ensureOwnerMarkerOnce()
 		if err == nil {
-			s.ownerDone = true
 			return nil
 		}
 		lastErr = err
 		if !retry {
-			// Best-effort non-recursive cleanup of an empty root we may have
-			// just created; never removes a non-empty directory.
-			_ = os.Remove(s.root)
 			return err
 		}
+		if attempt+1 >= 12 {
+			break
+		}
+		if !waitCachePathRetry(s.ctx, attempt) {
+			if s.ctx != nil && s.ctx.Err() != nil {
+				s.cleanupEmptyRootIfPending()
+				return errors.Join(ErrSessionClosed, s.ctx.Err())
+			}
+			break
+		}
 	}
-	_ = os.Remove(s.root)
-	return fmt.Errorf("write owner marker under %q: parent kept disappearing: %w", s.root, lastErr)
+	s.cleanupEmptyRootIfPending()
+	return fmt.Errorf("write owner marker under %q: parent kept disappearing or was locked: %w", s.root, lastErr)
+}
+
+func (s *SessionCache) cleanupEmptyRootIfPending() {
+	if s == nil || s.root == "" {
+		return
+	}
+	s.ownerMu.Lock()
+	if !s.ownerDone {
+		removeEmptyRealDir(s.root)
+	}
+	s.ownerMu.Unlock()
+}
+
+// ensureOwnerMarkerOnce performs one attempt of ensureOwnerMarker. Callers that
+// already retry the operation (such as materialize's retryCachePathOp wrapper)
+// must use this single-attempt helper to avoid nested retry loops.
+func (s *SessionCache) ensureOwnerMarkerOnce() (retry bool, err error) {
+	if s == nil || s.root == "" {
+		return false, nil
+	}
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if s.ownerDone {
+		return false, nil
+	}
+	retry, err = s.writeOwnerMarkerOnce()
+	if err == nil {
+		s.ownerDone = true
+		return false, nil
+	}
+	if !retry {
+		// Best-effort non-recursive cleanup of an empty root we may have just
+		// created; never removes a symlink, regular file, or non-empty directory.
+		removeEmptyRealDir(s.root)
+	}
+	return retry, err
+}
+
+// removeEmptyRealDir removes path only when it is a real directory (not a
+// symlink or regular file) and is empty. os.Remove is non-recursive, so a
+// non-empty directory is left untouched.
+func removeEmptyRealDir(path string) {
+	if path == "" {
+		return
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	_ = os.Remove(path)
+}
+
+// File operation seams for testing transient vs permanent owner-marker errors.
+// Access is guarded by ownerMarkerHooksMu.
+var (
+	ownerMarkerHooksMu sync.RWMutex
+	renameOwnerMarker  = os.Rename
+	readOwnerMarkerRaw = readSessionOwnerMarkerRaw
+)
+
+func getOwnerMarkerHooks() (renameFn func(string, string) error, readFn func(string) (sessionOwnerMarker, []byte, bool, error)) {
+	ownerMarkerHooksMu.RLock()
+	defer ownerMarkerHooksMu.RUnlock()
+	return renameOwnerMarker, readOwnerMarkerRaw
+}
+
+// setOwnerMarkerHooks overrides the owner-marker file operation seams and
+// restores the previous hooks when the test finishes.
+func setOwnerMarkerHooks(t interface{ Cleanup(func()) }, renameFn func(string, string) error, readFn func(string) (sessionOwnerMarker, bool, error)) {
+	ownerMarkerHooksMu.Lock()
+	oldRename, oldRead := renameOwnerMarker, readOwnerMarkerRaw
+	if renameFn != nil {
+		renameOwnerMarker = renameFn
+	}
+	if readFn != nil {
+		readOwnerMarkerRaw = func(root string) (sessionOwnerMarker, []byte, bool, error) {
+			m, ok, err := readFn(root)
+			return m, nil, ok, err
+		}
+	}
+	ownerMarkerHooksMu.Unlock()
+	t.Cleanup(func() {
+		ownerMarkerHooksMu.Lock()
+		renameOwnerMarker = oldRename
+		readOwnerMarkerRaw = oldRead
+		ownerMarkerHooksMu.Unlock()
+	})
 }
 
 func (s *SessionCache) writeOwnerMarkerOnce() (retry bool, err error) {
 	if err := checkRealDirIfExists(s.parentRoot); err != nil {
-		return errors.Is(err, os.ErrNotExist), err
+		return isTransientCachePathErr(err), err
 	}
 	if err := os.MkdirAll(s.root, 0o755); err != nil {
-		return errors.Is(err, os.ErrNotExist), fmt.Errorf("create session root: %w", err)
+		return isTransientCachePathErr(err), fmt.Errorf("create session root: %w", err)
 	}
 	if err := checkRealDirIfExists(s.root); err != nil {
-		return errors.Is(err, os.ErrNotExist), err
+		return isTransientCachePathErr(err), err
 	}
 	existing, ok, err := readSessionOwnerMarker(s.root)
 	if err != nil {
-		return errors.Is(err, os.ErrNotExist), err
+		return isTransientCachePathErr(err), err
 	}
 	if ok && existing.Token != s.token {
 		return false, fmt.Errorf("session %q already owned by a different token", s.root)
@@ -483,63 +710,115 @@ func (s *SessionCache) writeOwnerMarkerOnce() (retry bool, err error) {
 	data = append(data, '\n')
 	tmp, err := os.CreateTemp(s.root, ".owner-*.tmp")
 	if err != nil {
-		return errors.Is(err, os.ErrNotExist), err
+		return isTransientCachePathErr(err), err
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return errors.Is(err, os.ErrNotExist), err
+		return isTransientCachePathErr(err), err
 	}
 	if err := tmp.Close(); err != nil {
-		return errors.Is(err, os.ErrNotExist), err
+		return isTransientCachePathErr(err), err
 	}
 	target := filepath.Join(s.root, sessionOwnerMarkerName)
-	if err := os.Rename(tmpName, target); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// Session root (or its parent) disappeared concurrently.
+	renameFn, readFn := getOwnerMarkerHooks()
+	if err := renameFn(tmpName, target); err != nil {
+		// On Windows, renaming over an existing marker can return
+		// os.ErrPermission (e.g. read-only marker). Let os.ErrPermission fall
+		// through to the existing-marker check and replace fallback; if the
+		// parent vanished concurrently, readFn below will return a transient
+		// error and retry.
+		if isTransientCachePathErr(err) && !errors.Is(err, os.ErrPermission) {
+			// Session root (or its parent) disappeared or is locked concurrently.
 			return true, err
 		}
 		// On Windows (and some filesystems) renaming over an existing file
 		// fails. Verify the existing marker still carries our token, remove
 		// it, and retry; on failure restore the previous marker contents.
-		cur, curOK, readErr := readSessionOwnerMarker(s.root)
-		if readErr != nil || (curOK && cur.Token != s.token) {
-			if errors.Is(readErr, os.ErrNotExist) {
-				return true, err
+		cur, prevData, curOK, readErr := readFn(s.root)
+		if readErr != nil {
+			if isTransientCachePathErr(readErr) {
+				// Wrap readErr so errors.Is(os.ErrNotExist) and retry classification
+				// see the transient read failure rather than the non-transient err.
+				return true, fmt.Errorf("replace owner marker (%v): %w", err, readErr)
 			}
-			return false, fmt.Errorf("replace owner marker: %w", err)
+			return false, fmt.Errorf("replace owner marker (%v): %w", err, readErr)
 		}
-		var prevData []byte
-		prevData, err = os.ReadFile(target)
-		if err != nil {
-			return errors.Is(err, os.ErrNotExist), fmt.Errorf("read existing owner marker before replace: %w", err)
+		if curOK && cur.Token != s.token {
+			return false, fmt.Errorf("replace owner marker (%v): session %q already owned by a different token", err, s.root)
 		}
-		if remErr := os.Remove(target); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
-			return false, fmt.Errorf("remove old owner marker for replacement: %w", remErr)
+		if !curOK {
+			if isTransientCachePathErr(err) {
+				return true, fmt.Errorf("rename owner marker into place: %w", err)
+			}
+			return false, fmt.Errorf("rename owner marker into place: %w", err)
 		}
-		if renErr := os.Rename(tmpName, target); renErr != nil {
-			if errors.Is(renErr, os.ErrNotExist) {
+		if prevData == nil {
+			// Custom test hook returned no raw bytes; marshal the validated marker.
+			prevData, err = json.Marshal(cur)
+			if err != nil {
+				return false, fmt.Errorf("marshal existing owner marker before replace: %w", err)
+			}
+			prevData = append(prevData, '\n')
+		}
+		if remErr := os.Remove(target); remErr != nil {
+			return isTransientCachePathErr(remErr), fmt.Errorf("remove old owner marker for replacement: %w", remErr)
+		}
+		if renErr := renameFn(tmpName, target); renErr != nil {
+			// The old marker was removed above. Always restore its contents
+			// before reporting failure, even for transient errors, so a later
+			// retry or process exit still sees the previous owner marker. Use
+			// O_EXCL so rollback never follows a symlink or clobbers a file
+			// created concurrently at target.
+			if rf, openErr := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); openErr == nil {
+				_, wErr := rf.Write(prevData)
+				cErr := rf.Close()
+				if wErr != nil || cErr != nil {
+					_ = os.Remove(target)
+				}
+			}
+			if isTransientCachePathErr(renErr) {
 				return true, renErr
 			}
-			_ = os.WriteFile(target, prevData, 0o644)
 			return false, fmt.Errorf("rename owner marker into place: %w", renErr)
 		}
 	}
 	return false, nil
 }
 
-func ensureSessionOwnerMarkers(absRoot string) error {
+// ensureSessionOwnerMarkersOnce performs a single attempt of owner-marker
+// preparation for every session registered under absRoot. It is meant to be
+// called inside a caller-owned retry loop such as materialize's
+// retryCachePathOp, which must not retry again here.
+func ensureSessionOwnerMarkersOnce(absRoot string) error {
 	key := sessionRegistryKey(absRoot)
 	sessionRegistryMu.Lock()
 	entries := append([]*SessionCache(nil), sessionRegistry[key]...)
 	sessionRegistryMu.Unlock()
 	for _, s := range entries {
-		if err := s.ensureOwnerMarker(); err != nil {
+		if retry, err := s.ensureOwnerMarkerOnce(); err != nil {
+			if !retry {
+				return &nonRetryableCachePathErr{err: err}
+			}
 			return err
 		}
 	}
 	return nil
+}
+
+// cleanupSessionOwnerMarkersOnce removes empty session root directories left
+// behind when a caller-owned retry loop around ensureSessionOwnerMarkersOnce
+// exhausts its attempts or is cancelled. os.Remove is non-recursive, so only
+// directories that contain no materialized files can ever be removed.
+func cleanupSessionOwnerMarkersOnce(absRoot string) {
+	key := sessionRegistryKey(absRoot)
+	sessionRegistryMu.Lock()
+	entries := append([]*SessionCache(nil), sessionRegistry[key]...)
+	sessionRegistryMu.Unlock()
+	for _, s := range entries {
+		s.cleanupEmptyRootIfPending()
+	}
 }
 
 // SkinsDir returns the directory for materialized skins inside this session.
@@ -573,22 +852,41 @@ func (s *SessionCache) Cleanup() error {
 	}
 	var err error
 	if s.parentRoot != "" {
-		if dirErr := checkRealDirIfExists(s.parentRoot); dirErr != nil {
+		if dirErr := retryCachePathOp(context.Background(), 12, func() error {
+			return checkRealDirIfExists(s.parentRoot)
+		}); dirErr != nil {
 			return dirErr
 		}
 	}
 	if s.root != "" {
-		if dirErr := checkRealDirIfExists(s.root); dirErr != nil {
+		if dirErr := retryCachePathOp(context.Background(), 12, func() error {
+			return checkRealDirIfExists(s.root)
+		}); dirErr != nil {
 			return dirErr
 		}
-		marker, ok, mErr := readSessionOwnerMarker(s.root)
-		if mErr != nil {
+		var marker sessionOwnerMarker
+		var ok bool
+		if mErr := retryCachePathOp(context.Background(), 12, func() error {
+			m, found, readErr := readSessionOwnerMarker(s.root)
+			if readErr != nil {
+				return readErr
+			}
+			marker = m
+			ok = found
+			return nil
+		}); mErr != nil {
 			return fmt.Errorf("refusing to clean session %q with invalid owner marker: %w", s.root, mErr)
 		}
 		if ok && marker.Token != s.token {
 			return fmt.Errorf("refusing to clean session %q: owner token mismatch", s.root)
 		}
-		err = os.RemoveAll(s.root)
+		err = retryCachePathOp(context.Background(), 12, func() error {
+			remErr := os.RemoveAll(s.root)
+			if errors.Is(remErr, os.ErrNotExist) {
+				return nil
+			}
+			return remErr
+		})
 	}
 	if s.parentRoot != "" {
 		// Non-recursive remove leaves lazer-cache intact while other sessions exist.

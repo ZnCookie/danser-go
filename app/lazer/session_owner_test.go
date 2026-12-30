@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -410,5 +412,537 @@ func TestFallbackSessionWithoutMarkerCleanupAfterFailedMaterialize(t *testing.T)
 	s := NewSessionCache(dataDir)
 	if err := s.Cleanup(); err != nil {
 		t.Fatalf("lazy Cleanup: %v", err)
+	}
+}
+
+func TestIsTransientCachePathErr(t *testing.T) {
+	if isTransientCachePathErr(nil) {
+		t.Fatal("nil error must not be transient")
+	}
+	if !isTransientCachePathErr(os.ErrNotExist) || !isTransientCachePathErr(fmt.Errorf("wrap: %w", os.ErrNotExist)) {
+		t.Fatal("ErrNotExist (including wrapped) must be transient")
+	}
+	wantPerm := runtime.GOOS == "windows"
+	if got := isTransientCachePathErr(fmt.Errorf("wrap: %w", os.ErrPermission)); got != wantPerm {
+		t.Fatalf("ErrPermission transient = %v, want %v on %s", got, wantPerm, runtime.GOOS)
+	}
+	if got := isTransientCachePathErr(syscall.Errno(32)); got != wantPerm {
+		t.Fatalf("syscall.Errno(32) transient = %v, want %v on %s", got, wantPerm, runtime.GOOS)
+	}
+	if isTransientCachePathErr(errors.New("permanent failure")) {
+		t.Fatal("generic non-path error must not be transient")
+	}
+}
+
+func TestRetryCachePathOp(t *testing.T) {
+	calls := 0
+	err := retryCachePathOp(context.Background(), 5, func() error {
+		calls++
+		if calls < 3 {
+			return fmt.Errorf("transient: %w", os.ErrNotExist)
+		}
+		return nil
+	})
+	if err != nil || calls != 3 {
+		t.Fatalf("transient retry: err=%v calls=%d, want nil and 3", err, calls)
+	}
+
+	calls = 0
+	permanent := errors.New("permanent")
+	err = retryCachePathOp(context.Background(), 5, func() error {
+		calls++
+		return permanent
+	})
+	if !errors.Is(err, permanent) || calls != 1 {
+		t.Fatalf("non-transient retry: err=%v calls=%d, want permanent and 1", err, calls)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls = 0
+	err = retryCachePathOp(ctx, 5, func() error {
+		calls++
+		return os.ErrNotExist
+	})
+	if !errors.Is(err, context.Canceled) || calls != 0 {
+		t.Fatalf("cancelled retry: err=%v calls=%d, want context.Canceled and 0", err, calls)
+	}
+
+	calls = 0
+	var lastErr error
+	err = retryCachePathOp(context.Background(), 5, func() error {
+		calls++
+		lastErr = fmt.Errorf("attempt %d: %w", calls, os.ErrNotExist)
+		return lastErr
+	})
+	if calls != 5 {
+		t.Fatalf("exhausted retry calls = %d, want exactly 5", calls)
+	}
+	if err != lastErr || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("exhausted retry err = %v, want last error %v", err, lastErr)
+	}
+}
+
+func TestEnsureOwnerMarkerCancelledSessionContext(t *testing.T) {
+	base := t.TempDir()
+	parentRoot := filepath.Join(base, "lazer-cache")
+	if err := os.MkdirAll(parentRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := &SessionCache{
+		ctx:        ctx,
+		cancel:     cancel,
+		parentRoot: parentRoot,
+		root:       filepath.Join(parentRoot, "session-1-abcd1234"),
+		token:      "token-1",
+	}
+
+	if err := s.ensureOwnerMarker(); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("ensureOwnerMarker() with cancelled context err = %v, want ErrSessionClosed", err)
+	}
+
+	// Also verify backoff interruption returns false for an already cancelled
+	// context (cancel synchronously before calling to avoid scheduler races).
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	if waitCachePathRetry(ctx2, 0) {
+		t.Fatal("waitCachePathRetry() returned true for an already cancelled context")
+	}
+
+	// Cancelling while waiting in backoff must return false promptly.
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	start := time.Now()
+	time.AfterFunc(5*time.Millisecond, cancel3)
+	if waitCachePathRetry(ctx3, 10) {
+		t.Fatal("waitCachePathRetry() returned true when cancelled during backoff")
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("waitCachePathRetry() took %v to react to cancellation", elapsed)
+	}
+}
+
+func TestRetryOwnerMarkerWithTransientReadAfterNonTransientRename(t *testing.T) {
+	base := t.TempDir()
+	parentRoot := filepath.Join(base, "lazer-cache")
+	root := filepath.Join(parentRoot, "session-retry-test")
+	if err := os.MkdirAll(parentRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-transient rename error triggers the replace-over-existing fallback.
+	// readOwnerMarker returns a transient ErrNotExist wrapped in a PathError;
+	// writeOwnerMarkerOnce must return an error wrapping readErr (not only the
+	// non-transient rename error) so outer retryCachePathOp actually retries.
+	renameCalls := 0
+	setOwnerMarkerHooks(t, func(oldpath, newpath string) error {
+		renameCalls++
+		if renameCalls < 3 {
+			return errors.New("rename over existing marker unsupported")
+		}
+		return os.Rename(oldpath, newpath)
+	}, func(string) (sessionOwnerMarker, bool, error) {
+		return sessionOwnerMarker{}, false, fmt.Errorf("read marker: %w", os.ErrNotExist)
+	})
+
+	s := &SessionCache{
+		ctx:        context.Background(),
+		parentRoot: parentRoot,
+		root:       root,
+		token:      "token-retry",
+	}
+
+	if err := retryCachePathOp(context.Background(), 5, func() error {
+		_, err := s.writeOwnerMarkerOnce()
+		return err
+	}); err != nil {
+		t.Fatalf("retryCachePathOp failed after transient read error cleared: %v", err)
+	}
+	if renameCalls != 3 {
+		t.Fatalf("rename attempts = %d, want 3 (retried past transient read error)", renameCalls)
+	}
+	if _, err := os.Stat(filepath.Join(root, sessionOwnerMarkerName)); err != nil {
+		t.Fatalf("owner marker was not written after retry succeeded: %v", err)
+	}
+}
+
+func TestMaterializeCleansEmptySessionRootOnOwnerMarkerRetryFailure(t *testing.T) {
+	base := t.TempDir()
+	absRoot := filepath.Join(base, "lazer-cache")
+	sessionRoot := filepath.Join(absRoot, "session-orphan-test")
+	if err := os.MkdirAll(sessionRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &SessionCache{
+		ctx:        context.Background(),
+		parentRoot: absRoot,
+		root:       sessionRoot,
+		token:      "token-orphan",
+	}
+
+	// Materialize's caller passes cacheRoot = session root; register s under
+	// that exact key so ensureSessionOwnerMarkersOnce finds it.
+	registerTestSession(t, s)
+
+	setOwnerMarkerHooks(t, func(string, string) error {
+		// Always fail transiently (ErrNotExist) so 12 outer attempts exhaust.
+		return fmt.Errorf("rename target vanished: %w", os.ErrNotExist)
+	}, nil)
+
+	_, err := materialize(context.Background(), sessionRoot, "beatmaps", "beatmap", "key-1", "hash-1", nil)
+	if err == nil {
+		t.Fatal("materialize succeeded despite persistent owner marker failure")
+	}
+	if _, statErr := os.Stat(sessionRoot); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("empty session root %q was not cleaned up after retry exhaustion: stat err = %v", sessionRoot, statErr)
+	}
+}
+
+func TestEnsureOwnerMarkerDoesNotRemoveSymlinkOrFile(t *testing.T) {
+	base := t.TempDir()
+	parentRoot := filepath.Join(base, "lazer-cache")
+	if err := os.MkdirAll(parentRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("symlink root", func(t *testing.T) {
+		targetDir := t.TempDir()
+		symlinkRoot := filepath.Join(parentRoot, "session-symlink")
+		if err := os.Symlink(targetDir, symlinkRoot); err != nil {
+			t.Skipf("cannot create symlink on this platform: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		s := &SessionCache{
+			ctx:        ctx,
+			cancel:     cancel,
+			parentRoot: parentRoot,
+			root:       symlinkRoot,
+			token:      "token-sym",
+		}
+		if err := s.ensureOwnerMarker(); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("ensureOwnerMarker() err = %v, want ErrSessionClosed", err)
+		}
+		if info, err := os.Lstat(symlinkRoot); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink root was altered or removed: info=%v err=%v", info, err)
+		}
+	})
+
+	t.Run("regular file root", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fileRoot := filepath.Join(parentRoot, "session-file")
+		if err := os.WriteFile(fileRoot, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := &SessionCache{
+			ctx:        ctx,
+			cancel:     cancel,
+			parentRoot: parentRoot,
+			root:       fileRoot,
+			token:      "token-file",
+		}
+		if err := s.ensureOwnerMarker(); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("ensureOwnerMarker() err = %v, want ErrSessionClosed", err)
+		}
+		if _, err := os.Lstat(fileRoot); err != nil {
+			t.Fatalf("regular file root was removed: err=%v", err)
+		}
+	})
+}
+
+func TestWriteOwnerMarkerOnceFallbackErrorsAndExclusiveRollback(t *testing.T) {
+	t.Run("preserves readErr on non-transient fallback failure", func(t *testing.T) {
+		base := t.TempDir()
+		parentRoot := filepath.Join(base, "lazer-cache")
+		root := filepath.Join(parentRoot, "session-readerr")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := errors.New("corrupt marker json")
+		setOwnerMarkerHooks(t, func(string, string) error {
+			return errors.New("rename unsupported")
+		}, func(string) (sessionOwnerMarker, bool, error) {
+			return sessionOwnerMarker{}, false, sentinel
+		})
+		s := &SessionCache{ctx: context.Background(), parentRoot: parentRoot, root: root, token: "tok-1"}
+		retry, err := s.writeOwnerMarkerOnce()
+		if retry || !errors.Is(err, sentinel) {
+			t.Fatalf("writeOwnerMarkerOnce() = (retry=%v, err=%v), want (false, wrapping %v)", retry, err, sentinel)
+		}
+	})
+
+	t.Run("reports foreign token mismatch on fallback", func(t *testing.T) {
+		base := t.TempDir()
+		parentRoot := filepath.Join(base, "lazer-cache")
+		root := filepath.Join(parentRoot, "session-mismatch")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		setOwnerMarkerHooks(t, func(string, string) error {
+			return errors.New("rename unsupported")
+		}, func(string) (sessionOwnerMarker, bool, error) {
+			return sessionOwnerMarker{Version: 1, Token: "other-token", PID: 123}, true, nil
+		})
+		s := &SessionCache{ctx: context.Background(), parentRoot: parentRoot, root: root, token: "tok-1"}
+		retry, err := s.writeOwnerMarkerOnce()
+		if retry || err == nil || !strings.Contains(err.Error(), "different token") {
+			t.Fatalf("writeOwnerMarkerOnce() = (retry=%v, err=%v), want (false, token mismatch error)", retry, err)
+		}
+	})
+
+	t.Run("rollback does not follow symlink created at target", func(t *testing.T) {
+		base := t.TempDir()
+		victim := filepath.Join(base, "victim.txt")
+		if err := os.WriteFile(victim, []byte("original"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		probe := filepath.Join(base, "probe-link")
+		if err := os.Symlink(victim, probe); err != nil {
+			t.Skipf("cannot create symlink on this platform: %v", err)
+		}
+		_ = os.Remove(probe)
+
+		parentRoot := filepath.Join(base, "lazer-cache")
+		root := filepath.Join(parentRoot, "session-rollback")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(root, sessionOwnerMarkerName)
+		if err := os.WriteFile(target, []byte(`{"version":1,"token":"tok-1","pid":1}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		symlinkCreated := false
+		setOwnerMarkerHooks(t, func(string, string) error {
+			calls++
+			if calls == 2 {
+				if err := os.Symlink(victim, target); err != nil {
+					return err
+				}
+				symlinkCreated = true
+			}
+			return errors.New("rename failed")
+		}, func(string) (sessionOwnerMarker, bool, error) {
+			return sessionOwnerMarker{Version: 1, Token: "tok-1", PID: 1}, true, nil
+		})
+		s := &SessionCache{ctx: context.Background(), parentRoot: parentRoot, root: root, token: "tok-1"}
+		_, err := s.writeOwnerMarkerOnce()
+		if err == nil {
+			t.Fatal("writeOwnerMarkerOnce() succeeded, want error")
+		}
+		if !symlinkCreated {
+			t.Fatal("expected hook to create symlink at target before checking rollback")
+		}
+		got, readErr := os.ReadFile(victim)
+		if readErr != nil || string(got) != "original" {
+			t.Fatalf("victim file modified via symlink rollback: got=%q err=%v", string(got), readErr)
+		}
+	})
+}
+
+func registerTestSession(t *testing.T, s *SessionCache) {
+	t.Helper()
+	regKey := sessionRegistryKey(s.root)
+	sessionRegistryMu.Lock()
+	sessionRegistry[regKey] = append(sessionRegistry[regKey], s)
+	sessionRegistryMu.Unlock()
+	t.Cleanup(func() {
+		sessionRegistryMu.Lock()
+		delete(sessionRegistry, regKey)
+		sessionRegistryMu.Unlock()
+	})
+}
+
+func TestMaterializeSymlinkSessionRootIsNotRemoved(t *testing.T) {
+	base := t.TempDir()
+	absRoot := filepath.Join(base, "lazer-cache")
+	if err := os.MkdirAll(absRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "real-target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionRoot := filepath.Join(absRoot, "session-link-test")
+	if err := os.Symlink(target, sessionRoot); err != nil {
+		t.Skipf("cannot create symlink on this platform: %v", err)
+	}
+
+	s := &SessionCache{
+		ctx:        context.Background(),
+		parentRoot: absRoot,
+		root:       sessionRoot,
+		token:      "token-link",
+	}
+	registerTestSession(t, s)
+
+	_, err := materialize(context.Background(), sessionRoot, "beatmaps", "beatmap", "key-1", "hash-1", nil)
+	if err == nil || !strings.Contains(err.Error(), "unsafe cache root") {
+		t.Fatalf("materialize() error = %v, want unsafe cache root", err)
+	}
+	info, statErr := os.Lstat(sessionRoot)
+	if statErr != nil {
+		t.Fatalf("symlink session root was removed: %v", statErr)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("session root is no longer a symlink: mode=%v", info.Mode())
+	}
+	if _, statErr := os.Stat(target); statErr != nil {
+		t.Fatalf("symlink target was removed: %v", statErr)
+	}
+}
+
+func TestMaterializeRegularFileSessionRootIsNotRemoved(t *testing.T) {
+	base := t.TempDir()
+	absRoot := filepath.Join(base, "lazer-cache")
+	if err := os.MkdirAll(absRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionRoot := filepath.Join(absRoot, "session-file-test")
+	if err := os.WriteFile(sessionRoot, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &SessionCache{
+		ctx:        context.Background(),
+		parentRoot: absRoot,
+		root:       sessionRoot,
+		token:      "token-file",
+	}
+	registerTestSession(t, s)
+
+	_, err := materialize(context.Background(), sessionRoot, "beatmaps", "beatmap", "key-1", "hash-1", nil)
+	if err == nil || !strings.Contains(err.Error(), "unsafe cache root") {
+		t.Fatalf("materialize() error = %v, want unsafe cache root", err)
+	}
+	data, readErr := os.ReadFile(sessionRoot)
+	if readErr != nil {
+		t.Fatalf("regular file session root was removed: %v", readErr)
+	}
+	if string(data) != "keep" {
+		t.Fatalf("regular file session root content = %q, want %q", data, "keep")
+	}
+}
+
+func TestCleanupSessionOwnerMarkersKeepsForeignMarkerAndNonEmptyDir(t *testing.T) {
+	base := t.TempDir()
+	sessionRoot := filepath.Join(base, "session-foreign")
+	if err := os.MkdirAll(sessionRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestOwnerMarker(t, sessionRoot, "other-token", 12345)
+
+	s := &SessionCache{root: sessionRoot, token: "my-token"}
+
+	// A session marked ownerDone must be skipped even if its root is empty.
+	emptyRoot := filepath.Join(base, "session-done")
+	if err := os.MkdirAll(emptyRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	doneSession := &SessionCache{root: emptyRoot, token: "done-token", ownerDone: true}
+
+	regKey := sessionRegistryKey(base)
+	sessionRegistryMu.Lock()
+	oldEntries := sessionRegistry[regKey]
+	sessionRegistry[regKey] = []*SessionCache{s, doneSession}
+	sessionRegistryMu.Unlock()
+	t.Cleanup(func() {
+		sessionRegistryMu.Lock()
+		if oldEntries == nil {
+			delete(sessionRegistry, regKey)
+		} else {
+			sessionRegistry[regKey] = oldEntries
+		}
+		sessionRegistryMu.Unlock()
+	})
+
+	cleanupSessionOwnerMarkersOnce(base)
+
+	if _, statErr := os.Stat(sessionRoot); statErr != nil {
+		t.Fatalf("session dir with foreign marker was removed: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(sessionRoot, sessionOwnerMarkerName)); statErr != nil {
+		t.Fatalf("foreign owner marker was removed: %v", statErr)
+	}
+	if _, statErr := os.Stat(emptyRoot); statErr != nil {
+		t.Fatalf("ownerDone session root was removed: %v", statErr)
+	}
+}
+
+func TestWriteOwnerMarkerOnceNonTransientRenameWithoutExistingMarker(t *testing.T) {
+	base := t.TempDir()
+	sessionRoot := filepath.Join(base, "session-ro")
+	if err := os.MkdirAll(sessionRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &SessionCache{
+		parentRoot: base,
+		root:       sessionRoot,
+		token:      "my-token",
+	}
+
+	sentinel := errors.New("read-only file system")
+	setOwnerMarkerHooks(t, func(string, string) error {
+		return sentinel
+	}, func(string) (sessionOwnerMarker, bool, error) {
+		return sessionOwnerMarker{}, false, nil
+	})
+
+	retry, err := s.writeOwnerMarkerOnce()
+	if retry {
+		t.Fatalf("writeOwnerMarkerOnce() retry = true, want false (err=%v)", err)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("writeOwnerMarkerOnce() err = %v, want wrapping %v", err, sentinel)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("writeOwnerMarkerOnce() masked rename error with os.ErrNotExist: %v", err)
+	}
+}
+
+func TestIsTransientCachePathErrDirNotEmpty(t *testing.T) {
+	err := syscall.Errno(145) // ERROR_DIR_NOT_EMPTY on Windows
+	if !isTransientCachePathErrForOS("windows", err) {
+		t.Fatalf("isTransientCachePathErrForOS(windows, Errno(145)) = false, want true")
+	}
+	if isTransientCachePathErrForOS("linux", err) {
+		t.Fatalf("isTransientCachePathErrForOS(linux, Errno(145)) = true, want false")
+	}
+}
+
+func TestEnsureOwnerMarkerCancelBetweenRetriesCleansEmptyRoot(t *testing.T) {
+	base := t.TempDir()
+	parentRoot := filepath.Join(base, "lazer-cache")
+	sessionRoot := filepath.Join(parentRoot, "session-cancel-retry")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	setOwnerMarkerHooks(t, func(string, string) error {
+		// Simulate cancellation occurring right after attempt 0 creates
+		// sessionRoot and returns a transient failure.
+		cancel()
+		return os.ErrNotExist
+	}, nil)
+
+	s := &SessionCache{
+		ctx:        ctx,
+		cancel:     cancel,
+		parentRoot: parentRoot,
+		root:       sessionRoot,
+		token:      "tok-cancel",
+	}
+
+	err := s.ensureOwnerMarker()
+	if !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("ensureOwnerMarker() err = %v, want ErrSessionClosed", err)
+	}
+	if _, statErr := os.Lstat(sessionRoot); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("empty session root %q was not cleaned up after retry cancellation: err=%v", sessionRoot, statErr)
 	}
 }
