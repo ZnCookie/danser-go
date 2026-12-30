@@ -3,6 +3,7 @@ package app
 import "C"
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/ioutil"
@@ -141,6 +142,49 @@ func shouldApplyMods2(mods2Provided bool, modsNew []rplpa.ModInfo) bool {
 
 func shouldReleaseRuntimeResources(loopStopped, stateStopped bool) bool {
 	return loopStopped && stateStopped
+}
+
+// recordLoopAction is the cleanup action taken after the recording loop ends.
+type recordLoopAction int
+
+const (
+	// recordLoopStop finishes the recording normally and runs the final mux.
+	recordLoopStop recordLoopAction = iota
+	// recordLoopAbortOnly aborts FFmpeg because closeHandler is shutting the
+	// process down; closeHandler handles the remaining cleanup and exit status.
+	recordLoopAbortOnly
+	// recordLoopFailExit reports a non-user FFmpeg abort as a recording failure
+	// so the process exits non-zero instead of skipping the mux and exiting 0.
+	recordLoopFailExit
+)
+
+// shouldContinueRecordLoop reports whether the recording loop should keep
+// advancing the player. The cheap shutdown and FFmpeg abort checks run before
+// p.Update so an aborted recording does not spin through the rest of the map.
+func shouldContinueRecordLoop(appClosing, ffmpegAborted bool) bool {
+	return !appClosing && !ffmpegAborted
+}
+
+// recordLoopExitAction decides how the recording loop finishes. An active
+// closeHandler shutdown (appClosing) always wins so closeHandler remains
+// responsible for the exit status.
+func recordLoopExitAction(appClosing, ffmpegAborted bool) recordLoopAction {
+	if appClosing {
+		return recordLoopAbortOnly
+	}
+	if ffmpegAborted {
+		return recordLoopFailExit
+	}
+	return recordLoopStop
+}
+
+// recordingFailure builds the error reported when the recording loop ends
+// because FFmpeg aborted outside a user-initiated close.
+func recordingFailure(reason string) error {
+	if reason != "" {
+		return fmt.Errorf("recording failed: %s", reason)
+	}
+	return errors.New("recording failed: FFmpeg recording was aborted")
 }
 
 func waitPlayerDispose(timeout time.Duration) bool {
@@ -924,6 +968,13 @@ func run() {
 }
 
 func mainLoopRecord() {
+	action, failure := runMainLoopRecord()
+	if action == recordLoopFailExit {
+		closeHandler(failure, goroutines.GetStackTrace(4))
+	}
+}
+
+func runMainLoopRecord() (recordLoopAction, error) {
 	defer trackActiveLoop()()
 
 	count := int64(0)
@@ -964,7 +1015,7 @@ func mainLoopRecord() {
 		lastProgress = -1
 	}
 
-	for !appClosing.Load() && !p.Update(updateDelta) {
+	for shouldContinueRecordLoop(appClosing.Load(), ffmpeg.IsAborted()) && !p.Update(updateDelta) {
 		deltaSumA += updateDelta
 		for deltaSumA >= audioDelta {
 			ffmpeg.PushAudio()
@@ -1017,18 +1068,36 @@ func mainLoopRecord() {
 		}
 	}
 
-	if appClosing.Load() {
+	action := recordLoopExitAction(appClosing.Load(), ffmpeg.IsAborted())
+
+	var failure error
+	switch action {
+	case recordLoopAbortOnly:
 		ffmpeg.AbortFFmpeg()
-	} else {
+	case recordLoopFailExit:
+		// The FFmpeg abort already stopped the writers. mainLoopRecord reports
+		// this failure through closeHandler so the process exits non-zero
+		// instead of running StopFFmpeg (which skips the mux) and exiting 0.
+		failure = recordingFailure(ffmpeg.AbortReason())
+	case recordLoopStop:
 		goroutines.CallMain(func() {
 			ffmpeg.StopFFmpeg()
 		})
+		// StopFFmpeg itself marks the recording aborted when an encoder exits
+		// with an error or flush/process shutdown times out, and then skips
+		// the mux. Re-evaluate so a skipped mux never exits with code 0.
+		action = recordLoopExitAction(appClosing.Load(), ffmpeg.IsAborted())
+		if action == recordLoopFailExit {
+			failure = recordingFailure(ffmpeg.AbortReason())
+		}
 	}
 
 	if p, done := takePlayerForDispose(); p != nil {
 		defer finishPlayerDispose(done)
 		playerDisposeOK.Store(disposeState(p))
 	}
+
+	return action, failure
 }
 
 func disposeState(p states.State) bool {

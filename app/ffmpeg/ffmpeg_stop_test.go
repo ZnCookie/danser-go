@@ -27,10 +27,13 @@ func saveFFmpegStopState(t *testing.T) {
 	oldVideoAbort, oldAudioAbort := videoAbort, audioAbort
 	oldCombineCmd := cmdCombine
 	oldCaptureRead, oldCaptureWrite := videoCaptureRead, videoCaptureWrite
+	oldCaptureScannerStarted := videoCaptureScannerStarted
 	oldErrorWait := videoErrorWait
 	videoErrorMu.Lock()
 	oldVideoError := videoError
+	oldVideoErrorGen := videoErrorGen
 	videoError = ""
+	videoErrorGen = 0
 	videoErrorMu.Unlock()
 	oldAborted, oldEpoch := ffmpegAborted, ffmpegAbortEpoch
 	oldAbortReason := ffmpegAbortReason
@@ -63,6 +66,7 @@ func saveFFmpegStopState(t *testing.T) {
 	videoAbort, audioAbort = nil, nil
 	cmdCombine = nil
 	videoCaptureRead, videoCaptureWrite = nil, nil
+	videoCaptureScannerStarted = false
 	videoErrorWait = nil
 	ffmpegAborted, ffmpegAbortEpoch = false, 0
 	ffmpegAbortReason = ""
@@ -91,9 +95,11 @@ func saveFFmpegStopState(t *testing.T) {
 		endSyncVideo, endSyncAudio = oldVideoWG, oldAudioWG
 		videoAbort, audioAbort = oldVideoAbort, oldAudioAbort
 		videoCaptureRead, videoCaptureWrite = oldCaptureRead, oldCaptureWrite
+		videoCaptureScannerStarted = oldCaptureScannerStarted
 		videoErrorWait = oldErrorWait
 		videoErrorMu.Lock()
 		videoError = oldVideoError
+		videoErrorGen = oldVideoErrorGen
 		videoErrorMu.Unlock()
 		ffmpegAborted, ffmpegAbortEpoch = oldAborted, oldEpoch
 		ffmpegAbortReason = oldAbortReason
@@ -551,5 +557,112 @@ func TestCleanupFFmpegStartKillsAndReaps(t *testing.T) {
 
 	if cmd.ProcessState == nil {
 		t.Fatal("cleanupFFmpegStart did not reap the killed process")
+	}
+}
+
+func TestFinishVideoCaptureFilesDrainsWithoutScannerError(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegVideoErrorWaitTimeout = 2 * time.Second
+
+	rFile, oFile, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oFile.WriteString("[h264_videotoolbox @ 0x1] Error: cannot create compression session: -12908\n"); err != nil {
+		_ = rFile.Close()
+		_ = oFile.Close()
+		t.Fatal(err)
+	}
+
+	errWG := &sync.WaitGroup{}
+	errWG.Add(1)
+	gen := nextVideoErrorGen()
+
+	procMu.Lock()
+	videoCaptureRead, videoCaptureWrite = rFile, oFile
+	videoCaptureScannerStarted = true
+	videoErrorWait = errWG
+	procMu.Unlock()
+
+	var scanErr atomic.Value
+	go func() {
+		defer errWG.Done()
+		sc := newVideoLogScanner(rFile)
+		for sc.Scan() {
+			if msg, ok := videoLogErrorLine(sc.Text()); ok {
+				setVideoErrorIfGen(gen, msg)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			scanErr.Store(err.Error())
+		}
+	}()
+
+	finishVideoCaptureFiles()
+
+	if errMsg, _ := scanErr.Load().(string); errMsg != "" {
+		t.Fatalf("log scanner reported unexpected error: %s", errMsg)
+	}
+	if got := getVideoError(); !strings.Contains(got, "cannot create compression session") {
+		t.Fatalf("getVideoError() = %q, want captured encoder error", got)
+	}
+}
+
+func TestStopVideoIncludesCapturedEncoderError(t *testing.T) {
+	saveFFmpegStopState(t)
+
+	cmd := failingHelperCommand(t)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start helper process: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+
+	const fatalLine = "[out#0/mp4 @ 0x1] Could not write header (incorrect codec parameters ?): No space left on device\n"
+	rFile, oFile, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oFile.WriteString(fatalLine); err != nil {
+		_ = rFile.Close()
+		_ = oFile.Close()
+		t.Fatal(err)
+	}
+
+	errWG := &sync.WaitGroup{}
+	errWG.Add(1)
+	gen := nextVideoErrorGen()
+	procMu.Lock()
+	cmdVideo = cmd
+	videoPipe = &fakeWriteCloser{}
+	videoWriteQueue = make(chan *PBO, 1)
+	endSyncVideo = &sync.WaitGroup{}
+	videoAbort = newAbortSignal()
+	videoCaptureRead, videoCaptureWrite = rFile, oFile
+	videoCaptureScannerStarted = true
+	videoErrorWait = errWG
+	procMu.Unlock()
+
+	go func() {
+		defer errWG.Done()
+		sc := newVideoLogScanner(rFile)
+		for sc.Scan() {
+			if msg, ok := videoLogErrorLine(sc.Text()); ok {
+				setVideoErrorIfGen(gen, msg)
+			}
+		}
+	}()
+
+	stopVideo()
+
+	reason := currentFFmpegAbortReason()
+	if !strings.Contains(reason, "video ffmpeg process exited with error:") {
+		t.Fatalf("abort reason = %q, want it to mention the process exit error", reason)
+	}
+	if !strings.Contains(reason, "Could not write header") || !strings.Contains(reason, "No space left on device") {
+		t.Fatalf("abort reason = %q, want it to include the captured encoder error", reason)
 	}
 }

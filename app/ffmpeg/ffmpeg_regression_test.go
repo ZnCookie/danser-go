@@ -26,6 +26,7 @@ func TestVideoWriterErrorUnblocksScannerAndReportsError(t *testing.T) {
 
 	procMu.Lock()
 	videoCaptureRead, videoCaptureWrite = rFile, oFile
+	videoCaptureScannerStarted = true
 	videoErrorWait = wg
 	videoAbort = abort
 	procMu.Unlock()
@@ -36,6 +37,7 @@ func TestVideoWriterErrorUnblocksScannerAndReportsError(t *testing.T) {
 	go func() {
 		defer close(scannerDone)
 		defer wg.Done()
+		defer finishVideoCaptureScanner(rFile, oFile)
 		sc := newVideoLogScanner(rFile)
 		for sc.Scan() {
 		}

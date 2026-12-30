@@ -4,11 +4,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wieku/danser-go/framework/files"
 )
 
 func TestVideoWriterWriteTimeoutAbortsRecording(t *testing.T) {
@@ -66,8 +69,8 @@ func TestVideoWriterWriteTimeoutAbortsRecording(t *testing.T) {
 		t.Fatal("video writer did not exit after the write timeout")
 	}
 
-	if got := panicCalls.Load(); got != 0 {
-		t.Errorf("write timeout called panicFn %d times, want 0", got)
+	if got := panicCalls.Load(); got != 1 {
+		t.Errorf("write timeout called panicFn %d times, want 1", got)
 	}
 	if got := writer.closes.Load(); got != 1 {
 		t.Errorf("video pipe close count = %d, want 1", got)
@@ -103,10 +106,12 @@ func TestAudioWriterWriteTimeoutAbortsRecording(t *testing.T) {
 	procMu.Unlock()
 
 	var panicCalls atomic.Int32
+	var panicMsg atomic.Value
 	go func() {
 		defer wg.Done()
-		runAudioWriter(writer, queue, pool, abort, func(string) {
+		runAudioWriter(writer, queue, pool, abort, func(msg string) {
 			panicCalls.Add(1)
+			panicMsg.Store(msg)
 		})
 	}()
 
@@ -138,8 +143,11 @@ func TestAudioWriterWriteTimeoutAbortsRecording(t *testing.T) {
 		t.Fatal("audio writer did not exit after the write timeout")
 	}
 
-	if got := panicCalls.Load(); got != 0 {
-		t.Errorf("write timeout called panicFn %d times, want 0", got)
+	if got := panicCalls.Load(); got != 1 {
+		t.Errorf("write timeout called panicFn %d times, want 1", got)
+	}
+	if msg, _ := panicMsg.Load().(string); !strings.Contains(msg, "audio pipe write timed out") {
+		t.Errorf("audio write timeout panicFn message = %q, want it to mention the audio pipe write timeout", msg)
 	}
 	if got := writer.closes.Load(); got != 1 {
 		t.Errorf("audio pipe close count = %d, want 1", got)
@@ -152,6 +160,83 @@ func TestAudioWriterWriteTimeoutAbortsRecording(t *testing.T) {
 	}
 	if reason := currentFFmpegAbortReason(); !strings.Contains(reason, "audio pipe write stalled") {
 		t.Errorf("audio write timeout reason = %q, want it to mention the stalled audio pipe", reason)
+	}
+}
+
+func TestAudioWriterExternalAbortDoesNotPanic(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegWriteTimeout = 5 * time.Second
+
+	writer := newBlockingWriteCloser()
+	abort := newAbortSignal()
+	queue := make(chan []byte, 1)
+	queue <- []byte("audio")
+	pool := make(chan []byte)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	procMu.Lock()
+	audioWriteQueue = queue
+	endSyncAudio = wg
+	audioAbort = abort
+	audioPipe = writer
+	procMu.Unlock()
+
+	var panicCalls atomic.Int32
+	go func() {
+		defer wg.Done()
+		runAudioWriter(writer, queue, pool, abort, func(string) {
+			panicCalls.Add(1)
+		})
+	}()
+
+	select {
+	case <-writer.started:
+	case <-time.After(10 * time.Second):
+		_ = writer.Close()
+		t.Fatal("audio writer did not start writing")
+	}
+
+	// An external abort (window close or closeHandler) closes the pipe without
+	// setting this writer's timeout flag, so the write error must return quietly.
+	AbortFFmpeg()
+
+	if !waitGroupWithTimeout(wg, 5*time.Second) {
+		_ = writer.Close()
+		t.Fatal("audio writer did not exit after AbortFFmpeg")
+	}
+
+	if got := panicCalls.Load(); got != 0 {
+		t.Errorf("external abort called audio panicFn %d times, want 0", got)
+	}
+	if !abort.isAborted() {
+		t.Error("external abort did not abort the audio producer signal")
+	}
+	if !IsAborted() {
+		t.Error("external abort did not mark FFmpeg aborted")
+	}
+	if reason := AbortReason(); reason != "" {
+		t.Errorf("external abort without reason recorded %q, want empty", reason)
+	}
+}
+
+func TestExportedAbortState(t *testing.T) {
+	saveFFmpegStopState(t)
+
+	if IsAborted() {
+		t.Fatal("IsAborted() = true before abort, want false")
+	}
+	if reason := AbortReason(); reason != "" {
+		t.Fatalf("AbortReason() = %q before abort, want empty", reason)
+	}
+
+	abortFFmpeg("encoder crashed")
+
+	if !IsAborted() {
+		t.Fatal("IsAborted() = false after abortFFmpeg, want true")
+	}
+	if reason := AbortReason(); reason != "encoder crashed" {
+		t.Fatalf("AbortReason() = %q, want %q", reason, "encoder crashed")
 	}
 }
 
@@ -307,5 +392,268 @@ func TestAbortFFmpegKillsRunningCombine(t *testing.T) {
 	}
 	if !gotAborted {
 		t.Error("AbortFFmpeg did not mark ffmpeg aborted")
+	}
+}
+
+func TestVideoWriterWriteTimeoutReportsCapturedEncoderError(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegWriteTimeout = 50 * time.Millisecond
+	ffmpegVideoErrorWaitTimeout = time.Second
+
+	writer := newBlockingWriteCloser()
+	abort := newAbortSignal()
+	queue := make(chan *PBO, 1)
+	queue <- &PBO{data: []byte("frame")}
+	pool := make(chan *PBO)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	errWG := &sync.WaitGroup{}
+	errWG.Add(1)
+	gen := nextVideoErrorGen()
+
+	procMu.Lock()
+	videoWriteQueue = queue
+	endSyncVideo = wg
+	videoAbort = abort
+	videoPipe = writer
+	videoErrorWait = errWG
+	procMu.Unlock()
+
+	const wantErr = "h264_videotoolbox: Error: cannot create compression session: -12908"
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		setVideoErrorIfGen(gen, wantErr)
+		errWG.Done()
+	}()
+
+	var gotPanic atomic.Value
+	go func() {
+		defer wg.Done()
+		runVideoWriter(writer, queue, pool, abort, func(msg string) {
+			gotPanic.Store(msg)
+		})
+	}()
+
+	if !waitGroupWithTimeout(wg, 5*time.Second) {
+		_ = writer.Close()
+		t.Fatal("video writer did not exit after write timeout")
+	}
+
+	msg, _ := gotPanic.Load().(string)
+	if !strings.Contains(msg, wantErr) {
+		t.Fatalf("panicFn message = %q, want it to contain %q", msg, wantErr)
+	}
+}
+
+func TestAbortFFmpegReturnsTransitionState(t *testing.T) {
+	saveFFmpegStopState(t)
+
+	if !abortFFmpeg("first abort") {
+		t.Fatal("first abortFFmpeg() = false, want true")
+	}
+	if abortFFmpeg("second abort") {
+		t.Fatal("second abortFFmpeg() = true, want false")
+	}
+}
+
+type delayedCloseWriter struct {
+	*blockingWriteCloser
+	closeStarted chan struct{}
+	releaseClose chan struct{}
+	closeOnce    sync.Once
+}
+
+func newDelayedCloseWriter() *delayedCloseWriter {
+	return &delayedCloseWriter{
+		blockingWriteCloser: newBlockingWriteCloser(),
+		closeStarted:        make(chan struct{}),
+		releaseClose:        make(chan struct{}),
+	}
+}
+
+func (w *delayedCloseWriter) Close() error {
+	// Unblock Write first so runVideoWriter checks writeTimedOut while
+	// abortFFmpegWithCallback is still blocked inside Close().
+	err := w.blockingWriteCloser.Close()
+	w.closeOnce.Do(func() {
+		close(w.closeStarted)
+	})
+	<-w.releaseClose
+	return err
+}
+
+func TestVideoWriterWriteTimeoutSetsFlagBeforePipeClose(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegWriteTimeout = 30 * time.Millisecond
+	ffmpegVideoErrorWaitTimeout = time.Second
+
+	writer := newDelayedCloseWriter()
+	abort := newAbortSignal()
+	queue := make(chan *PBO, 1)
+	queue <- &PBO{data: []byte("frame")}
+	pool := make(chan *PBO)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	errWG := &sync.WaitGroup{}
+	errWG.Add(1)
+	gen := nextVideoErrorGen()
+
+	procMu.Lock()
+	videoWriteQueue = queue
+	endSyncVideo = wg
+	videoAbort = abort
+	videoPipe = writer
+	videoErrorWait = errWG
+	procMu.Unlock()
+
+	const wantErr = "h264_videotoolbox: Error: cannot create compression session: -12908"
+	var gotPanic atomic.Value
+	panicCh := make(chan struct{}, 1)
+	go func() {
+		defer wg.Done()
+		runVideoWriter(writer, queue, pool, abort, func(msg string) {
+			gotPanic.Store(msg)
+			select {
+			case panicCh <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	select {
+	case <-writer.closeStarted:
+	case <-time.After(5 * time.Second):
+		close(writer.releaseClose)
+		t.Fatal("timed out waiting for watchdog to close writer")
+	}
+
+	// While abortFFmpegWithCallback is still stuck in Close(), deliver the
+	// encoder error and verify runVideoWriter reports it instead of exiting
+	// silently after seeing isFFmpegAborted()==true.
+	setVideoErrorIfGen(gen, wantErr)
+	errWG.Done()
+
+	select {
+	case <-panicCh:
+	case <-time.After(5 * time.Second):
+		close(writer.releaseClose)
+		t.Fatal("runVideoWriter did not report encoder error before Close returned")
+	}
+
+	close(writer.releaseClose)
+
+	if !waitGroupWithTimeout(wg, 5*time.Second) {
+		t.Fatal("video writer did not exit")
+	}
+
+	msg, _ := gotPanic.Load().(string)
+	if !strings.Contains(msg, wantErr) {
+		t.Fatalf("panicFn message = %q, want it to contain %q", msg, wantErr)
+	}
+}
+
+func TestVideoWriterWriteTimeoutReportsFallbackErrorWhenNoEncoderError(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegWriteTimeout = 30 * time.Millisecond
+	ffmpegVideoErrorWaitTimeout = 200 * time.Millisecond
+
+	writer := newBlockingWriteCloser()
+	abort := newAbortSignal()
+	queue := make(chan *PBO, 1)
+	queue <- &PBO{data: []byte("frame")}
+	pool := make(chan *PBO)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	errWG := &sync.WaitGroup{}
+	errWG.Add(1)
+	errWG.Done()
+	_ = nextVideoErrorGen()
+
+	procMu.Lock()
+	videoWriteQueue = queue
+	endSyncVideo = wg
+	videoAbort = abort
+	videoPipe = writer
+	videoErrorWait = errWG
+	procMu.Unlock()
+
+	var gotPanic atomic.Value
+	go func() {
+		defer wg.Done()
+		runVideoWriter(writer, queue, pool, abort, func(msg string) {
+			gotPanic.Store(msg)
+		})
+	}()
+
+	if !waitGroupWithTimeout(wg, 5*time.Second) {
+		_ = writer.Close()
+		t.Fatal("video writer did not exit after write timeout")
+	}
+
+	msg, _ := gotPanic.Load().(string)
+	if !strings.Contains(msg, "timed out") {
+		t.Fatalf("panicFn message = %q, want timeout fallback error", msg)
+	}
+}
+
+func TestRunVideoWriterWatchdogUnblocksRealNamedPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX named pipe test")
+	}
+
+	saveFFmpegStopState(t)
+	ffmpegWriteTimeout = 150 * time.Millisecond
+	ffmpegVideoErrorWaitTimeout = time.Second
+
+	pipe, err := files.NewNamedPipe(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("NewNamedPipe failed: %v", err)
+	}
+
+	abort := newAbortSignal()
+	queue := make(chan *PBO, 1)
+	// Exceed the 64 KiB pipe buffer so the write blocks inside the kernel.
+	queue <- &PBO{data: make([]byte, 256*1024)}
+	pool := make(chan *PBO, 1)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	errWG := &sync.WaitGroup{}
+	errWG.Add(1)
+	gen := nextVideoErrorGen()
+	const wantErr = "h264_videotoolbox: Error: cannot create compression session: -12908"
+	setVideoErrorIfGen(gen, wantErr)
+	errWG.Done()
+
+	procMu.Lock()
+	videoWriteQueue = queue
+	endSyncVideo = wg
+	videoAbort = abort
+	videoPipe = pipe
+	videoErrorWait = errWG
+	procMu.Unlock()
+
+	var gotPanic atomic.Value
+	go func() {
+		defer wg.Done()
+		runVideoWriter(pipe, queue, pool, abort, func(msg string) {
+			gotPanic.Store(msg)
+		})
+	}()
+
+	if !waitGroupWithTimeout(wg, 3*time.Second) {
+		_ = pipe.Close()
+		t.Fatal("video writer stayed deadlocked on real NamedPipe after watchdog timeout")
+	}
+
+	msg, _ := gotPanic.Load().(string)
+	if !strings.Contains(msg, wantErr) {
+		t.Fatalf("panicFn message = %q, want captured encoder error %q", msg, wantErr)
+	}
+	if !abort.isAborted() {
+		t.Error("watchdog timeout did not abort producer signal")
 	}
 }
