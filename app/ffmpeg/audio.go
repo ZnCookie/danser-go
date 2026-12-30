@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/bass"
@@ -264,14 +265,23 @@ func sendAudioBuffer(queue chan<- []byte, data []byte, abort *abortSignal) bool 
 
 // runAudioWriter drains audio buffers into ap and recycles them. A stalled
 // write aborts the recording after ffmpegWriteTimeout, and an abort signal ends
-// an idle writer. Write errors after an abort are ignored quietly; otherwise
-// reported via panicFn. It aborts the producer signal when exiting so producers
-// never block on a dead writer.
+// an idle writer. When this writer's watchdog triggered the abort, the write
+// error is reported via panicFn (even though the recording is already marked
+// aborted) so the process exits non-zero, matching runVideoWriter. An external
+// AbortFFmpeg (for example from closeHandler or an explicit abort) leaves this
+// writer's timeout flag unset, so its write error returns quietly. Other write
+// errors are reported via panicFn unless already aborted. It aborts the producer
+// signal when exiting so producers never block on a dead writer.
 func runAudioWriter(ap io.Writer, queue <-chan []byte, pool chan<- []byte, abort *abortSignal, panicFn func(string)) {
 	defer abort.Abort()
 	writeTimeout := ffmpegWriteTimeout
+	var writeTimedOut atomic.Bool
 	watchdog := newWriteWatchdog(writeTimeout, func() {
-		abortFFmpeg(fmt.Sprintf("audio pipe write stalled for %s", writeTimeout))
+		if !abort.isAborted() {
+			abortFFmpegWithCallback(fmt.Sprintf("audio pipe write stalled for %s", writeTimeout), func() {
+				writeTimedOut.Store(true)
+			})
+		}
 	})
 	defer watchdog.stopWatchdog()
 
@@ -289,6 +299,10 @@ func runAudioWriter(ap io.Writer, queue <-chan []byte, pool chan<- []byte, abort
 		}
 
 		if _, err := watchdog.write(ap, data); err != nil {
+			if writeTimedOut.Load() {
+				panicFn(fmt.Sprintf("ffmpeg's audio process stalled or exited early! Please check if you have enough storage or audio parameters are entered correctly. Error: audio pipe write timed out after %s (%s)", writeTimeout, err.Error()))
+				return
+			}
 			if isFFmpegAborted() || abort.isAborted() {
 				return
 			}

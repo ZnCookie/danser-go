@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/go-gl/gl/v3.3-core/gl"
@@ -36,6 +37,7 @@ var endSyncVideo *sync.WaitGroup
 
 var videoError string
 var videoErrorMu sync.Mutex
+var videoErrorGen uint64
 var videoErrorWait *sync.WaitGroup
 
 // videoLogScannerInitialBuffer and videoLogScannerMaxToken size the ffmpeg
@@ -56,10 +58,95 @@ func getVideoError() string {
 	return videoError
 }
 
+// nextVideoErrorGen advances the video error generation and clears any stale
+// message, so log scanners from an earlier recording can no longer write.
+func nextVideoErrorGen() uint64 {
+	videoErrorMu.Lock()
+	defer videoErrorMu.Unlock()
+	videoErrorGen++
+	videoError = ""
+	return videoErrorGen
+}
+
+// setVideoErrorIfGen records msg only if gen is still the current generation
+// and either no error has been recorded yet or msg is a specific fatal error
+// that should replace an earlier generic one.
+func setVideoErrorIfGen(gen uint64, msg string) {
+	videoErrorMu.Lock()
+	defer videoErrorMu.Unlock()
+	if gen != videoErrorGen {
+		return
+	}
+	if videoError != "" && !isMoreSevereVideoError(msg, videoError) {
+		return
+	}
+	videoError = msg
+}
+
+// scanVideoLogLines splits FFmpeg output on '\n', '\r\n', and bare '\r' so
+// long progress updates never accumulate into a single oversized token.
+func scanVideoLogLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '\n':
+			return i + 1, data[:i], nil
+		case '\r':
+			if i+1 < len(data) {
+				if data[i+1] == '\n' {
+					return i + 2, data[:i], nil
+				}
+				return i + 1, data[:i], nil
+			}
+			if !atEOF {
+				// Request more data so a split '\r\n' is consumed as one terminator.
+				return 0, nil, nil
+			}
+			return i + 1, data[:i], nil
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
 func newVideoLogScanner(r io.Reader) *bufio.Scanner {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, videoLogScannerInitialBuffer), videoLogScannerMaxToken)
+	sc.Split(scanVideoLogLines)
 	return sc
+}
+
+// claimVideoCaptureScannerLocked marks the video log scanner as the owner of
+// rFile and publishes errWG so waiters can wait for the scanner. It reports
+// false when the capture files were already detached (for example by an abort
+// during startVideo), in which case no scanner must be started. The caller must
+// hold procMu.
+func claimVideoCaptureScannerLocked(rFile *os.File, errWG *sync.WaitGroup) bool {
+	if videoCaptureRead != rFile {
+		return false
+	}
+	videoErrorWait = errWG
+	videoCaptureScannerStarted = true
+	return true
+}
+
+// finishVideoCaptureScanner closes the scanner-owned capture files and clears
+// the published capture state if this scanner still owns it. A late scanner
+// from a previous recording must not clear a newer recording's capture files.
+func finishVideoCaptureScanner(rFile, oFile *os.File) {
+	_ = rFile.Close()
+	_ = oFile.Close()
+
+	procMu.Lock()
+	if videoCaptureRead == rFile {
+		videoCaptureRead, videoCaptureWrite = nil, nil
+		videoCaptureScannerStarted = false
+	}
+	procMu.Unlock()
 }
 
 var freePBOPool chan *PBO
@@ -159,9 +246,37 @@ func resetVideoState() {
 		freePBOPool = nil
 		videoWriteQueue = nil
 		endSyncVideo = nil
+		videoErrorWait = nil
 		procMu.Unlock()
+		// Close capture pipes so the previous recording's log scanner reaches EOF
+		// instead of leaking its pipe fds when the next startVideo overwrites them.
+		closeVideoCaptureFiles()
+		// Advance the generation so the stuck recording's scanner can't pollute
+		// the next recording's error state.
+		nextVideoErrorGen()
 		return
 	}
+
+	// Close the previous capture pipe so its log scanner can reach EOF, then
+	// wait for that scanner to exit before starting the new one.
+	closeVideoCaptureFiles()
+
+	procMu.Lock()
+	oldErrWG := videoErrorWait
+	videoErrorWait = nil
+	procMu.Unlock()
+
+	if oldErrWG != nil {
+		if !waitGroupWithTimeout(oldErrWG, ffmpegVideoErrorWaitTimeout) {
+			log.Printf("Previous video log scanner did not stop within %s; ignoring its late errors.", ffmpegVideoErrorWaitTimeout)
+		}
+	}
+
+	// Only the first error/warning line per recording is kept by the log
+	// scanner; advancing the generation and clearing any stale message ensures
+	// a previous recording's scanner can't pollute this one and a second
+	// recording in the same process reports its own failures.
+	nextVideoErrorGen()
 
 	procMu.Lock()
 	pbos := videoPBOs
@@ -183,6 +298,324 @@ func resetVideoState() {
 
 var rgbToYuvConverter *effects.RGBYUV
 
+// videoEncoderContainerArgs returns container-specific codec arguments for the
+// selected encoder. VideoToolbox HEVC output needs the hvc1 tag to play in
+// Apple players; FFmpeg defaults to hev1.
+func videoEncoderContainerArgs(encoder, container string) []string {
+	if strings.ToLower(encoder) == "hevc_videotoolbox" && strings.EqualFold(container, "mp4") {
+		return []string{"-tag:v", "hvc1"}
+	}
+
+	return nil
+}
+
+// resolveVideoOutputPixelFormat returns the raw input pixel format for the
+// selected encoder. QSV and VideoToolbox prefer nv12, and Software AV1 only
+// accepts yuv420p, so the configured PixelFormat is ignored for those encoders.
+func resolveVideoOutputPixelFormat(encoder, pixelFormat string) string {
+	encoder = strings.ToLower(encoder)
+
+	switch {
+	case strings.HasSuffix(encoder, "_qsv"):
+		return "nv12"
+	case encoder == "libsvtav1":
+		return "yuv420p"
+	case encoder == "h264_videotoolbox" || encoder == "hevc_videotoolbox":
+		return "nv12"
+	default:
+		return strings.ToLower(pixelFormat)
+	}
+}
+
+// videoLogErrorLine extracts the encoder error message from an ffmpeg log line.
+// Lines without the "] " prefix separator or without a recognized fatal error
+// phrase are ignored. It returns the message after "] " (without the encoder
+// prefix).
+func videoLogErrorLine(line string) (string, bool) {
+	msg, matched := matchVideoLogErrorLine(line)
+	return msg, matched
+}
+
+// videoLogNonFatalErrorPhrases are encoder log lines that contain error
+// wording but do not abort encoding; FFmpeg continues with a fallback. They are
+// ignored so they cannot mask a later fatal error with the first-error-wins
+// policy.
+var videoLogNonFatalErrorPhrases = []string{
+	"unknown profile id:",
+	"vt session restarted because of a kvtinvalidsessionerr error.",
+	"property is not supported on this device. ignoring.",
+	"ignoring ",
+	"using default",
+	"value ignored",
+	"non monotonically increasing dts to muxer",
+}
+
+// videoLogFatalErrorPhrases are fatal encoder error phrases that take
+// precedence over the non-fatal fallback phrases, generic error keywords, and
+// trailing wrapper summaries below.
+var videoLogFatalErrorPhrases = []string{
+	"cannot create compression session",
+	"-constant_bit_rate true is not supported",
+	"not available for encoder",
+	"no capable devices found",
+	"cannot encode frame:",
+	"error encoding frame:",
+	"error flushing frames:",
+	"cannot prepare encoder:",
+	"could not get pixel buffer pool.",
+	"error getting pixel buffer pool.",
+	"could not create pixel buffer from pool:",
+	"error creating frame from pool:",
+	"extradata frame dropped, no param sets",
+	"try -allow_sw 1.",
+	"error setting bitrate property:",
+	"error setting max bitrate property:",
+	"error setting quality property:",
+	"error setting constant bit rate property:",
+	"error setting pixel aspect ratio",
+	"error setting 'max key-frame interval' property:",
+	"error setting 'allow frame reordering' property:",
+	"error getting parameter set sizes:",
+	"error getting parameter set data:",
+	"buffer too small for parameter sets.",
+	"no video format.",
+	"could not get parameter sets.",
+	"could not copy param sets.",
+	"error getting buffer format description.",
+	"error getting length code size:",
+	"could not get pixel format for color format",
+	"error retrieving the supported property dictionary",
+	"no mapping for avcodecid",
+	"doesn't support automatic bitrate in low_delay mode",
+	"cannot copy length:",
+	"cannot copy type:",
+	"cannot copy data:",
+	"cannot get format description.",
+	"error copying packet data:",
+	"error getting block buffer",
+	"dts is invalid.",
+	"different number of planes in avframe and cvpixelbuffer.",
+	"could not lock base address of cvpixelbuffer",
+	"could not unlock cvpixelbuffer base address",
+	"cannot convert format",
+	"error sending frame for extradata:",
+	"error writing trailer",
+	"error closing file",
+	"error muxing a packet",
+	"error submitting a packet to the muxer",
+	// FFmpeg 8 muxer/filter graph failures (e.g. out#0/mp4, vf#0:0, AVFilterGraph).
+	"could not write header",
+	"could not write trailer",
+	"error sending frames to consumers",
+	"task finished with error code:",
+	"terminating thread with return code",
+	"nothing was written into output file",
+	"no such filter:",
+	"could not open encoder before eof",
+}
+
+// videoLogWrapperErrorPhrases are generic summary lines FFmpeg prints after an
+// encoder already logged its specific failure reason. They are matched as a
+// fallback with the lowest severity so they never overwrite a root-cause error.
+var videoLogWrapperErrorPhrases = []string{
+	"error while opening encoder",
+	"error initializing output stream",
+	"error initializing the output stream",
+	"error opening output",
+}
+
+// videoLogBareFatalPrefixes are fatal messages that FFmpeg may print without a
+// "[context] " prefix. Generic bare "Error:" lines are intentionally excluded
+// so unrelated log text is not misclassified.
+var videoLogBareFatalPrefixes = []string{
+	"error initializing output stream",
+	"error initializing the output stream",
+	"error while opening encoder",
+	"error opening output",
+}
+
+// videoLogGenericErrorKeywords are generic fatal error phrases matched
+// case-insensitively after the "] " prefix separator.
+var videoLogGenericErrorKeywords = []string{
+	"error initializing",
+	"error creating",
+	"error setting",
+	"invalid",
+	"incompatible",
+	"not divisible",
+	"exceeds",
+	"failed",
+	"no capable devices found",
+	"does not support",
+	"is not supported",
+	"cannot create compression session",
+	"not available for encoder",
+	"error encoding",
+	"error getting",
+	"error copying",
+}
+
+const (
+	videoErrorSeverityWrapper = 1
+	videoErrorSeverityGeneric = 2
+	videoErrorSeverityFatal   = 3
+)
+
+// matchVideoLogErrorLine extracts the encoder error message from an ffmpeg log
+// line. FFmpeg emits progress updates separated by bare '\r', so a single token
+// from bufio.ScanLines may concatenate a progress line and a fatal error; split
+// on '\r' and keep the highest-severity match (earliest on ties). Lines without
+// a leading "[context] " tag are only matched against explicit bare fatal
+// prefixes. Non-fatal fallback lines are recognized and excluded so they do not
+// mask later fatal errors. Fatal phrases take precedence over generic matching,
+// and trailing wrapper summaries act only as a lowest-priority fallback.
+func matchVideoLogErrorLine(line string) (string, bool) {
+	if !strings.ContainsRune(line, '\r') {
+		return matchVideoLogErrorSegment(line)
+	}
+
+	var bestMsg string
+	bestSeverity := 0
+	for _, seg := range strings.Split(line, "\r") {
+		if strings.TrimSpace(seg) == "" {
+			continue
+		}
+		msg, ok := matchVideoLogErrorSegment(seg)
+		if !ok {
+			continue
+		}
+		sev := videoErrorMessageSeverity(msg)
+		if bestMsg == "" || sev > bestSeverity {
+			bestMsg = msg
+			bestSeverity = sev
+		}
+	}
+	if bestMsg == "" {
+		return "", false
+	}
+	return bestMsg, true
+}
+
+func matchVideoLogErrorSegment(line string) (string, bool) {
+	trimmedLine := strings.TrimLeft(line, " ")
+	var (
+		contextPrefix string
+		cutLine       string
+		ok            bool
+	)
+	if strings.HasPrefix(trimmedLine, "[") {
+		contextPrefix, cutLine, ok = strings.Cut(trimmedLine, "] ") // searching for encoder error
+	}
+	if !ok {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		for _, prefix := range videoLogBareFatalPrefixes {
+			if strings.HasPrefix(lower, prefix) {
+				return strings.TrimSpace(line), true
+			}
+		}
+		return "", false
+	}
+
+	// FFmpeg may emit multiple leading bracketed tags, e.g.
+	// "[enc#0:0 @ 0x...] [hevc_videotoolbox @ 0x...] message". Walk through
+	// consecutive leading bracket tags so contextPrefix covers all of them
+	// while preserving the body starting after the last leading tag.
+	trimmedRest := strings.TrimLeft(cutLine, " ")
+	for strings.HasPrefix(trimmedRest, "[") {
+		nextTag, nextRest, found := strings.Cut(trimmedRest, "] ")
+		if !found {
+			break
+		}
+		contextPrefix += "] " + nextTag
+		cutLine = nextRest
+		trimmedRest = strings.TrimLeft(cutLine, " ")
+	}
+
+	contextPrefix = strings.ToLower(contextPrefix)
+	lineLower := strings.ToLower(cutLine)
+
+	for _, phrase := range videoLogFatalErrorPhrases {
+		if strings.Contains(lineLower, phrase) {
+			// videotoolboxenc ignores kVTCompressionPropertyKey_DataRateLimits
+			// failures for HEVC (older macOS releases lack it) and keeps encoding.
+			if phrase == "error setting max bitrate property:" && strings.Contains(contextPrefix, "hevc_videotoolbox") {
+				return "", false
+			}
+			return cutLine, true
+		}
+	}
+
+	for _, phrase := range videoLogNonFatalErrorPhrases {
+		if strings.Contains(lineLower, phrase) {
+			return "", false
+		}
+	}
+
+	// VideoToolbox logs non-fatal fallback errors for optional properties
+	// (profile/level, realtime, entropy, alpha) and keeps encoding. Fatal
+	// VideoToolbox property errors are matched above in videoLogFatalErrorPhrases;
+	// scope this ignore to VideoToolbox so libx264/libx265/libsvtav1 "Error setting"
+	// failures remain reported.
+	if strings.Contains(contextPrefix, "videotoolbox") && strings.Contains(lineLower, "error setting") {
+		return "", false
+	}
+
+	for _, keyword := range videoLogGenericErrorKeywords {
+		if strings.Contains(lineLower, keyword) {
+			return cutLine, true
+		}
+	}
+
+	for _, phrase := range videoLogWrapperErrorPhrases {
+		if strings.Contains(lineLower, phrase) {
+			return cutLine, true
+		}
+	}
+
+	return "", false
+}
+
+// isMoreSevereVideoError reports whether msg should replace prev as the
+// recorded video error. A specific fatal encoder error supersedes generic and
+// wrapper errors; a generic error supersedes a trailing FFmpeg wrapper summary;
+// equal severity keeps the earliest message.
+func isMoreSevereVideoError(msg, prev string) bool {
+	return videoErrorMessageSeverity(msg) > videoErrorMessageSeverity(prev)
+}
+
+// videoErrorMessageSeverity rates a recorded message by how specific its match
+// is: explicit fatal encoder phrases rank highest, generic encoder errors (and
+// output-open errors carrying a concrete ": <reason>") rank in the middle, and
+// trailing FFmpeg wrapper summaries rank lowest so they never overwrite a
+// root-cause encoder error.
+func videoErrorMessageSeverity(msg string) int {
+	lower := strings.ToLower(msg)
+	for _, phrase := range videoLogFatalErrorPhrases {
+		if strings.Contains(lower, phrase) {
+			return videoErrorSeverityFatal
+		}
+	}
+	for _, phrase := range videoLogWrapperErrorPhrases {
+		if strings.Contains(lower, phrase) {
+			// "Error opening output file <path>: No space left on device" carries
+			// the underlying OS/muxer cause rather than summarizing an earlier
+			// encoder error, so keep it at generic severity where later generic
+			// keywords cannot overwrite it.
+			if phrase == "error opening output" &&
+				!strings.Contains(lower, "error while opening encoder") &&
+				!strings.Contains(lower, "error initializing") {
+				if idx := strings.Index(lower, phrase); idx >= 0 {
+					if _, reason, ok := strings.Cut(lower[idx+len(phrase):], ": "); ok && strings.TrimSpace(reason) != "" {
+						return videoErrorSeverityGeneric
+					}
+				}
+			}
+			return videoErrorSeverityWrapper
+		}
+	}
+	return videoErrorSeverityGeneric
+}
+
 func startVideo(fps, _w, _h int) {
 	resetVideoState()
 
@@ -193,13 +626,7 @@ func startVideo(fps, _w, _h int) {
 	}
 
 	encoder := strings.ToLower(settings.Recording.Encoder)
-	outputFormat := strings.ToLower(settings.Recording.PixelFormat)
-
-	if strings.HasSuffix(encoder, "_qsv") { // qsv works best with nv12 format
-		outputFormat = "nv12"
-	} else if encoder == "libsvtav1" {
-		outputFormat = "yuv420p"
-	}
+	outputFormat := resolveVideoOutputPixelFormat(encoder, settings.Recording.PixelFormat)
 
 	parsedFormat = pixconv.ARGB
 
@@ -297,6 +724,8 @@ func startVideo(fps, _w, _h int) {
 	if parsedFormat == pixconv.ARGB {
 		options = append(options, "-pix_fmt", outputFormat)
 	}
+
+	options = append(options, videoEncoderContainerArgs(encoder, settings.Recording.Container)...)
 
 	if encOptions != nil {
 		options = append(options, encOptions...)
@@ -400,45 +829,45 @@ func startVideo(fps, _w, _h int) {
 
 	limiter = frame.NewLimiter(settings.Recording.EncodingFPSCap)
 
-	videoErrorWait = &sync.WaitGroup{}
-	videoErrorWait.Add(1)
+	errWG := &sync.WaitGroup{}
+	errWG.Add(1)
+	errGen := nextVideoErrorGen()
 
-	goroutines.Run(func() {
-		defer func() {
-			_ = rFile.Close()
-			_ = oFile.Close()
-			videoErrorWait.Done()
-		}()
+	procMu.Lock()
+	scannerOwned := claimVideoCaptureScannerLocked(rFile, errWG)
+	procMu.Unlock()
 
-		sc := newVideoLogScanner(rFile)
+	if scannerOwned {
+		goroutines.Run(func() {
+			defer errWG.Done()
+			defer finishVideoCaptureScanner(rFile, oFile)
 
-		for sc.Scan() {
-			line := sc.Text()
+			sc := newVideoLogScanner(rFile)
 
-			_, cutLine, ok := strings.Cut(line, "] ") //searching for encoder error
-
-			if ok {
-				lineLower := strings.ToLower(cutLine)
-
-				if strings.Contains(lineLower, "error setting") ||
-					strings.Contains(lineLower, "error initializing") ||
-					strings.Contains(lineLower, "error creating") ||
-					strings.Contains(lineLower, "invalid") ||
-					strings.Contains(lineLower, "incompatible") ||
-					strings.Contains(lineLower, "not divisible") ||
-					strings.Contains(lineLower, "exceeds") ||
-					strings.Contains(lineLower, "failed") ||
-					strings.Contains(lineLower, "no capable devices found") ||
-					strings.Contains(lineLower, "does not support") {
-
-					setVideoError(encoder + ": " + cutLine)
-
-					oFile.Close()
+			for sc.Scan() {
+				if msg, ok := videoLogErrorLine(sc.Text()); ok {
+					setVideoErrorIfGen(errGen, encoder+": "+msg)
 				}
 			}
-		}
+			if err := sc.Err(); err != nil {
+				log.Printf("FFmpeg video log scanner error: %v", err)
+				_, _ = io.Copy(io.Discard, rFile)
+			}
 
-	})
+		})
+	} else {
+		// An abort already detached and closed the capture files before the
+		// scanner could claim them. Do not publish writer state or start a
+		// writer goroutine for an already-aborted recording.
+		_ = rFile.Close()
+		_ = oFile.Close()
+		procMu.Lock()
+		if videoWriteQueue == queue {
+			videoWriteQueue = nil
+		}
+		procMu.Unlock()
+		return
+	}
 
 	wg := &sync.WaitGroup{}
 	endSyncVideo = wg
@@ -509,27 +938,45 @@ func stopVideo() {
 
 	log.Println("Video pipe closed. Waiting for video ffmpeg process to finish...")
 
+	var processErr error
+	var processTimedOut bool
 	if vc != nil {
-		processTimedOut, err := waitProcessWithTimeout(vc, ffmpegStopProcessTimeout)
+		processTimedOut, processErr = waitProcessWithTimeout(vc, ffmpegStopProcessTimeout)
 		if processTimedOut {
 			log.Printf("Video ffmpeg process did not exit within %s after pipe close; killed it.", ffmpegStopProcessTimeout)
 			procMu.Lock()
 			markFFmpegAbortedLocked(fmt.Sprintf("video ffmpeg process did not exit within %s after pipe close", ffmpegStopProcessTimeout))
 			procMu.Unlock()
 		}
-		if err != nil {
-			log.Printf("Video ffmpeg process exited with error: %s", err)
-			if !processTimedOut {
-				procMu.Lock()
-				if !ffmpegAborted {
-					markFFmpegAbortedLocked(fmt.Sprintf("video ffmpeg process exited with error: %s", err))
-				}
-				procMu.Unlock()
-			}
+		if processErr != nil {
+			log.Printf("Video ffmpeg process exited with error: %s", processErr)
 		}
 	}
 
-	closeVideoCaptureFiles()
+	finishVideoCaptureFiles()
+
+	// The log scanner drains during finishVideoCaptureFiles, so any captured
+	// encoder error is now available and must be included in the abort reason
+	// instead of reporting only the bare exit status.
+	if videoErr := getVideoError(); videoErr != "" {
+		log.Printf("Video ffmpeg reported error: %s", videoErr)
+		if processErr != nil && !processTimedOut {
+			reason := fmt.Sprintf("video ffmpeg process exited with error: %s: %s", processErr, videoErr)
+			procMu.Lock()
+			if !ffmpegAborted || strings.HasPrefix(ffmpegAbortReason, "video ffmpeg process exited with error:") {
+				markFFmpegAbortedLocked(reason)
+			}
+			procMu.Unlock()
+		}
+	}
+
+	if processErr != nil && !processTimedOut {
+		procMu.Lock()
+		if !ffmpegAborted {
+			markFFmpegAbortedLocked(fmt.Sprintf("video ffmpeg process exited with error: %s", processErr))
+		}
+		procMu.Unlock()
+	}
 
 	log.Println("Video process finished.")
 }
@@ -722,8 +1169,13 @@ func sendVideoPBO(queue chan<- *PBO, pbo *PBO, abort *abortSignal) bool {
 func runVideoWriter(vp io.Writer, queue <-chan *PBO, pool chan<- *PBO, abort *abortSignal, panicFn func(string)) {
 	defer abort.Abort()
 	writeTimeout := ffmpegWriteTimeout
+	var writeTimedOut atomic.Bool
 	watchdog := newWriteWatchdog(writeTimeout, func() {
-		abortFFmpeg(fmt.Sprintf("video pipe write stalled for %s", writeTimeout))
+		if !abort.isAborted() {
+			abortFFmpegWithCallback(fmt.Sprintf("video pipe write stalled for %s", writeTimeout), func() {
+				writeTimedOut.Store(true)
+			})
+		}
 	})
 	defer watchdog.stopWatchdog()
 
@@ -741,6 +1193,24 @@ func runVideoWriter(vp io.Writer, queue <-chan *PBO, pool chan<- *PBO, abort *ab
 		}
 
 		if _, err2 := watchdog.write(vp, pbo.data); err2 != nil {
+			if writeTimedOut.Load() {
+				// On non-Windows POSIX FIFOs opened O_RDWR, danser keeps a reader
+				// descriptor open so ffmpeg exiting early does not produce EPIPE;
+				// instead the write stalls until the watchdog fires. Wait briefly
+				// for the log scanner and surface the encoder error if captured.
+				procMu.Lock()
+				errWG := videoErrorWait
+				procMu.Unlock()
+				if errWG != nil {
+					waitGroupWithTimeout(errWG, ffmpegVideoErrorWaitTimeout)
+				}
+				if msg := getVideoError(); msg != "" {
+					panicFn(fmt.Sprintf("ffmpeg's video process finished abruptly! Please check if you have enough storage or video parameters are entered correctly. Error: %s", msg))
+					return
+				}
+				panicFn(fmt.Sprintf("ffmpeg's video process stalled or exited early! Please check if you have enough storage or video parameters are entered correctly. Error: video pipe write timed out after %s (%s)", writeTimeout, err2.Error()))
+				return
+			}
 			if isFFmpegAborted() || abort.isAborted() {
 				return
 			}
@@ -752,8 +1222,11 @@ func runVideoWriter(vp io.Writer, queue <-chan *PBO, pool chan<- *PBO, abort *ab
 			abort.Abort()
 
 			errorMsg := err2.Error()
-			if videoErrorWait != nil {
-				waitGroupWithTimeout(videoErrorWait, ffmpegVideoErrorWaitTimeout)
+			procMu.Lock()
+			errWG := videoErrorWait
+			procMu.Unlock()
+			if errWG != nil {
+				waitGroupWithTimeout(errWG, ffmpegVideoErrorWaitTimeout)
 			}
 			if msg := getVideoError(); msg != "" {
 				errorMsg = msg

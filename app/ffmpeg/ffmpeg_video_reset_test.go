@@ -1,6 +1,7 @@
 package ffmpeg
 
 import (
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,21 @@ func TestAbortFFmpegClearsFrameReadQueue(t *testing.T) {
 	procMu.Unlock()
 	if got != 0 {
 		t.Errorf("AbortFFmpeg left %d queued PBO(s), want 0", got)
+	}
+}
+
+func TestResetVideoStateClearsPreviousVideoError(t *testing.T) {
+	saveFFmpegStopState(t)
+
+	setVideoError("previous recording warning")
+	resetVideoState()
+	if got := getVideoError(); got != "" {
+		t.Fatalf("getVideoError() after resetVideoState() = %q, want empty", got)
+	}
+
+	setVideoError("new recording error")
+	if got := getVideoError(); got != "new recording error" {
+		t.Fatalf("getVideoError() = %q, want new recording error", got)
 	}
 }
 
@@ -101,10 +117,21 @@ func TestResetVideoStateSkipsReleaseWhenWriterStillRunning(t *testing.T) {
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
 
+	rFile, oFile, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rFile.Close()
+		_ = oFile.Close()
+	})
+
 	procMu.Lock()
 	videoPBOs = []*PBO{{handle: 1}}
 	frameReadQueue = []*PBO{{handle: 1}}
 	endSyncVideo = wg
+	videoCaptureRead = rFile
+	videoCaptureWrite = oFile
 	procMu.Unlock()
 
 	resetVideoState()
@@ -115,10 +142,99 @@ func TestResetVideoStateSkipsReleaseWhenWriterStillRunning(t *testing.T) {
 
 	procMu.Lock()
 	gotPBOs := videoPBOs
+	gotCapR, gotCapW := videoCaptureRead, videoCaptureWrite
 	procMu.Unlock()
 	if len(gotPBOs) != 0 {
 		t.Errorf("resetVideoState kept %d unreleasable PBO(s) referenced, want them dropped", len(gotPBOs))
 	}
+	if gotCapR != nil || gotCapW != nil {
+		t.Errorf("resetVideoState left capture files attached: read=%v write=%v", gotCapR, gotCapW)
+	}
+	if _, err := oFile.Write([]byte("x")); err == nil {
+		t.Error("resetVideoState did not close videoCaptureWrite")
+	}
 
 	wg.Done()
+}
+
+func TestResetVideoStateIgnoresLateErrorFromPreviousScanner(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegVideoErrorWaitTimeout = 20 * time.Millisecond
+
+	oldGen := nextVideoErrorGen()
+	oldWG := &sync.WaitGroup{}
+	oldWG.Add(1)
+	procMu.Lock()
+	videoErrorWait = oldWG
+	procMu.Unlock()
+
+	resetVideoState()
+
+	// Simulate the previous recording's scanner writing after the reset.
+	setVideoErrorIfGen(oldGen, "old encoder: late failure")
+	if got := getVideoError(); got != "" {
+		t.Fatalf("getVideoError() after late previous-generation write = %q, want empty", got)
+	}
+	procMu.Lock()
+	detached := videoErrorWait
+	procMu.Unlock()
+	if detached != nil {
+		t.Fatal("resetVideoState did not detach the previous scanner wait group")
+	}
+
+	oldWG.Done()
+
+	newGen := nextVideoErrorGen()
+	setVideoErrorIfGen(newGen, "new encoder: failure")
+	if got := getVideoError(); got != "new encoder: failure" {
+		t.Fatalf("getVideoError() = %q, want new encoder failure", got)
+	}
+	// Second write in the same generation is ignored.
+	setVideoErrorIfGen(newGen, "new encoder: second failure")
+	if got := getVideoError(); got != "new encoder: failure" {
+		t.Fatalf("getVideoError() after second write = %q, want first error kept", got)
+	}
+}
+
+func TestResetVideoStateWaitsForPreviousScanner(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegVideoErrorWaitTimeout = time.Second
+
+	scannerWG := &sync.WaitGroup{}
+	scannerWG.Add(1)
+	procMu.Lock()
+	videoErrorWait = scannerWG
+	procMu.Unlock()
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		scannerWG.Done()
+	}()
+
+	start := time.Now()
+	resetVideoState()
+	if elapsed := time.Since(start); elapsed < 20*time.Millisecond {
+		t.Errorf("resetVideoState returned after %s, want it to wait for the previous scanner", elapsed)
+	}
+}
+
+func TestResetVideoStateScannerWaitTimeoutDoesNotBlock(t *testing.T) {
+	saveFFmpegStopState(t)
+	ffmpegVideoErrorWaitTimeout = 20 * time.Millisecond
+
+	stuckWG := &sync.WaitGroup{}
+	stuckWG.Add(1)
+	t.Cleanup(stuckWG.Done)
+	procMu.Lock()
+	videoErrorWait = stuckWG
+	procMu.Unlock()
+
+	start := time.Now()
+	resetVideoState()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("resetVideoState blocked for %s with a stuck scanner, want bounded wait", elapsed)
+	}
+	if got := getVideoError(); got != "" {
+		t.Fatalf("getVideoError() = %q, want empty after reset", got)
+	}
 }

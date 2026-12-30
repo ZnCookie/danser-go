@@ -60,9 +60,13 @@ var (
 	cmdCombine *exec.Cmd
 
 	// videoCaptureRead/videoCaptureWrite hold the ffmpeg stdout pipe used by the
-	// video log scanner. Protected by procMu.
-	videoCaptureRead  *os.File
-	videoCaptureWrite *os.File
+	// video log scanner. videoCaptureScannerStarted records whether the scanner
+	// goroutine has taken ownership of the read end: on abort the scanner then
+	// closes rFile itself after draining to EOF, while reset/close helpers still
+	// close both ends directly. Protected by procMu.
+	videoCaptureRead           *os.File
+	videoCaptureWrite          *os.File
+	videoCaptureScannerStarted bool
 
 	// Timeouts for stopping encoding writers and ffmpeg processes. Variables so
 	// tests can shorten them; production values are deliberately generous to let
@@ -318,12 +322,22 @@ func isFFmpegAborted() bool {
 	return isFFmpegAbortedLocked()
 }
 
+// IsAborted reports whether the current recording has been aborted.
+func IsAborted() bool {
+	return isFFmpegAborted()
+}
+
 // currentFFmpegAbortReason returns the recorded abort cause, if any.
 func currentFFmpegAbortReason() string {
 	procMu.Lock()
 	defer procMu.Unlock()
 
 	return ffmpegAbortReason
+}
+
+// AbortReason returns the recorded abort cause, if any.
+func AbortReason() string {
+	return currentFFmpegAbortReason()
 }
 
 // resetFFmpegAbortStateLocked clears the abort flag for a new recording. The
@@ -386,24 +400,49 @@ func cleanupFFmpegStart(pipe io.WriteCloser, cmd *exec.Cmd) {
 }
 
 // detachVideoCaptureFilesLocked removes the video stdout capture files from the
-// package globals so they can be closed after releasing procMu. The caller must
-// hold procMu.
-func detachVideoCaptureFilesLocked() (rFile, oFile *os.File) {
+// package globals so they can be closed after releasing procMu. It also returns
+// whether the log scanner had taken ownership of rFile and clears that state.
+// The caller must hold procMu.
+func detachVideoCaptureFilesLocked() (rFile, oFile *os.File, scannerStarted bool) {
 	rFile, oFile = videoCaptureRead, videoCaptureWrite
+	scannerStarted = videoCaptureScannerStarted
 	videoCaptureRead, videoCaptureWrite = nil, nil
-	return rFile, oFile
+	videoCaptureScannerStarted = false
+	return rFile, oFile, scannerStarted
 }
 
 func closeVideoCaptureFiles() {
 	procMu.Lock()
-	rFile, oFile := detachVideoCaptureFilesLocked()
+	rFile, oFile, _ := detachVideoCaptureFilesLocked()
 	procMu.Unlock()
 
-	if rFile != nil {
-		_ = rFile.Close()
-	}
 	if oFile != nil {
 		_ = oFile.Close()
+	}
+	if rFile != nil {
+		// Used by resetVideoState and stopVideo, where the encoder may still be
+		// holding the pipe write end open; closing rFile forces the scanner out.
+		_ = rFile.Close()
+	}
+}
+
+// finishVideoCaptureFiles closes the write end first and waits briefly for the
+// log scanner to drain to EOF before closing the read end, avoiding spurious
+// os.ErrClosed scanner errors on normal recording shutdown.
+func finishVideoCaptureFiles() {
+	procMu.Lock()
+	rFile, oFile, _ := detachVideoCaptureFilesLocked()
+	errWG := videoErrorWait
+	procMu.Unlock()
+
+	if oFile != nil {
+		_ = oFile.Close()
+	}
+	if errWG != nil {
+		waitGroupWithTimeout(errWG, ffmpegVideoErrorWaitTimeout)
+	}
+	if rFile != nil {
+		_ = rFile.Close()
 	}
 }
 
@@ -612,19 +651,31 @@ func AbortFFmpeg() {
 }
 
 // abortFFmpeg implements AbortFFmpeg and optionally records the abort cause.
-// The reason is only recorded the first time and is cleared for a new recording
-// by resetFFmpegAbortStateLocked.
-func abortFFmpeg(reason string) {
+// It reports whether this call transitioned the current recording from active
+// to aborted. The reason is only recorded the first time and is cleared for a
+// new recording by resetFFmpegAbortStateLocked.
+func abortFFmpeg(reason string) bool {
+	return abortFFmpegWithCallback(reason, nil)
+}
+
+// abortFFmpegWithCallback behaves like abortFFmpeg and invokes onTransition
+// while holding procMu when this call transitions the recording from active to
+// aborted, before any pipes are closed or processes are signaled.
+func abortFFmpegWithCallback(reason string, onTransition func()) bool {
 	procMu.Lock()
 	ffmpegAbortEpoch++
+	transitioned := !ffmpegAborted
 	reasonRecorded := markFFmpegAbortedLocked(reason)
+	if transitioned && onTransition != nil {
+		onTransition()
+	}
 	videoAbort.Abort()
 	audioAbort.Abort()
 	vp, vc := detachVideoLocked()
 	ap, ac := detachAudioLocked()
 	cc := cmdCombine
 	cmdCombine = nil
-	_, oFile := detachVideoCaptureFilesLocked()
+	rFile, oFile, scannerStarted := detachVideoCaptureFilesLocked()
 	frameReadQueue = nil
 	procMu.Unlock()
 
@@ -632,18 +683,38 @@ func abortFFmpeg(reason string) {
 		log.Printf("FFmpeg recording aborted: %s", reason)
 	}
 
-	cleanupFFmpegStart(vp, vc)
-	cleanupFFmpegStart(ap, ac)
+	// If the log scanner has not taken ownership of the read end yet, close it
+	// here so the pipe FD does not leak. Once the scanner owns it, closing the
+	// write end below lets it drain to EOF and close rFile itself.
+	if rFile != nil && !scannerStarted {
+		_ = rFile.Close()
+	}
+	if vp != nil {
+		_ = vp.Close()
+	}
+	if vc != nil && vc.Process != nil {
+		_ = vc.Process.Kill()
+	}
+	if ap != nil {
+		_ = ap.Close()
+	}
+	if ac != nil && ac.Process != nil {
+		_ = ac.Process.Kill()
+	}
 	if cc != nil && cc.Process != nil {
 		_ = cc.Process.Kill()
 	}
-	// Close only the write end here: once the encoder is killed and oFile is
-	// closed, the log scanner drains buffered ffmpeg error lines to EOF and
-	// closes rFile in its own defer. Closing rFile immediately would discard
-	// unread error lines that runVideoWriter is about to wait for.
+	// Reap the killed video encoder before closing oFile so os/exec's
+	// stdout/stderr copy goroutines finish flushing trailing error lines into
+	// the capture pipe instead of failing with os.ErrClosed. cleanupFFmpegStart
+	// bounds Wait with ffmpegCleanupWaitTimeout so a grandchild holding stdout
+	// open cannot block indefinitely.
+	cleanupFFmpegStart(nil, vc)
 	if oFile != nil {
 		_ = oFile.Close()
 	}
+	cleanupFFmpegStart(nil, ac)
+	return transitioned
 }
 
 const maxCombineInputSize = int64(^uint64(0) >> 1)

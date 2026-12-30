@@ -103,6 +103,20 @@ func initRecording() *recording {
 			Preset:            "high_quality",
 			AdditionalOptions: "",
 		},
+		H264VideoToolboxSettings: &h264VideoToolboxSettings{
+			RateControl:       "cq",
+			Bitrate:           "10M",
+			Quality:           60,
+			Profile:           "auto",
+			AdditionalOptions: "",
+		},
+		HEVCVideoToolboxSettings: &hevcVideoToolboxSettings{
+			RateControl:       "cq",
+			Bitrate:           "10M",
+			Quality:           65,
+			Profile:           "auto",
+			AdditionalOptions: "",
+		},
 		CustomSettings: &custom{
 			CustomOptions: "",
 		},
@@ -145,32 +159,34 @@ func initRecording() *recording {
 }
 
 type recording struct {
-	resolution          string             `vector:"true" combo:"640x360|360p,854x480|480p,1280x720|720p (HD),1920x1080|1080p (FullHD),2560x1440|1440p (WQHD),3840x2160|2160p (4K),custom" left:"FrameWidth" right:"FrameHeight"`
-	FrameWidth          int                `min:"1" max:"30720"`
-	FrameHeight         int                `min:"1" max:"17280"`
-	FPS                 int                `label:"FPS (PLEASE READ TOOLTIP)" string:"true" min:"1" max:"10727" tooltip:"IMPORTANT: If you plan to have a \"high fps\" video, use Motion Blur below instead of setting FPS to absurd numbers. Setting the value too high will result in a broken video!"`
-	EncodingFPSCap      int                `string:"true" min:"0" max:"10727" label:"Max Encoding FPS (Speed)" tooltip:"Limits the speed at which danser renders the video. If FPS is set to 60 and this option to 30, then it means 2 minute map will take at least 4 minutes to render"`
-	Encoder             string             `combo:"libx264|Software x264 (AVC),libx265|Software x265 (HEVC),libsvtav1|Software AV1,h264_nvenc|NVIDIA NVENC H.264 (AVC),hevc_nvenc|NVIDIA NVENC H.265 (HEVC),av1_nvenc|NVIDIA NVENC AV1,h264_qsv|Intel QuickSync H.264 (AVC),hevc_qsv|Intel QuickSync H.265 (HEVC),h264_amf|AMD AMF H.264 (AVC),hevc_amf|AMD AMF H.265 (HEVC),av1_amf|AMD AMF AV1" comboSrc:"EncoderOptions"`
-	X264Settings        *x264Settings      `json:"libx264" label:"Software x264 (AVC) Settings" showif:"Encoder=libx264"`
-	X265Settings        *x265Settings      `json:"libx265" label:"Software x265 (HEVC) Settings" showif:"Encoder=libx265"`
-	AV1Settings         *av1Settings       `json:"libsvtav1" label:"Software AV1 Settings" showif:"Encoder=libsvtav1"`
-	H264NvencSettings   *h264NvencSettings `json:"h264_nvenc" label:"NVIDIA NVENC H.264 (AVC) Settings" showif:"Encoder=h264_nvenc"`
-	HEVCNvencSettings   *hevcNvencSettings `json:"hevc_nvenc" label:"NVIDIA NVENC H.265 (HEVC) Settings" showif:"Encoder=hevc_nvenc"`
-	AV1NvencSettings    *av1NvencSettings  `json:"av1_nvenc" label:"NVIDIA NVENC AV1 Settings" showif:"Encoder=av1_nvenc"`
-	H264QSVSettings     *h264QSVSettings   `json:"h264_qsv" label:"Intel QuickSync H.264 (AVC) Settings" showif:"Encoder=h264_qsv"`
-	HEVCQSVSettings     *hevcQSVSettings   `json:"hevc_qsv" label:"Intel QuickSync H.265 (HEVC) Settings" showif:"Encoder=hevc_qsv"`
-	H264AmfSettings     *h264AmfSettings   `json:"h264_amf" label:"AMD AMF H.264 (AVC) Settings" showif:"Encoder=h264_amf"`
-	HEVCAmfSettings     *hevcAmfSettings   `json:"hevc_amf" label:"AMD AMF H.265 (HEVC) Settings" showif:"Encoder=hevc_amf"`
-	AV1AmfSettings      *av1AmfSettings    `json:"av1_amf" label:"AMD AMF AV1 Settings" showif:"Encoder=av1_amf"`
-	CustomSettings      *custom            `json:"custom" label:"Custom Encoder Settings" showif:"Encoder=!"`
-	PixelFormat         string             `combo:"yuv420p|I420,yuv444p|I444,nv12|NV12" showif:"Encoder=!h264_qsv,!hevc_qsv,!libsvtav1"`
-	Filters             string             `label:"FFmpeg Video Filters"`
-	AudioCodec          string             `combo:"aac|AAC,libmp3lame|MP3,libopus|OPUS,flac|FLAC"`
-	AACSettings         *aacSettings       `json:"aac" label:"AAC Settings" showif:"AudioCodec=aac"`
-	MP3Settings         *mp3Settings       `json:"libmp3lame" label:"MP3 Settings" showif:"AudioCodec=libmp3lame"`
-	OPUSSettings        *opusSettings      `json:"libopus" label:"OPUS Settings" showif:"AudioCodec=libopus"`
-	FLACSettings        *flacSettings      `json:"flac" label:"FLAC Settings" showif:"AudioCodec=flac"`
-	CustomAudioSettings *custom            `json:"customAudio" label:"Custom Audio Settings" showif:"AudioCodec=!"`
+	resolution               string                    `vector:"true" combo:"640x360|360p,854x480|480p,1280x720|720p (HD),1920x1080|1080p (FullHD),2560x1440|1440p (WQHD),3840x2160|2160p (4K),custom" left:"FrameWidth" right:"FrameHeight"`
+	FrameWidth               int                       `min:"1" max:"30720"`
+	FrameHeight              int                       `min:"1" max:"17280"`
+	FPS                      int                       `label:"FPS (PLEASE READ TOOLTIP)" string:"true" min:"1" max:"10727" tooltip:"IMPORTANT: If you plan to have a \"high fps\" video, use Motion Blur below instead of setting FPS to absurd numbers. Setting the value too high will result in a broken video!"`
+	EncodingFPSCap           int                       `string:"true" min:"0" max:"10727" label:"Max Encoding FPS (Speed)" tooltip:"Limits the speed at which danser renders the video. If FPS is set to 60 and this option to 30, then it means 2 minute map will take at least 4 minutes to render"`
+	Encoder                  string                    `combo:"libx264|Software x264 (AVC),libx265|Software x265 (HEVC),libsvtav1|Software AV1,h264_nvenc|NVIDIA NVENC H.264 (AVC),hevc_nvenc|NVIDIA NVENC H.265 (HEVC),av1_nvenc|NVIDIA NVENC AV1,h264_qsv|Intel QuickSync H.264 (AVC),hevc_qsv|Intel QuickSync H.265 (HEVC),h264_amf|AMD AMF H.264 (AVC),hevc_amf|AMD AMF H.265 (HEVC),av1_amf|AMD AMF AV1,h264_videotoolbox|VideoToolbox H.264 (AVC),hevc_videotoolbox|VideoToolbox H.265 (HEVC)" comboSrc:"EncoderOptions"`
+	X264Settings             *x264Settings             `json:"libx264" label:"Software x264 (AVC) Settings" showif:"Encoder=libx264"`
+	X265Settings             *x265Settings             `json:"libx265" label:"Software x265 (HEVC) Settings" showif:"Encoder=libx265"`
+	AV1Settings              *av1Settings              `json:"libsvtav1" label:"Software AV1 Settings" showif:"Encoder=libsvtav1"`
+	H264NvencSettings        *h264NvencSettings        `json:"h264_nvenc" label:"NVIDIA NVENC H.264 (AVC) Settings" showif:"Encoder=h264_nvenc"`
+	HEVCNvencSettings        *hevcNvencSettings        `json:"hevc_nvenc" label:"NVIDIA NVENC H.265 (HEVC) Settings" showif:"Encoder=hevc_nvenc"`
+	AV1NvencSettings         *av1NvencSettings         `json:"av1_nvenc" label:"NVIDIA NVENC AV1 Settings" showif:"Encoder=av1_nvenc"`
+	H264QSVSettings          *h264QSVSettings          `json:"h264_qsv" label:"Intel QuickSync H.264 (AVC) Settings" showif:"Encoder=h264_qsv"`
+	HEVCQSVSettings          *hevcQSVSettings          `json:"hevc_qsv" label:"Intel QuickSync H.265 (HEVC) Settings" showif:"Encoder=hevc_qsv"`
+	H264AmfSettings          *h264AmfSettings          `json:"h264_amf" label:"AMD AMF H.264 (AVC) Settings" showif:"Encoder=h264_amf"`
+	HEVCAmfSettings          *hevcAmfSettings          `json:"hevc_amf" label:"AMD AMF H.265 (HEVC) Settings" showif:"Encoder=hevc_amf"`
+	AV1AmfSettings           *av1AmfSettings           `json:"av1_amf" label:"AMD AMF AV1 Settings" showif:"Encoder=av1_amf"`
+	H264VideoToolboxSettings *h264VideoToolboxSettings `json:"h264_videotoolbox" label:"VideoToolbox H.264 (AVC) Settings" showif:"Encoder=h264_videotoolbox"`
+	HEVCVideoToolboxSettings *hevcVideoToolboxSettings `json:"hevc_videotoolbox" label:"VideoToolbox H.265 (HEVC) Settings" showif:"Encoder=hevc_videotoolbox"`
+	CustomSettings           *custom                   `json:"custom" label:"Custom Encoder Settings" showif:"Encoder=!"`
+	PixelFormat              string                    `combo:"yuv420p|I420,yuv444p|I444,nv12|NV12" showif:"Encoder=!h264_qsv,!hevc_qsv,!libsvtav1,!h264_videotoolbox,!hevc_videotoolbox"`
+	Filters                  string                    `label:"FFmpeg Video Filters"`
+	AudioCodec               string                    `combo:"aac|AAC,libmp3lame|MP3,libopus|OPUS,flac|FLAC"`
+	AACSettings              *aacSettings              `json:"aac" label:"AAC Settings" showif:"AudioCodec=aac"`
+	MP3Settings              *mp3Settings              `json:"libmp3lame" label:"MP3 Settings" showif:"AudioCodec=libmp3lame"`
+	OPUSSettings             *opusSettings             `json:"libopus" label:"OPUS Settings" showif:"AudioCodec=libopus"`
+	FLACSettings             *flacSettings             `json:"flac" label:"FLAC Settings" showif:"AudioCodec=flac"`
+	CustomAudioSettings      *custom                   `json:"customAudio" label:"Custom Audio Settings" showif:"AudioCodec=!"`
 	//AudioOptions        string             `label:"Audio Encoder Options"`
 	AudioFilters   string `label:"FFmpeg Audio Filters"`
 	OutputDir      string `path:"Select video output directory"`
@@ -205,6 +221,10 @@ func (g *recording) GetEncoderOptions() EncoderOptions {
 		return g.HEVCAmfSettings
 	case "av1_amf":
 		return g.AV1AmfSettings
+	case "h264_videotoolbox":
+		return g.H264VideoToolboxSettings
+	case "hevc_videotoolbox":
+		return g.HEVCVideoToolboxSettings
 	default:
 		return g.CustomSettings
 	}
