@@ -1,0 +1,200 @@
+version: 2.1
+
+parameters:
+  run_macos:
+    type: boolean
+    default: false
+  macos_version:
+    type: string
+    default: ""
+
+jobs:
+  build_macos_arm64:
+    macos:
+      xcode: "26.6.0"
+    resource_class: m4pro.medium
+    environment:
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      CGO_ENABLED: "1"
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
+    steps:
+      - run:
+          name: Checkout over HTTPS (public repo)
+          no_output_timeout: 5m
+          command: |
+            set -euo pipefail
+            ref="${CIRCLE_BRANCH:-${CIRCLE_TAG:-}}"
+            repo_url="https://github.com/${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}.git"
+            if [[ -z "$ref" ]]; then
+              echo "Error: neither CIRCLE_BRANCH nor CIRCLE_TAG is set" >&2
+              exit 1
+            fi
+            git clone --depth 1 --branch "$ref" "$repo_url" .
+            if [[ -n "${CIRCLE_SHA1:-}" ]]; then
+              if ! git checkout -q "$CIRCLE_SHA1"; then
+                git fetch --depth 1 origin "$CIRCLE_SHA1"
+                git checkout -q "$CIRCLE_SHA1"
+              fi
+              actual_sha="$(git rev-parse HEAD)"
+              if [[ "$actual_sha" != "$CIRCLE_SHA1" ]]; then
+                echo "Error: checked out $actual_sha, expected $CIRCLE_SHA1" >&2
+                exit 1
+              fi
+            fi
+
+      - restore_cache:
+          keys:
+            - v1-macos-26-xcode26.6.0-arm64-deps-ffmpeg814-{{ checksum "scripts/build-deps-macos-arm64.sh" }}-{{ checksum "tools/licenses/ffmpeg_licenses.py" }}-{{ checksum "scripts/macos-source-archives.txt" }}
+
+      - run:
+          name: Install build tools and native dependencies (cache miss only)
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            deps_ready=0
+            if [[ -f native/darwin-arm64/manifest.txt \
+               && -f native/darwin-arm64/libbass.dylib \
+               && -f native/darwin-arm64/libbass_fx.dylib \
+               && -f native/darwin-arm64/libbassmix.dylib \
+               && -f native/darwin-arm64/libyuv.dylib \
+               && -f native/darwin-arm64/libSDL3.dylib \
+               && -f native/darwin-arm64/libEGL.dylib \
+               && -f native/darwin-arm64/libvulkan.1.dylib \
+               && -f native/darwin-arm64/libvulkan_kosmickrisp.dylib \
+               && -f native/darwin-arm64/kosmickrisp_mesa_icd.json \
+               && -x native/darwin-arm64/ffmpeg/bin/ffmpeg \
+               && -x native/darwin-arm64/ffmpeg/bin/ffprobe \
+               && -f native/darwin-arm64/ffmpeg/LICENSES/MANIFEST.txt ]] \
+               && { [[ -f native/darwin-arm64/dri/zink_dri.so ]] || compgen -G "native/darwin-arm64/libgallium-*.dylib" >/dev/null; }; then
+              deps_ready=1
+            fi
+            if [[ "$deps_ready" == "1" ]] && ! python3 tools/licenses/ffmpeg_licenses.py verify native/darwin-arm64/ffmpeg/LICENSES; then
+              echo "Cached native dependencies failed FFmpeg license verification; rebuilding."
+              deps_ready=0
+            fi
+
+            if [[ "$deps_ready" == "1" ]] && ! grep -qxF "MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-26.0}" native/darwin-arm64/manifest.txt; then
+              echo "Cached native dependencies deployment target mismatch; rebuilding."
+              deps_ready=0
+            fi
+
+            if [[ "$deps_ready" == "1" ]]; then
+              echo "Native dependencies restored from cache and verified; skipping brew and native build."
+              exit 0
+            fi
+
+            if [[ -d native/darwin-arm64 ]]; then
+              echo "Removing incomplete or unverified native/darwin-arm64 cache before rebuilding."
+              rm -rf native/darwin-arm64
+            fi
+
+            brew update
+            brew upgrade ca-certificates || true
+            brew install --overwrite meson ninja cmake bison flex llvm libclc spirv-llvm-translator spirv-tools pkg-config
+            chmod +x scripts/build-deps-macos-arm64.sh
+            ./scripts/build-deps-macos-arm64.sh native/darwin-arm64
+
+      - save_cache:
+          key: v1-macos-26-xcode26.6.0-arm64-deps-ffmpeg814-{{ checksum "scripts/build-deps-macos-arm64.sh" }}-{{ checksum "tools/licenses/ffmpeg_licenses.py" }}-{{ checksum "scripts/macos-source-archives.txt" }}
+          paths:
+            - native/darwin-arm64
+
+      - restore_cache:
+          name: Restore Go SDK and module cache
+          keys:
+            - v1-go-1.27.2-darwin-arm64-{{ checksum "go.sum" }}
+            - v1-go-1.27.2-darwin-arm64-
+
+      - run:
+          name: Install Go 1.27.2
+          no_output_timeout: 5m
+          command: |
+            set -euo pipefail
+            go_dir="$HOME/go-sdk-1.27.2"
+            if [[ ! -x "$go_dir/go/bin/go" ]]; then
+              mkdir -p "$go_dir"
+              GO_SHA256="76812b213b1b2302c978d28fa52fa92d541704b9e7d9d5db8002c50e4018c4c5"
+              go_archive="$(mktemp "${TMPDIR:-/tmp}/go1.27.2-darwin-arm64.tar.gz.XXXXXX")"
+              trap 'rm -f "$go_archive"' EXIT
+              curl -fsSL --retry 3 -o "$go_archive" "https://go.dev/dl/go1.27.2.darwin-arm64.tar.gz"
+              echo "$GO_SHA256  $go_archive" | shasum -a 256 -c -
+              tar -C "$go_dir" -xzf "$go_archive"
+            fi
+            echo "export PATH=$go_dir/go/bin:\$PATH" >> "$BASH_ENV"
+            "$go_dir/go/bin/go" version
+
+      - run:
+          name: Run vet and tests
+          no_output_timeout: 20m
+          command: |
+            set -euo pipefail
+            export PATH="$HOME/go-sdk-1.27.2/go/bin:$PATH"
+            export DYLD_LIBRARY_PATH="$PWD/native/darwin-arm64:$PWD${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+            go version
+            go vet -tags "exclude_cimgui_glfw exclude_cimgui_sdli" ./...
+            go test -race -count=1 -tags "exclude_cimgui_glfw exclude_cimgui_sdli" ./...
+            (cd tools/ffmpeg && go vet ./... && go test -race -count=1 ./...)
+            (cd tools/pack2 && go vet ./... && go test -race -count=1 ./...)
+            (cd tools/assets && go vet ./...)
+            (cd tools/pack && go vet ./...)
+            (cd tools/config-extractor && go vet ./...)
+            (cd tools/licenses && go vet ./... && go test -count=1 ./...)
+
+      - save_cache:
+          name: Save Go SDK and module cache
+          key: v1-go-1.27.2-darwin-arm64-{{ checksum "go.sum" }}
+          paths:
+            - ~/go-sdk-1.27.2
+            - ~/go/pkg/mod
+
+      - run:
+          name: Build danser
+          no_output_timeout: 20m
+          environment:
+            INPUT_VERSION: "<< pipeline.parameters.macos_version >>"
+          command: |
+            set -euo pipefail
+            set -f
+            export PATH="$HOME/go-sdk-1.27.2/go/bin:$PATH"
+            INPUT_VERSION="${INPUT_VERSION:-}"
+            if [[ -z "$INPUT_VERSION" ]]; then
+              echo "Error: macos_version must not be empty" >&2
+              exit 1
+            fi
+            if [[ "$INPUT_VERSION" == *$'\n'* || "$INPUT_VERSION" == *$'\r'* ]]; then
+              echo "Error: version must be a single line" >&2
+              exit 1
+            fi
+            INPUT_VERSION="${INPUT_VERSION#v}"
+            read -r -a parts < <(printf '%s\n' "$INPUT_VERSION") || true
+            set +f
+            if [[ ${#parts[@]} -lt 1 || ${#parts[@]} -gt 2 ]]; then
+              echo "Error: version must be '<version>' or '<version> <snapshot>'" >&2
+              exit 1
+            fi
+
+            exec_ver="${parts[0]}"
+            if [[ ${#parts[@]} -eq 2 ]]; then
+              exec_ver+="-s${parts[1]}"
+            fi
+
+            chmod +x dist-macos.sh
+            SOURCE_ARCHIVE_REF="danser-macos-arm64-corresponding-source.tar.xz" ./dist-macos.sh "${parts[@]}"
+
+            if [[ ! -f "dist/artifacts/danser-${exec_ver}-macos-arm64.zip" ]]; then
+              echo "Danser failed to build" >&2
+              exit 1
+            fi
+            git rev-parse HEAD > dist/artifacts/commit.sha
+
+      - store_artifacts:
+          path: dist/artifacts
+
+workflows:
+  macos-arm64-release:
+    when: << pipeline.parameters.run_macos >>
+    jobs:
+      - build_macos_arm64:
+          filters:
+            tags:
+              only: /.*/
