@@ -1,0 +1,67 @@
+# Corresponding Source archives for the macOS arm64 release.
+#
+# Format: <name>|<url>|<sha256> (`-` for svn:/git: entries, which are pinned by exact revision/commit).
+# Covers jellyfin-ffmpeg (which includes the full patched FFmpeg 8.1.4 source
+# tree; upstream FFmpeg 8.1.4 is linked in CREDITS.md), every third-party
+# library statically linked into the bundled jellyfin-ffmpeg binaries by
+# jellyfin-ffmpeg v8.1.4-1's builder scripts.d for macarm64, and the native
+# libraries bundled by scripts/build-deps-macos-arm64.sh (Mesa, SDL3,
+# Vulkan-Headers, Vulkan-Loader, libyuv, MoltenVK headers).
+#
+# The homebrew-<pkg>-<version> entries below cover every package in
+# ALLOWED_HOMEBREW_PACKAGES in scripts/build-deps-macos-arm64.sh. That script
+# rejects builds whose Homebrew Cellar versions differ from these pins so the
+# bundled dylibs always match their Corresponding Source.
+# Keep this list synchronized with scripts/build-deps-macos-arm64.sh and
+# tools/licenses/ffmpeg_licenses.py.
+jellyfin-ffmpeg|https://github.com/jellyfin/jellyfin-ffmpeg/archive/refs/tags/v8.1.4-1.tar.gz|a9eb0f7cab48da8c6f609fb5aee7ec71a4df33354a6e173b4c1ac8395fffb925
+gettext|https://ftp.gnu.org/gnu/gettext/gettext-1.0.tar.gz|85d99b79c981a404874c02e0342176cf75c7698e2b51fe41031cf6526d974f1a
+brotli|https://github.com/google/brotli/archive/refs/tags/v1.2.0.tar.gz|816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec
+libpng|https://github.com/glennrp/libpng/archive/refs/tags/v1.6.58.tar.gz|a9d4df463d36a6e5f9c29bd6f4967312d17e996c1854f3511f833924eb1993cf
+zlib|https://github.com/madler/zlib/archive/3a4e51569cbdf19726935cd308e69d395d051935.tar.gz|26e00dca289fe8faaf881c2103e28bd522b544e5de4f57c998ced27876d76c23
+freetype|https://github.com/freetype/freetype/archive/696b5265ec9a5c8015d5def6ad46b6472446b76a.tar.gz|dea7976888676d3ebcc4fc71a1921da2dcc464334cc5918d34866f965b17cb29
+fribidi|https://github.com/fribidi/fribidi/archive/15393e4937aa95bcf865d92143735746aeb654fa.tar.gz|3e8c03cf8182ff3570a3696c7efd3c456f1fcf288a509b588abe67fc2ff4f630
+gmp|https://github.com/BtbN/gmplib/archive/f9095918ead819c0a2340232891b5acac24b8085.tar.gz|7e03113bef806a1c57a059093ccc63bb76c5ebcd221829f78e49c54ec83fd9c9
+ogg|https://github.com/xiph/ogg/archive/06a5e0262cdc28aa4ae6797627a783b5010440f0.tar.gz|fd7ab06f9fe9ace6b75d4223cf9034c9648cbe9f16120a344ec82f27c605ca11
+openssl|https://github.com/openssl/openssl/archive/refs/tags/openssl-3.6.5.tar.gz|f3091b7ccb41a11d877b7406b7afc9dd9c5003d299c6bb33cff882127bc06c91
+xz|https://github.com/tukaani-project/xz/archive/refs/tags/v5.8.5.tar.gz|bb8cd43164df8cc54ed3359a66a78e8805a1fed0d40c7bac04ba89fac837c4f1
+fontconfig|https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/6d0a98982ec351c165c9224c8b7dbdfca3010e47/fontconfig-6d0a98982ec351c165c9224c8b7dbdfca3010e47.tar.gz|82e73b26adad651b236e5f5d4b3074daf8ff0910188808496326bd3449e5261d
+harfbuzz|https://github.com/harfbuzz/harfbuzz/archive/ed51d202cfd0c29372d3ee056eb0dc715688a410.tar.gz|e427eb8c7ca5f0911dc008273b59257fa1bc718f00c296daf163b5c763f38d62
+Ne10|https://github.com/gnattu/Ne10/archive/502bbc4ab65fe83114d618363510fd4ffb7a8c46.tar.gz|8f1d91f89d4b8d92956ba49eef07e347ec5adf70d386d910b393cabc84cc044b
+libudfread|https://code.videolan.org/videolan/libudfread/-/archive/8394f9d70c83138e87a688b65af07f4caa6119ec/libudfread-8394f9d70c83138e87a688b65af07f4caa6119ec.tar.gz|a5dc6783e765d563cd6bb664d22820832c092b8d554e25227402025ad612e15a
+libunibreak|https://github.com/adah1972/libunibreak/archive/ff24f284a567a006c183b3507b6c650d6ec68b94.tar.gz|af0578a41869495401fa65d7071216af969cc40005f8c599ef97ed8c9828b578
+vorbis|https://github.com/xiph/vorbis/archive/1b75110b5a2754ba1931d82dd83cb822b266a21d.tar.gz|bd0f08c8a63debdce27dd71de7d953f9c92e410d1cfe263220bcb49fff2ab749
+chromaprint|https://github.com/acoustid/chromaprint/archive/3b38c100022bdfb49be7797c4828a476f1621d55.tar.gz|c68c77e11c9afe905117e3af24eb1bd802342d19b6d4629bae3bebc912df1dc6
+dav1d|https://code.videolan.org/videolan/dav1d/-/archive/fea5342874fecce9020b0580073962b1e4999b15/dav1d-fea5342874fecce9020b0580073962b1e4999b15.tar.gz|534a7875035178307e76eecd462bb5a0c3fb8799316fb33c8714db3dd10a0f55
+libass|https://github.com/libass/libass/archive/4a05d8127f525943ebf45fdc6497c9e665947f0d.tar.gz|3546ecc8748c62e100a9dd18e52ea2d17d7facedf89cfcad97000ad60b1bce2b
+libbluray|https://code.videolan.org/videolan/libbluray/-/archive/c0aaaab2150192aa329dd11c5531db545e5d902b/libbluray-c0aaaab2150192aa329dd11c5531db545e5d902b.tar.gz|d8933957ea7f006b8d54ecfe5b956717e88bb26b731925dc6fd9ccb26b4063d6
+lame|svn:https://svn.code.sf.net/p/lame/svn/trunk/lame@6531|-
+opus|https://github.com/xiph/opus/archive/02ba31e11009478dfde4a0604f2e56a8cefd7548.tar.gz|059f4c9a71c917c92cc93f4320f5cfc128887dff9b18177406b57a2898aae5b4
+theora|https://github.com/xiph/theora/archive/28fd5ec77f0ad0e07a371cef1047828116f6bd8a.tar.gz|b92c94380b3c86db5797e8f248373eecfc6230c8a0b374e64b4041645b0d2152
+libvpx|https://github.com/webmproject/libvpx/archive/6df3ec34557879fff673706f4a1d9fbd0f3a6f0e.tar.gz|073bd6202e4c55c8cb759abbb123aecd4cc8d99f52ba27af790178cfb1108423
+libwebp|https://github.com/webmproject/libwebp/archive/4fa21912338357f89e4fd51cf2368325b59e9bd9.tar.gz|923f3382a47a2af185c3240c954cf004428b237bd7317413a95146d01eb4b94b
+openmpt|https://github.com/OpenMPT/openmpt/archive/dc4ddcf682763d55c33dcf6c874a3153dea7b304.tar.gz|fb1c976badac2770fa26b33bf670de9452de3100d684640f745ee01e6ef8cade
+srt|https://github.com/Haivision/srt/archive/899348d8318eb9a3c5a5b6ec43c4a1114288773a.tar.gz|82050d96a1a55d54b423fed4ad80ddb6f30b31bf33e317ffd6726c91ee9a6170
+SVT-AV1|https://github.com/AOMediaCodec/SVT-AV1/archive/462771f87694e959cc1d3f9addde23d7015662e3.tar.gz|cd4926f43bceca29c83a2910cc5ec9d796786bed599694fe6c63ef79923c7ef9
+x264|https://code.videolan.org/videolan/x264/-/archive/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee/x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.gz|d0967a1348c85dfde363bb52610403be898171493100561efa0dd05d5fd1ae50
+x265|https://github.com/Multicorewareinc/x265/archive/8a37c0476b0399002f45c371bfafaea1c3176838.tar.gz|f7b28098dc04d22f5a7dabb9c3093e5a097e9fb06d6ec2588134cf7e9acd1811
+zimg|https://github.com/sekrit-twc/zimg/archive/61d7ab240bcb28a8f3161d36a7d27fb1a0576167.tar.gz|ec51a2bbfd0e8e66216f5f77d71888cbd4fcf5eea3f4fa4a840afc329620aad6
+graphengine|https://github.com/sekrit-twc/graphengine/archive/d75930072c16c4165403ddcbf40d901617daea38.tar.gz|60c8fc6427a2f966aee3bbaf329a4babedce57277c86076b9a3d355dc26528d9
+zvbi|https://github.com/zapping-vbi/zvbi/archive/34bb6f660c5c1bacd4a66cc7b22311e4ca3c1ab5.tar.gz|5c671a9f052e41cf770372a263ee6258cb41f6c97ce884080f68b341ab81db1a
+mesa|git:https://gitlab.freedesktop.org/mesa/mesa.git@fdf425f62482414d8de33b623f2519819b5cb6a0|-
+SDL3|https://github.com/libsdl-org/SDL/archive/f00dc919ca35b9756316e86c4777392de442f9b2.tar.gz|e6a9c4e75de8fe719f922dddc208627f77754a502909f457a1355981f20c21e0
+Vulkan-Headers|https://github.com/KhronosGroup/Vulkan-Headers/archive/ca4ece43971296ea761ab4d80425b2bdc142db71.tar.gz|f8824478c88810ab1430de1a603874158fdcf45ab9784dc4d0c30b693ccede13
+Vulkan-Loader|https://github.com/KhronosGroup/Vulkan-Loader/archive/664d675319b3b59671709f9af46563ac65a51e6b.tar.gz|15988e8e44367d4051fd4d08455d2662aff5fb96c07d843e66050b942027bef5
+libyuv|git:https://chromium.googlesource.com/libyuv/libyuv@df421b2dbd71fc5705182bcb066590ee47f5f9be|-
+MoltenVK-MoltenVK_headers|https://github.com/KhronosGroup/MoltenVK/archive/458870543b9bcf6b0edd6f90aaa776707b310d96.tar.gz|451b893e09d20aee83861280724846b8735a9243a1366acf4eca447ae906ae4a
+homebrew-llvm-23.1.8|https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/llvm-project-23.1.8.src.tar.xz|3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433
+homebrew-libclc-23.1.8|https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/llvm-project-23.1.8.src.tar.xz|3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433
+homebrew-spirv-tools-1.4.370.0|https://github.com/KhronosGroup/SPIRV-Tools/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz|0be17a836252c1337b9a9a77a77d3d9fcc7bf6f6c9b13b8c5106639b96a838a7
+homebrew-spirv-llvm-translator-23.1.4|https://github.com/KhronosGroup/SPIRV-LLVM-Translator/archive/refs/tags/v23.1.4.tar.gz|8fdf6e9f1991b883af31e7592bb535f7191a1f24438ad8b833099a0989725e86
+homebrew-zlib-1.4|https://zlib.net/zlib-1.4.tar.gz|02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+homebrew-zstd-1.6.0|https://github.com/meta/zstd/archive/refs/tags/v1.6.0.tar.gz|289bb207935e5b4f241239f9832e665fa6b9636c3f87f479e125371e13842b8e
+homebrew-expat-2.11.0|https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz|61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa
+homebrew-z3-5.5.0|https://github.com/Z3Prover/z3/archive/refs/tags/z3-5.5.0.tar.gz|9de78863789c12a2ff50e6498634aee51590b022593cddbf03c5b645c53c9ff2
+homebrew-xz-5.8.5|https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz|7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
+homebrew-lz4-1.12.0|https://github.com/lz4/lz4/archive/refs/tags/v1.12.0.tar.gz|90da509d3f0e5d4c6457ab1046a32c986a8e0785ab899086df1cffbcc2220954
+homebrew-ncurses-6.6|https://ftp.gnu.org/gnu/ncurses/ncurses-6.6.tar.gz|355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
