@@ -5,6 +5,7 @@
 /settings/
 /ffmpeg/
 /dist/
+/native/
 /cache/
 /lazer-cache/
 /tools/ppcheck/
@@ -24,3 +25,4 @@ danser-core.*
 libdanser*
 api.txt
 *.osr
+__pycache__/
