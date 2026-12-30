@@ -113,8 +113,12 @@ func getProbeOutput(path string, mov bool) *probeOutput {
 	output, err := cmd.Output()
 
 	if err != nil {
-		if strings.Contains(err.Error(), "127") || strings.Contains(strings.ToLower(err.Error()), "0xc0000135") {
-			log.Println(fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err))
+		if isMissingSharedLibraryError(err) {
+			msg := fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so, libs/*.dylib or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err)
+			if detail := missingLibraryErrorDetail(err); detail != "" {
+				msg += " (" + detail + ")"
+			}
+			log.Println(msg)
 		} else {
 			log.Println(fmt.Sprintf("ffprobe: Failed to get media info. Error: %s", err))
 		}

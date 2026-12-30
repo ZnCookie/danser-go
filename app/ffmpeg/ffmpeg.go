@@ -461,40 +461,20 @@ func preCheck() {
 
 	out, err := cmd.Output()
 	if err != nil {
-		if strings.Contains(err.Error(), "127") || strings.Contains(strings.ToLower(err.Error()), "0xc0000135") {
-			panic(fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err))
+		if platform.IsMissingSharedLibraryError(err) {
+			msg := fmt.Sprintf("ffmpeg was installed incorrectly! Please make sure needed libraries (libs/*.so, libs/*.dylib or bin/*.dll) are installed as well. Follow download instructions at https://github.com/Wieku/danser-go/wiki/FFmpeg. Error: %s", err)
+			if detail := platform.MissingLibraryErrorDetail(err); detail != "" {
+				msg += " (" + detail + ")"
+			}
+			panic(msg)
 		}
 
 		panic(fmt.Sprintf("Failed to get encoder info. Error: %s", err))
 	}
 
-	encoders := strings.Split(string(out[:]), "\n")
-	for i, v := range encoders {
-		if strings.TrimSpace(v) == "------" {
-			encoders = encoders[i+1 : len(encoders)-1]
-			break
-		}
-	}
-
 	vcodec := settings.Recording.Encoder
 	acodec := settings.Recording.AudioCodec
-	vfound := false
-	afound := false
-
-	for _, v := range encoders {
-		encoder := strings.SplitN(strings.TrimSpace(v), " ", 3)
-		codecType := string(encoder[0][0])
-
-		if string(encoder[0][3]) == "X" {
-			continue // experimental codec
-		}
-
-		if !vfound && codecType == "V" {
-			vfound = encoder[1] == vcodec
-		} else if !afound && codecType == "A" {
-			afound = encoder[1] == acodec
-		}
-	}
+	vfound, afound := parseFFmpegEncoders(string(out), vcodec, acodec)
 
 	if !vfound {
 		panic(fmt.Sprintf("Video codec %q does not exist", vcodec))
@@ -503,6 +483,45 @@ func preCheck() {
 	if !afound {
 		panic(fmt.Sprintf("Audio codec %q does not exist", acodec))
 	}
+}
+
+// parseFFmpegEncoders scans the output of `ffmpeg -encoders` for the requested
+// video and audio encoder names (case-insensitive). Experimental encoders
+// (marked with 'X' in the fourth flag column) and malformed lines are skipped.
+func parseFFmpegEncoders(out, vcodec, acodec string) (vfound, afound bool) {
+	encoders := strings.Split(out, "\n")
+	foundHeader := false
+	for i, v := range encoders {
+		if strings.TrimSpace(v) == "------" {
+			encoders = encoders[i+1:]
+			foundHeader = true
+			break
+		}
+	}
+	if !foundHeader {
+		return false, false
+	}
+
+	for _, v := range encoders {
+		encoder := strings.Fields(v)
+		if len(encoder) < 2 || len(encoder[0]) < 4 {
+			continue
+		}
+
+		codecType := string(encoder[0][0])
+
+		if string(encoder[0][3]) == "X" {
+			continue // experimental codec
+		}
+
+		if !vfound && codecType == "V" {
+			vfound = strings.EqualFold(encoder[1], vcodec)
+		} else if !afound && codecType == "A" {
+			afound = strings.EqualFold(encoder[1], acodec)
+		}
+	}
+
+	return vfound, afound
 }
 
 func StartFFmpeg(fps, _w, _h int, audioFPS float64, _output string) {
@@ -716,7 +735,7 @@ func combine() {
 		"-c:a", "copy", "-strict", "-2",
 	}
 
-	if settings.Recording.Container == "mp4" {
+	if strings.EqualFold(settings.Recording.Container, "mp4") {
 		options = append(options, "-movflags", "+faststart")
 	}
 

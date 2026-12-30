@@ -33,11 +33,13 @@ func startAudio(audioFPS float64) {
 		panic(err)
 	}
 
+	audioCodec := strings.ToLower(settings.Recording.AudioCodec)
+
 	audioFilters := strings.TrimSpace(settings.Recording.AudioFilters)
 
 	encOptions, err := settings.Recording.GetAudioOptions().GenerateFFmpegArgs()
 	if err != nil {
-		panic(fmt.Sprintf("encoder \"%s\": %s", settings.Recording.AudioCodec, err))
+		panic(fmt.Sprintf("encoder \"%s\": %s", audioCodec, err))
 	}
 
 	procMu.Lock()
@@ -69,7 +71,7 @@ func startAudio(audioFPS float64) {
 		options = append(options, "-af", audioFilters)
 	}
 
-	options = append(options, "-c:a", settings.Recording.AudioCodec, "-strict", "-2")
+	options = append(options, "-c:a", audioCodec, "-strict", "-2")
 
 	if encOptions != nil {
 		options = append(options, encOptions...)
