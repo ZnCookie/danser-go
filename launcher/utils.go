@@ -3,7 +3,6 @@ package launcher
 import (
 	"fmt"
 	"github.com/AllenDang/cimgui-go/imgui"
-	"github.com/sqweek/dialog"
 	"github.com/wieku/danser-go/app/i18n"
 	"github.com/wieku/danser-go/app/utils"
 	"github.com/wieku/danser-go/framework/env"
@@ -27,19 +26,41 @@ func showMessage(typ messageType, format string, args ...any) bool {
 
 	switch typ {
 	case mInfo:
-		dialog.Message("%s", message).Info()
+		showInfoDialog(message)
 	case mError:
-		if urlIndex := strings.Index(message, "http"); urlIndex > -1 {
-			if dialog.Message("%s", message+i18n.T("\n\nDo you want to go there?")).ErrorYesNo() {
-				url := message[urlIndex:]
-				platform.OpenURL(url)
-				return true
-			}
-		} else {
-			dialog.Message("%s", message).Error()
-		}
+		return showErrorMessage(message, showErrorDialog, showErrorYesNoDialog)
 	case mQuestion:
-		return dialog.Message("%s", message).YesNo()
+		return showYesNoDialog(message)
+	}
+
+	return false
+}
+
+func showCrashMessage(cb crashDialogCallbacks, format string, args ...any) bool {
+	return handleErrorMessage(
+		fmt.Sprintf(format, args...),
+		func(message string) { showCrashErrorDialog(message, cb) },
+		func(message string) bool { return showCrashErrorYesNoDialog(message, cb) },
+		platform.OpenURL,
+	)
+}
+
+func showErrorMessage(message string, showErr func(string), showErrYesNo func(string) bool) bool {
+	return handleErrorMessage(message, showErr, showErrYesNo, platform.OpenURL)
+}
+
+// handleErrorMessage shows message through showErr, or through showErrYesNo
+// when it contains a URL, opening the URL only if the user confirms. openURL is
+// a parameter so tests can prove that a canceled crash dialog never opens it.
+func handleErrorMessage(message string, showErr func(string), showErrYesNo func(string) bool, openURL func(string)) bool {
+	if urlIndex := strings.Index(message, "http"); urlIndex > -1 {
+		if showErrYesNo(message + i18n.T("\n\nDo you want to go there?")) {
+			url := message[urlIndex:]
+			openURL(url)
+			return true
+		}
+	} else {
+		showErr(message)
 	}
 
 	return false
