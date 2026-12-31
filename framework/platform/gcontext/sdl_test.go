@@ -226,6 +226,21 @@ func TestIsSDLLoaded(t *testing.T) {
 	}
 }
 
+func TestClipboardBeforeInitDoesNotPanic(t *testing.T) {
+	origLoaded := sdlLoaded.Swap(false)
+	t.Cleanup(func() {
+		sdlLoaded.Store(origLoaded)
+	})
+
+	if got := GetClipboardText(); got != "" {
+		t.Fatalf("GetClipboardText() = %q before SDL library load, want empty string", got)
+	}
+
+	if err := SetClipboardText("test"); err == nil {
+		t.Fatal("SetClipboardText() = nil before SDL library load, want error")
+	}
+}
+
 type fakeWindowPropertySetter struct {
 	strings map[string]string
 	numbers map[string]int64
