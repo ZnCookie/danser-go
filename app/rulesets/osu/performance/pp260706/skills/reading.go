@@ -33,7 +33,7 @@ func NewReadingSkill(d *difficulty.Difficulty, stepCalc bool) *ReadingSkill {
 
 	skill.DifficultyOf = skill.readingDifficulty
 	skill.StrainDecay = skill.strainDecay
-	skill.ApplyDifficultyTransformation = skill.applyDifficultyTransformation
+	skill.ApplyDifficultyTransformation = skill.transformDifficulty
 
 	skill.diffStrains = putils.NewLogisticSum(stepCalc,
 		1.15,
@@ -54,13 +54,16 @@ func NewReadingSkill(d *difficulty.Difficulty, stepCalc bool) *ReadingSkill {
 	return skill
 }
 
-func (s *ReadingSkill) applyDifficultyTransformation(difficulties []float64) {
+func (s *ReadingSkill) transformDifficulty(index int, value float64) float64 {
 	const reducedDifficultyBaseLine = 0.0 // Assume the first seconds are completely memorised
 
-	for i := 0; i < min(len(difficulties), s.reducedNoteCount); i++ {
-		scale := math.Log10(mutils.Lerp(1.0, 10.0, mutils.Clamp(float64(i)/float64(s.reducedNoteCount), 0.0, 1.0)))
-		difficulties[i] *= mutils.Lerp(reducedDifficultyBaseLine, 1.0, scale)
+	if index >= s.reducedNoteCount {
+		return value
 	}
+
+	scale := math.Log10(mutils.Lerp(1.0, 10.0, mutils.Clamp(float64(index)/float64(s.reducedNoteCount), 0.0, 1.0)))
+
+	return value * mutils.Lerp(reducedDifficultyBaseLine, 1.0, scale)
 }
 
 func (s *ReadingSkill) strainDecay(ms float64) float64 {
@@ -86,6 +89,7 @@ func (s *ReadingSkill) readingDifficulty(current *preprocessing.DifficultyObject
 	// This relies on the same assumption, as calling in order means that we can safely increase the note count until we reach the first object after the reduced duration.
 	if current.StartTime <= *s.reducedDuration {
 		s.reducedNoteCount++
+		s.transformDirty = true
 	}
 
 	return s.currentDiff

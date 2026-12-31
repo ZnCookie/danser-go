@@ -469,6 +469,12 @@ func UpdateStarRating(maps []*beatmap.BeatMap, progressListener func(processed, 
 				log.Println("DatabaseManager:", bMap.Dir+"/"+bMap.File, "doesn't have enough hitobjects")
 				bMap.Stars = 0
 			} else {
+				// The default DiffCalcMode (false) keeps stable stacking offsets
+				// for stored star ratings, unlike the step difficulty path which
+				// enables DiffCalcMode on cloned diffs for lazer-style offsets.
+				// Unifying both paths would change stored stars and require a PP
+				// version bump with a StarsVersion recalculation, which must not
+				// happen silently in this fix.
 				attr := difficultyCalc.CalculateSingle(bMap, bMap.Diff)
 				bMap.Stars = attr.Total
 			}

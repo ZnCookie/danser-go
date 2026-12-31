@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/olekukonko/tablewriter"
 
@@ -17,9 +18,14 @@ import (
 	"github.com/wieku/danser-go/app/rulesets/osu/performance/api"
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/app/utils"
+	"github.com/wieku/danser-go/framework/goroutines"
 )
 
 const Tolerance2B = 3
+
+// stepInitialObjects is the number of hit objects whose step attributes are
+// computed synchronously while the ruleset is being constructed.
+const stepInitialObjects = 65
 
 type ClickAction uint8
 
@@ -119,7 +125,13 @@ type OsuRuleSet struct {
 
 	ended bool
 
-	oppDiffs map[string][]api.Attributes
+	oppDiffs     map[string][]api.Attributes
+	stepCalcs    map[string]api.IStepCalculator
+	stepCalcList []api.IStepCalculator // stable worker order; written during construction
+	finalAttribs map[string]api.Attributes
+	stepStop     chan struct{}
+	stepWG       sync.WaitGroup
+	stepDispose  sync.Once
 
 	queue         []HitObject
 	processed     []HitObject
@@ -135,6 +147,8 @@ func NewOsuRuleset(beatMap *beatmap.BeatMap, cursors []*graphics.Cursor, diffs [
 	ruleset := new(OsuRuleSet)
 	ruleset.beatMap = beatMap
 	ruleset.oppDiffs = make(map[string][]api.Attributes)
+	ruleset.stepCalcs = make(map[string]api.IStepCalculator)
+	ruleset.finalAttribs = make(map[string]api.Attributes)
 
 	log.Println("Using pp calc version", performance.GetDifficultyCalculator().GetVersionMessage())
 
@@ -176,14 +190,26 @@ func NewOsuRuleset(beatMap *beatmap.BeatMap, cursors []*graphics.Cursor, diffs [
 			}
 		}
 
-		if ruleset.oppDiffs[player.maskedModString] == nil {
-			player.diff.DiffCalcMode = true // To use lazer's stack offset for stable plays without having to put LZ mod
+		mask := player.maskedModString
+		if _, ok := ruleset.finalAttribs[mask]; !ok {
+			// Stack offsets must match step attributes; clone so player.diff stays
+			// untouched for the rest of ruleset construction and gameplay.
+			calcDiff := player.diff.Clone()
+			calcDiff.DiffCalcMode = true
 
-			ruleset.oppDiffs[player.maskedModString] = diffCalc.CalculateStep(ruleset.beatMap, player.diff)
+			if lazyCalc, ok := diffCalc.(api.IStepDifficultyCalculator); ok {
+				calc := lazyCalc.NewStepCalculator(ruleset.beatMap, calcDiff)
+				// Compute a small initial window so early hits never stall.
+				calc.EnsureComputed(min(stepInitialObjects-1, max(0, len(ruleset.beatMap.HitObjects)-1)))
+				ruleset.stepCalcs[mask] = calc
+				ruleset.stepCalcList = append(ruleset.stepCalcList, calc)
+				ruleset.finalAttribs[mask] = diffCalc.CalculateSingle(ruleset.beatMap, calcDiff)
+			} else {
+				ruleset.oppDiffs[mask] = diffCalc.CalculateStep(ruleset.beatMap, calcDiff)
+				ruleset.finalAttribs[mask] = ruleset.oppDiffs[mask][len(ruleset.oppDiffs[mask])-1]
+			}
 
-			player.diff.DiffCalcMode = false
-
-			star := ruleset.oppDiffs[player.maskedModString][len(ruleset.oppDiffs[player.maskedModString])-1]
+			star := ruleset.finalAttribs[mask]
 
 			log.Println("Stars:")
 			log.Println("\tAim:    ", star.Aim)
@@ -289,7 +315,52 @@ func NewOsuRuleset(beatMap *beatmap.BeatMap, cursors []*graphics.Cursor, diffs [
 		}
 	}
 
+	if len(ruleset.stepCalcList) > 0 {
+		ruleset.stepStop = make(chan struct{})
+		ruleset.stepWG.Add(1)
+		goroutines.Run(ruleset.precomputeSteps)
+	}
+
 	return ruleset
+}
+
+// Dispose stops background step difficulty precomputation.
+func (set *OsuRuleSet) Dispose() {
+	set.stepDispose.Do(func() {
+		if set.stepStop != nil {
+			close(set.stepStop)
+		}
+		set.stepWG.Wait()
+	})
+}
+
+// advanceStepCalculators advances every calculator one object at a time so
+// all mod configurations stay at the same object index. A single goroutine
+// runs this, keeping background precomputation to at most one CPU core.
+func advanceStepCalculators(calcs []api.IStepCalculator, objectCount int, stop <-chan struct{}) {
+	for i := stepInitialObjects; i < objectCount; i++ {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+
+		for _, calc := range calcs {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			calc.EnsureComputed(i)
+		}
+	}
+}
+
+func (set *OsuRuleSet) precomputeSteps() {
+	defer set.stepWG.Done()
+
+	advanceStepCalculators(set.stepCalcList, len(set.beatMap.HitObjects), set.stepStop)
 }
 
 func (set *OsuRuleSet) Update(time int64) {
@@ -821,7 +892,7 @@ func (set *OsuRuleSet) GetFCPP(cursor *graphics.Cursor) api.PPv2Results {
 
 	index := max(1, subSet.score.scoredObjects) - 1
 
-	diff := set.oppDiffs[subSet.player.maskedModString][index]
+	diff := set.getDiffAttribs(subSet.player.maskedModString, index)
 
 	apiScore := subSet.score.ToPerfScore()
 	apiScore.MaxCombo = subSet.potentialCombo
@@ -857,7 +928,7 @@ func (set *OsuRuleSet) GetSSPP(cursor *graphics.Cursor) api.PPv2Results {
 
 	index := max(1, subSet.score.scoredObjects) - 1
 
-	diff := set.oppDiffs[subSet.player.maskedModString][index]
+	diff := set.getDiffAttribs(subSet.player.maskedModString, index)
 
 	return subSet.ppv2.Calculate(diff, api.PerfScore{CountGreat: -1, MaxCombo: -1, Accuracy: 1, SliderEnd: -1}, subSet.player.diff)
 }
@@ -867,13 +938,43 @@ func (set *OsuRuleSet) GetCurrentDiffAttribs(cursor *graphics.Cursor) api.Attrib
 
 	index := max(1, subSet.score.scoredObjects) - 1
 
-	return set.oppDiffs[subSet.player.maskedModString][index]
+	return set.getDiffAttribs(subSet.player.maskedModString, index)
 }
 
 func (set *OsuRuleSet) GetFinalDiffAttribs(cursor *graphics.Cursor) api.Attributes {
 	subSet := set.cursors[cursor]
 
-	return set.oppDiffs[subSet.player.maskedModString][len(set.oppDiffs[subSet.player.maskedModString])-1]
+	return set.finalAttribs[subSet.player.maskedModString]
+}
+
+func (set *OsuRuleSet) getDiffAttribs(mask string, index uint) api.Attributes {
+	idx := int(index)
+	if idx < 0 {
+		idx = 0
+	}
+
+	if calc := set.stepCalcs[mask]; calc != nil {
+		calc.EnsureComputed(idx)
+		attrs := calc.Attributes()
+		if len(attrs) == 0 {
+			return api.Attributes{}
+		}
+		if idx >= len(attrs) {
+			idx = len(attrs) - 1
+		}
+
+		return attrs[idx]
+	}
+
+	attrs := set.oppDiffs[mask]
+	if len(attrs) == 0 {
+		return api.Attributes{}
+	}
+	if idx >= len(attrs) {
+		idx = len(attrs) - 1
+	}
+
+	return attrs[idx]
 }
 
 func (set *OsuRuleSet) GetScore(cursor *graphics.Cursor) Score {
