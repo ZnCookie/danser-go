@@ -3,6 +3,8 @@ package pp260706
 import (
 	"log"
 	"math"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wieku/danser-go/app/beatmap"
@@ -117,7 +119,10 @@ func (diffCalc *DifficultyCalculator) getStars(aim *skills.AimSkill, aimWithoutS
 	return attr
 }
 
-// CalculateSingle calculates the final difficultyapi.Attributes of a map
+// CalculateSingle calculates the final difficulty Attributes of a map. It uses
+// the passed diff as-is: it neither clones it nor touches DiffCalcMode, so the
+// stacking offsets follow the caller's DiffCalcMode. Callers wanting lazer-style
+// stacking offsets should pass a clone with DiffCalcMode set to true.
 func (diffCalc *DifficultyCalculator) CalculateSingle(bMap *beatmap.BeatMap, diff *difficulty.Difficulty) api.Attributes {
 	diffObjects := preprocessing.CreateDifficultyObjects(bMap.HitObjects, diff)
 
@@ -129,9 +134,10 @@ func (diffCalc *DifficultyCalculator) CalculateSingle(bMap *beatmap.BeatMap, dif
 	})
 	readingSkill := skills.NewReadingSkill(diff, false)
 	sim := newScoreSim(bMap, diff)
+	sim.AddFirst(bMap.HitObjects[0])
 
-	for i, o := range diffObjects {
-		sim.Add(o, i == 0)
+	for _, o := range diffObjects {
+		sim.Add(o, false)
 
 		aimSkill.Process(o)
 		aimNoSlidersSkill.Process(o)
@@ -143,51 +149,150 @@ func (diffCalc *DifficultyCalculator) CalculateSingle(bMap *beatmap.BeatMap, dif
 	return diffCalc.getStars(aimSkill, aimNoSlidersSkill, speedSkill, flashlightSkill, readingSkill, sim, diff)
 }
 
-// CalculateStep calculates successive star ratings for every part of a beatmap
-func (diffCalc *DifficultyCalculator) CalculateStep(bMap *beatmap.BeatMap, diff *difficulty.Difficulty) []api.Attributes {
-	modString := difficulty.GetDiffMaskedMods(diff.Mods).String()
+type StepCalculator struct {
+	mu       sync.Mutex
+	computed atomic.Int64
+
+	diffCalc    *DifficultyCalculator
+	diffObjects []*preprocessing.DifficultyObject
+	maxIndex    int
+
+	aimSkill          *skills.AimSkill
+	aimNoSlidersSkill *skills.AimSkill
+	speedSkill        *skills.SpeedSkill
+	flashlightSkill   *skills.Flashlight
+	readingSkill      *skills.ReadingSkill
+	sim               *scoreSimulator
+	diff              *difficulty.Difficulty
+	stars             []api.Attributes
+	modString         string
+	computeTime       time.Duration
+	loggedCompletion  bool
+}
+
+// NewStepCalculator prepares a lazily advanced step SR calculation. The diff is
+// cloned and DiffCalcMode is forced to true on the clone, so the caller's
+// instance is never modified.
+func (diffCalc *DifficultyCalculator) NewStepCalculator(bMap *beatmap.BeatMap, diff *difficulty.Difficulty) api.IStepCalculator {
+	started := time.Now()
+
+	calcDiff := diff.Clone()
+	calcDiff.DiffCalcMode = true
+
+	modString := diff.GetModStringMasked()
 	if modString == "" {
 		modString = "NM"
 	}
-
 	log.Println("Calculating step SR for mods:", modString)
 
-	startTime := time.Now()
+	diffObjects := preprocessing.CreateDifficultyObjects(bMap.HitObjects, calcDiff)
 
-	diffObjects := preprocessing.CreateDifficultyObjects(bMap.HitObjects, diff)
-
-	aimSkill := skills.NewAimSkill(diff, true, true)
-	aimNoSlidersSkill := skills.NewAimSkill(diff, false, false)
-	speedSkill := skills.NewSpeedSkill(diff, true)
-	flashlightSkill := skills.NewFlashlightSkill(diff, func() int {
-		return len(bMap.HitObjects) // weird
-	})
-	readingSkill := skills.NewReadingSkill(diff, true)
-
-	stars := make([]api.Attributes, 1, len(bMap.HitObjects))
-
-	sim := newScoreSim(bMap, diff)
-
-	sim.AddFirst(bMap.HitObjects[0])
-	stars[0] = diffCalc.getStars(aimSkill, aimNoSlidersSkill, speedSkill, flashlightSkill, readingSkill, sim, diff)
-
-	for _, o := range diffObjects {
-		sim.Add(o, false)
-
-		aimSkill.Process(o)
-		aimNoSlidersSkill.Process(o)
-		speedSkill.Process(o)
-		flashlightSkill.Process(o)
-		readingSkill.Process(o)
-
-		stars = append(stars, diffCalc.getStars(aimSkill, aimNoSlidersSkill, speedSkill, flashlightSkill, readingSkill, sim, diff))
+	calc := &StepCalculator{
+		diffCalc:          diffCalc,
+		diffObjects:       diffObjects,
+		maxIndex:          len(diffObjects),
+		aimSkill:          skills.NewAimSkill(calcDiff, true, true),
+		aimNoSlidersSkill: skills.NewAimSkill(calcDiff, false, false),
+		speedSkill:        skills.NewSpeedSkill(calcDiff, true),
+		flashlightSkill: skills.NewFlashlightSkill(calcDiff, func() int {
+			return len(bMap.HitObjects) // weird
+		}),
+		readingSkill: skills.NewReadingSkill(calcDiff, true),
+		sim:          newScoreSim(bMap, calcDiff),
+		diff:         calcDiff,
+		stars:        make([]api.Attributes, len(bMap.HitObjects)),
+		modString:    modString,
 	}
 
-	log.Println("Calculations finished! Took ", time.Since(startTime).Truncate(time.Millisecond).String())
+	calc.sim.AddFirst(bMap.HitObjects[0])
+	calc.stars[0] = diffCalc.getStars(calc.aimSkill, calc.aimNoSlidersSkill, calc.speedSkill, calc.flashlightSkill, calc.readingSkill, calc.sim, calcDiff)
+	calc.computed.Store(1)
+	calc.computeTime = time.Since(started)
 
-	return stars
+	if calc.maxIndex == 0 {
+		calc.finish()
+	}
+
+	return calc
 }
 
+func (calc *StepCalculator) EnsureComputed(index int) {
+	if index < 0 {
+		index = 0
+	}
+	if index > calc.maxIndex {
+		index = calc.maxIndex
+	}
+
+	if index < int(calc.computed.Load()) {
+		return
+	}
+
+	calc.mu.Lock()
+	defer calc.mu.Unlock()
+
+	next := int(calc.computed.Load())
+	if next > index {
+		return
+	}
+
+	started := time.Now()
+	for next <= index {
+		o := calc.diffObjects[next-1]
+
+		calc.sim.Add(o, false)
+
+		calc.aimSkill.Process(o)
+		calc.aimNoSlidersSkill.Process(o)
+		calc.speedSkill.Process(o)
+		calc.flashlightSkill.Process(o)
+		calc.readingSkill.Process(o)
+
+		calc.stars[next] = calc.diffCalc.getStars(calc.aimSkill, calc.aimNoSlidersSkill, calc.speedSkill, calc.flashlightSkill, calc.readingSkill, calc.sim, calc.diff)
+		next++
+		calc.computed.Store(int64(next))
+	}
+	calc.computeTime += time.Since(started)
+
+	if next == calc.maxIndex+1 {
+		calc.finish()
+	}
+}
+
+func (calc *StepCalculator) finish() {
+	if !calc.loggedCompletion {
+		calc.loggedCompletion = true
+		log.Printf("Step SR calculations finished for %s! Took %s", calc.modString, calc.computeTime.Truncate(time.Millisecond))
+	}
+
+	// The skills and preprocessed objects are only needed while advancing.
+	calc.diffObjects = nil
+	calc.aimSkill = nil
+	calc.aimNoSlidersSkill = nil
+	calc.speedSkill = nil
+	calc.flashlightSkill = nil
+	calc.readingSkill = nil
+	calc.sim = nil
+	calc.diff = nil
+}
+
+func (calc *StepCalculator) Attributes() []api.Attributes {
+	computed := int(calc.computed.Load())
+	return calc.stars[:computed:computed]
+}
+
+// CalculateStep calculates successive star ratings for every part of a beatmap.
+// It clones diff and enables DiffCalcMode on the clone, leaving the caller's
+// instance unchanged.
+func (diffCalc *DifficultyCalculator) CalculateStep(bMap *beatmap.BeatMap, diff *difficulty.Difficulty) []api.Attributes {
+	calc := diffCalc.NewStepCalculator(bMap, diff).(*StepCalculator)
+	calc.EnsureComputed(calc.maxIndex)
+	return calc.Attributes()
+}
+
+// CalculateStrainPeaks calculates strain peaks for aim, speed, flashlight and
+// reading. Like CalculateSingle, it uses the passed diff as-is: no clone and no
+// DiffCalcMode mutation, so stacking offsets follow the caller's DiffCalcMode.
 func (diffCalc *DifficultyCalculator) CalculateStrainPeaks(bMap *beatmap.BeatMap, diff *difficulty.Difficulty) api.StrainPeaks {
 	diffObjects := preprocessing.CreateDifficultyObjects(bMap.HitObjects, diff)
 
