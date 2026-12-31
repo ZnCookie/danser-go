@@ -156,6 +156,12 @@ func (controller *PlayerController) GetRuleset() *osu.OsuRuleSet {
 	return controller.ruleset
 }
 
+func (controller *PlayerController) Dispose() {
+	if controller.ruleset != nil {
+		controller.ruleset.Dispose()
+	}
+}
+
 func (controller *PlayerController) GetCursors() []*graphics.Cursor {
 	return controller.cursors
 }

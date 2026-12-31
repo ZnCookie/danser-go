@@ -676,6 +676,12 @@ func (controller *ReplayController) GetRuleset() *osu.OsuRuleSet {
 	return controller.ruleset
 }
 
+func (controller *ReplayController) Dispose() {
+	if controller.ruleset != nil {
+		controller.ruleset.Dispose()
+	}
+}
+
 func (controller *ReplayController) GetBeatMap() *beatmap.BeatMap {
 	return controller.bMap
 }

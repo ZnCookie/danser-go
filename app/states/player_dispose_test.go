@@ -2,11 +2,41 @@ package states
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/wieku/danser-go/app/beatmap"
+	"github.com/wieku/danser-go/app/graphics"
 	"github.com/wieku/danser-go/app/states/components/overlays/play"
 )
+
+type gatedDisposeController struct {
+	started     chan struct{}
+	release     chan struct{}
+	maxBlock    time.Duration
+	startedOnce sync.Once
+	calls       atomic.Int32
+}
+
+func (c *gatedDisposeController) SetBeatMap(*beatmap.BeatMap) {}
+
+func (c *gatedDisposeController) InitCursors() {}
+
+func (c *gatedDisposeController) Update(float64, float64) {}
+
+func (c *gatedDisposeController) GetCursors() []*graphics.Cursor { return nil }
+
+func (c *gatedDisposeController) Dispose() {
+	c.calls.Add(1)
+	c.startedOnce.Do(func() {
+		close(c.started)
+	})
+	select {
+	case <-c.release:
+	case <-time.After(c.maxBlock):
+	}
+}
 
 func TestPlayerDisposeRetriesUntilAllSubtasksFinish(t *testing.T) {
 	p := &Player{updateDone: make(chan struct{})}
@@ -106,5 +136,84 @@ func TestPlayerConcurrentDisposeCallersShareCompletion(t *testing.T) {
 		if !ok {
 			t.Fatal("post-completion concurrent caller did not receive true")
 		}
+	}
+}
+
+func TestPlayerDisposeWithTimeoutBoundsControllerDispose(t *testing.T) {
+	controller := &gatedDisposeController{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		maxBlock: time.Second,
+	}
+	p := &Player{controller: controller}
+
+	start := time.Now()
+	if ok := p.DisposeWithTimeout(20 * time.Millisecond); ok {
+		t.Fatal("DisposeWithTimeout = true while controller dispose is blocked")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("DisposeWithTimeout took %v, want a bounded wait", elapsed)
+	}
+
+	select {
+	case <-controller.started:
+	case <-time.After(time.Second):
+		t.Fatal("controller Dispose was not started")
+	}
+	if got := controller.calls.Load(); got != 1 {
+		t.Fatalf("controller Dispose calls = %d, want 1", got)
+	}
+
+	close(controller.release)
+	if !p.DisposeWithTimeout(time.Second) {
+		t.Fatal("DisposeWithTimeout = false after controller dispose finished")
+	}
+	if got := controller.calls.Load(); got != 1 {
+		t.Fatalf("controller Dispose calls after retry = %d, want 1", got)
+	}
+}
+
+func TestPlayerConcurrentDisposeCallsControllerDisposeOnce(t *testing.T) {
+	controller := &gatedDisposeController{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		maxBlock: time.Second,
+	}
+	p := &Player{controller: controller}
+
+	const callers = 8
+	results := make(chan bool, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- p.DisposeWithTimeout(20 * time.Millisecond)
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	for ok := range results {
+		if ok {
+			t.Fatal("concurrent DisposeWithTimeout = true while controller dispose is blocked")
+		}
+	}
+
+	select {
+	case <-controller.started:
+	case <-time.After(time.Second):
+		t.Fatal("controller Dispose was not started")
+	}
+	if got := controller.calls.Load(); got != 1 {
+		t.Fatalf("controller Dispose calls = %d, want 1", got)
+	}
+
+	close(controller.release)
+	if !p.DisposeWithTimeout(time.Second) {
+		t.Fatal("DisposeWithTimeout = false after controller dispose finished")
+	}
+	if got := controller.calls.Load(); got != 1 {
+		t.Fatalf("controller Dispose calls after completion = %d, want 1", got)
 	}
 }
