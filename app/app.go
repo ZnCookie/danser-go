@@ -991,7 +991,9 @@ func runMainLoopRecord() (recordLoopAction, error) {
 	var fbo *buffer.Framebuffer
 
 	goroutines.CallMain(func() {
-		fbo = buffer.NewFrameMultisampleScreen(w, h, false, 0)
+		// Recording reads frames from this FBO; use a plain target so Unbind
+		// does not blit the unused capture surface to the hidden window.
+		fbo = buffer.NewFrame(w, h, false, false)
 	})
 
 	ffmpeg.StartFFmpeg(int(fps), w, h, audioFPS, output)

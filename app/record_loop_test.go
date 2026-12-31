@@ -97,3 +97,31 @@ func TestRunMainLoopRecordRechecksAbortAfterStopFFmpeg(t *testing.T) {
 		t.Fatal("runMainLoopRecord must re-evaluate recordLoopExitAction after StopFFmpeg()")
 	}
 }
+
+// TestRunMainLoopRecordUsesPlainCaptureFBO guards against the recording loop
+// using a multisampled capture framebuffer. The frame is consumed by the
+// encoder, not presented to the hidden window, so Unbind must not blit it.
+func TestRunMainLoopRecordUsesPlainCaptureFBO(t *testing.T) {
+	data, err := os.ReadFile("app.go")
+	if err != nil {
+		t.Fatalf("read app.go: %v", err)
+	}
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+
+	start := strings.Index(src, "func runMainLoopRecord() (recordLoopAction, error) {")
+	if start < 0 {
+		t.Fatal("runMainLoopRecord not found")
+	}
+	end := strings.Index(src[start:], "\n}\n")
+	if end < 0 {
+		t.Fatal("runMainLoopRecord closing brace not found")
+	}
+	body := strings.Join(strings.Fields(src[start:start+end]), "")
+
+	if !strings.Contains(body, "fbo=buffer.NewFrame(") {
+		t.Fatal("runMainLoopRecord must use a plain single-sample capture FBO")
+	}
+	if strings.Contains(body, "NewFrameMultisampleScreen") {
+		t.Fatal("runMainLoopRecord must not use a multisampled capture FBO")
+	}
+}
