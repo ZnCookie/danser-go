@@ -90,6 +90,11 @@ func SetupImgui() {
 
 	ImIO.SetBackendFlags(imgui.BackendFlagsRendererHasTextures)
 
+	// Bridge Dear ImGui's Ctrl+C/Ctrl+V handlers to the desktop clipboard via
+	// SDL3. Without this, ImGui falls back to its process-local buffer on
+	// Linux, so text can't be copied to or pasted from other applications.
+	imgui.CurrentPlatformIO().SetClipboardHandler(sdlClipboardHandler{})
+
 	//region texture
 
 	Font = addFont("Quicksand-Bold.ttf", false)
@@ -447,6 +452,26 @@ func sdlUpdateKeyModifiers(mods sdl.Keymod) {
 	ImIO.AddKeyEvent(imgui.KeyReservedForModShift, (mods&sdl.KMOD_SHIFT) != 0)
 	ImIO.AddKeyEvent(imgui.KeyReservedForModAlt, (mods&sdl.KMOD_ALT) != 0)
 	ImIO.AddKeyEvent(imgui.KeyReservedForModSuper, (mods&sdl.KMOD_GUI) != 0)
+}
+
+// sdlClipboardHandler connects Dear ImGui's clipboard shortcuts to SDL3 so
+// Ctrl+C/Ctrl+V exchanges text with the system clipboard.
+type sdlClipboardHandler struct{}
+
+func (sdlClipboardHandler) GetClipboard() string {
+	text, err := sdl.GetClipboardText()
+	if err != nil {
+		log.Println("Failed to get clipboard text:", err)
+		return ""
+	}
+
+	return text
+}
+
+func (sdlClipboardHandler) SetClipboard(text string) {
+	if err := sdl.SetClipboardText(text); err != nil {
+		log.Println("Failed to set clipboard text:", err)
+	}
 }
 
 var lastTime float64
