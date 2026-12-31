@@ -1,6 +1,7 @@
 package gcontext
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -631,6 +632,31 @@ func AddToClipboard(text string) {
 	if err := sdl.SetClipboardText(text); err != nil {
 		panic(err)
 	}
+}
+
+// GetClipboardText returns the current system clipboard text, or an empty
+// string when SDL isn't ready or the clipboard can't be read.
+func GetClipboardText() string {
+	if !sdlLoaded.Load() {
+		return ""
+	}
+
+	text, err := sdl.GetClipboardText()
+	if err != nil {
+		log.Println("sdl: couldn't get clipboard text:", err)
+		return ""
+	}
+
+	return text
+}
+
+// SetClipboardText replaces the system clipboard text.
+func SetClipboardText(text string) error {
+	if !sdlLoaded.Load() {
+		return errors.New("sdl: library not loaded")
+	}
+
+	return sdl.SetClipboardText(text)
 }
 
 func IsMainThread() bool {

@@ -459,17 +459,11 @@ func sdlUpdateKeyModifiers(mods sdl.Keymod) {
 type sdlClipboardHandler struct{}
 
 func (sdlClipboardHandler) GetClipboard() string {
-	text, err := sdl.GetClipboardText()
-	if err != nil {
-		log.Println("Failed to get clipboard text:", err)
-		return ""
-	}
-
-	return text
+	return gcontext.GetClipboardText()
 }
 
 func (sdlClipboardHandler) SetClipboard(text string) {
-	if err := sdl.SetClipboardText(text); err != nil {
+	if err := gcontext.SetClipboardText(text); err != nil {
 		log.Println("Failed to set clipboard text:", err)
 	}
 }
