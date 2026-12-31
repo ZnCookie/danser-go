@@ -148,14 +148,15 @@ type Player struct {
 	memTickerDone chan struct{}
 	ftGraph       *shape.SteppingGraph
 
-	updateStop        atomic.Bool
-	updateDone        chan struct{}
-	disposeMu         sync.Mutex
-	disposed          bool
-	disposeDone       chan struct{}
-	disposeDoneClosed bool
-	disposeOK         bool
-	mediaStopOnce     sync.Once
+	updateStop            atomic.Bool
+	updateDone            chan struct{}
+	disposeMu             sync.Mutex
+	disposed              bool
+	controllerDisposeDone chan struct{}
+	disposeDone           chan struct{}
+	disposeDoneClosed     bool
+	disposeOK             bool
+	mediaStopOnce         sync.Once
 }
 
 type timedRangeObject interface {
@@ -1437,9 +1438,10 @@ func remainingTime(deadline time.Time, total time.Duration) time.Duration {
 }
 
 // DisposeWithTimeout requests stop and waits up to timeout (0 waits indefinitely)
-// for the player update thread, background loads and ranking loads. Failed
-// attempts do NOT latch failure permanently: later calls re-wait on the same
-// child task handles and return true once all of them have actually exited.
+// for the player update thread, controller cleanup, background loads and
+// ranking loads. Failed attempts do NOT latch failure permanently: later calls
+// re-wait on the same child task handles and return true once all of them have
+// actually exited.
 func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 	if player == nil {
 		return true
@@ -1455,6 +1457,21 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 	done := player.updateDone
 	bg := player.background
 	mp := player.musicPlayer
+
+	controllerDone := player.controllerDisposeDone
+	if controllerDone == nil {
+		controllerDone = make(chan struct{})
+		player.controllerDisposeDone = controllerDone
+
+		if disposable, ok := player.controller.(interface{ Dispose() }); ok {
+			goroutines.Run(func() {
+				defer close(controllerDone)
+				disposable.Dispose()
+			})
+		} else {
+			close(controllerDone)
+		}
+	}
 	player.disposeMu.Unlock()
 
 	player.stopDebugMemTicker()
@@ -1483,6 +1500,17 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 		}
 	}
 
+	controllerStopped := true
+	if timeout <= 0 {
+		<-controllerDone
+	} else {
+		select {
+		case <-controllerDone:
+		case <-time.After(remainingTime(deadline, timeout)):
+			controllerStopped = false
+		}
+	}
+
 	bgStopped := true
 	if bg != nil {
 		bgStopped = bg.DisposeWithTimeout(remainingTime(deadline, timeout))
@@ -1490,7 +1518,7 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 
 	rankingStopped := play.WaitPendingLoads(remainingTime(deadline, timeout))
 
-	allStopped := stopped && bgStopped && rankingStopped
+	allStopped := stopped && controllerStopped && bgStopped && rankingStopped
 	player.disposeMu.Lock()
 	player.disposeOK = player.disposeOK || allStopped
 	ok := player.disposeOK
