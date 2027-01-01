@@ -140,6 +140,37 @@ func shouldApplyMods2(mods2Provided bool, modsNew []rplpa.ModInfo) bool {
 	return mods2Provided || len(modsNew) > 0
 }
 
+// parseMods2Override parses the -mods2 flag value. An empty flag is not
+// provided; "null" and "[]" are both provided overrides that clear mods.
+func parseMods2Override(raw string) (mods []rplpa.ModInfo, provided bool, err error) {
+	if raw == "" {
+		return nil, false, nil
+	}
+
+	if err := json.Unmarshal([]byte(raw), &mods); err != nil {
+		return nil, false, err
+	}
+
+	return mods, true, nil
+}
+
+// modsOverridesConflict reports whether classic -mods and lazer -mods2 were both
+// supplied, which is rejected because they are mutually exclusive.
+func modsOverridesConflict(mods, mods2 string) bool {
+	return mods != "" && mods2 != ""
+}
+
+// applyMods2Override resolves the mods a map is played with. An explicit -mods2
+// value (including "null" and "[]") replaces the replay's own mods, otherwise
+// the mods parsed from -mods or the replay are used.
+func applyMods2Override(diff *difficulty2.Difficulty, mods2Provided bool, modsNew []rplpa.ModInfo, fallback difficulty2.Modifier) {
+	if shouldApplyMods2(mods2Provided, modsNew) {
+		diff.SetMods2(modsNew)
+	} else {
+		diff.SetMods(fallback)
+	}
+}
+
 func shouldReleaseRuntimeResources(loopStopped, stateStopped bool) bool {
 	return loopStopped && stateStopped
 }
@@ -474,7 +505,7 @@ func run() {
 
 		i18n.SetLanguage(*lang)
 
-		if *mods != "" && *mods2 != "" {
+		if modsOverridesConflict(*mods, *mods2) {
 			panic(i18n.T("You can't specify classic and lazer mods at the same time"))
 		}
 
@@ -559,15 +590,11 @@ func run() {
 			settings.REPLAY = *replay
 		}
 
-		if *mods2 != "" {
-			var mods2I []rplpa.ModInfo
-
-			if err := json.Unmarshal([]byte(*mods2), &mods2I); err != nil {
-				panic(i18n.Tf("Failed to parse mods2 list: %s", err))
-			}
-
+		if parsedMods2, provided, err := parseMods2Override(*mods2); err != nil {
+			panic(i18n.Tf("Failed to parse mods2 list: %s", err))
+		} else if provided {
 			mods2Provided = true
-			modsNew = mods2I
+			modsNew = parsedMods2
 		}
 
 		if shouldApplyMods2(mods2Provided, modsNew) {
@@ -945,11 +972,7 @@ func run() {
 			}
 		}
 
-		if shouldApplyMods2(mods2Provided, modsNew) {
-			beatMap.Diff.SetMods2(modsNew)
-		} else {
-			beatMap.Diff.SetMods(modsParsed)
-		}
+		applyMods2Override(beatMap.Diff, mods2Provided, modsNew, modsParsed)
 
 		beatmap.ParseTimingPointsAndPauses(beatMap)
 		beatmap.ParseObjects(beatMap, false, true)
