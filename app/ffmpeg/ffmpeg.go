@@ -1,6 +1,7 @@
 package ffmpeg
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/files"
@@ -508,48 +510,73 @@ func preCheck() {
 			panic(msg)
 		}
 
-		panic(fmt.Sprintf("Failed to get encoder info. Error: %s", err))
+		panic(fmt.Sprintf("Failed to get encoder info. Error: %s%s", err, exitErrorDetail(err)))
 	}
 
 	vcodec := settings.Recording.Encoder
 	acodec := settings.Recording.AudioCodec
-	vfound, afound := parseFFmpegEncoders(string(out), vcodec, acodec)
+
+	if msg := encoderCheckFailure(string(out), vcodec, acodec); msg != "" {
+		panic(msg)
+	}
+}
+
+// encoderCheckFailure validates `ffmpeg -encoders` output against the
+// configured video and audio codecs. It returns an empty string when both
+// codecs are available, otherwise the message describing the failure.
+func encoderCheckFailure(out, vcodec, acodec string) string {
+	vfound, afound, parsedOK := parseFFmpegEncoders(out, vcodec, acodec)
+
+	if !parsedOK {
+		return fmt.Sprintf("Failed to parse the output of `ffmpeg -encoders`; cannot verify that the configured encoders exist (%s)", encoderTableSummary(out))
+	}
 
 	if !vfound {
-		panic(fmt.Sprintf("Video codec %q does not exist", vcodec))
+		return fmt.Sprintf("Video codec %q does not exist", vcodec)
 	}
 
 	if !afound {
-		panic(fmt.Sprintf("Audio codec %q does not exist", acodec))
+		return fmt.Sprintf("Audio codec %q does not exist", acodec)
 	}
+
+	return ""
 }
 
 // parseFFmpegEncoders scans the output of `ffmpeg -encoders` for the requested
 // video and audio encoder names (case-insensitive). Experimental encoders
 // (marked with 'X' in the fourth flag column) and malformed lines are skipped.
-func parseFFmpegEncoders(out, vcodec, acodec string) (vfound, afound bool) {
+// parsedOK is false when the output does not contain the "------" header or has
+// no encoder rows after it, which means the encoder table could not be located
+// at all (for example a wrapper script or a changed ffmpeg output format)
+// rather than the codecs being absent.
+func parseFFmpegEncoders(out, vcodec, acodec string) (vfound, afound, parsedOK bool) {
 	encoders := strings.Split(out, "\n")
+	flagWidth := 0
 	foundHeader := false
 	for i, v := range encoders {
-		if strings.TrimSpace(v) == "------" {
+		if width, ok := encoderTableSeparatorWidth(v); ok {
 			encoders = encoders[i+1:]
+			flagWidth = width
 			foundHeader = true
 			break
 		}
 	}
 	if !foundHeader {
-		return false, false
+		return false, false, false
 	}
 
+	validRows := 0
 	for _, v := range encoders {
 		encoder := strings.Fields(v)
-		if len(encoder) < 2 || len(encoder[0]) < 4 {
+		if !isEncoderTableRow(encoder, flagWidth) {
 			continue
 		}
 
+		validRows++
+
 		codecType := string(encoder[0][0])
 
-		if string(encoder[0][3]) == "X" {
+		if strings.ContainsRune(encoder[0], 'X') {
 			continue // experimental codec
 		}
 
@@ -560,7 +587,178 @@ func parseFFmpegEncoders(out, vcodec, acodec string) (vfound, afound bool) {
 		}
 	}
 
-	return vfound, afound
+	return vfound, afound, validRows > 0
+}
+
+// encoderTableSeparatorWidth returns the width of the flag column when line is
+// ffmpeg's dashed encoder table separator. Taking the width from the header
+// instead of assuming six columns keeps a future ffmpeg column from rejecting
+// every encoder row as unparsable.
+func encoderTableSeparatorWidth(line string) (int, bool) {
+	trimmed := strings.TrimSpace(line)
+	if len(trimmed) < 2 || strings.Trim(trimmed, "-") != "" {
+		return 0, false
+	}
+
+	return len(trimmed), true
+}
+
+// isEncoderTableRow reports whether fields is an encoder row from the
+// `ffmpeg -encoders` table: a flag column of flagWidth characters starting
+// with a V/A/S type flag, followed by an encoder name. The remaining flag
+// columns are a fixed ffmpeg legend (frame/slice threading, experimental,
+// draw_horiz_band, direct rendering), so anything else is error text rather
+// than an encoder row. The legend lines themselves use "=" as the second field
+// and are rejected too.
+func isEncoderTableRow(fields []string, flagWidth int) bool {
+	if flagWidth < 1 || len(fields) < 2 || len(fields[0]) != flagWidth || fields[1] == "=" {
+		return false
+	}
+
+	switch fields[0][0] {
+	case 'V', 'A', 'S':
+	default:
+		return false
+	}
+
+	for i := 1; i < len(fields[0]); i++ {
+		c := fields[0][i]
+		if c != '.' && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+
+	return true
+}
+
+// encoderTableSummary describes the output so an unparsable encoder table can be
+// diagnosed from the log alone: its size and the first non-empty line, which
+// separates a wrapper script from a changed ffmpeg table format.
+func encoderTableSummary(out string) string {
+	lines := strings.Split(out, "\n")
+
+	// Prefer the first line after the table separator, since that is where an
+	// unexpected row or error text shows up.
+	start := 0
+	foundSep := false
+	for i, line := range lines {
+		if _, ok := encoderTableSeparatorWidth(line); ok {
+			start = i + 1
+			foundSep = true
+			break
+		}
+	}
+
+	firstLine := ""
+	fallbackLine := ""
+	for _, line := range lines[start:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if fallbackLine == "" {
+			fallbackLine = trimmed
+		}
+		// When the separator is missing, skip the generic "Encoders:" header
+		// line so the summary surfaces actual body or error text.
+		if !foundSep && strings.EqualFold(trimmed, "Encoders:") {
+			continue
+		}
+		firstLine = trimmed
+		break
+	}
+	if firstLine == "" {
+		firstLine = fallbackLine
+	}
+
+	firstLine = truncateUTF8(firstLine, 80)
+
+	return fmt.Sprintf("output %d bytes, first non-empty line %q", len(out), firstLine)
+}
+
+// truncateUTF8 truncates s to at most maxBytes bytes (including the "..."
+// suffix when cut) without splitting a UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+
+	cut := maxBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+
+	return s[:cut] + ellipsis
+}
+
+// tailUTF8 keeps at most the last maxBytes bytes of s without starting in the
+// middle of a UTF-8 rune. If s already fits, it is returned unchanged.
+func tailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+
+	tail := s[start:]
+	if !utf8.ValidString(tail) {
+		tail = strings.ToValidUTF8(tail, "")
+	}
+
+	return tail
+}
+
+// exitErrorDetail appends the tail of the captured stderr of a failed ffmpeg
+// run. ffmpeg prints its banner and configuration first and reports the real
+// failure at the end, so keep the tail bounded to avoid flooding the message.
+func exitErrorDetail(err error) string {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return ""
+	}
+
+	stderr := flattenStderrLines(string(exitErr.Stderr))
+	if stderr == "" {
+		return ""
+	}
+
+	stderr = strings.ToValidUTF8(tailUTF8(stderr, 512), "")
+
+	return fmt.Sprintf(" (stderr: %s)", stderr)
+}
+
+// flattenStderrLines collapses multi-line subprocess stderr onto a single line
+// so single-line panic scanners (such as the launcher crash dialog) keep the
+// trailing error message instead of truncating at the first newline.
+func flattenStderrLines(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	rawLines := strings.Split(s, "\n")
+	parts := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, " | ")
 }
 
 func StartFFmpeg(fps, _w, _h int, audioFPS float64, _output string) {
