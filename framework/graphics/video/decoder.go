@@ -37,7 +37,6 @@ type VideoDecoder struct {
 	readerDone chan struct{}
 	command    *exec.Cmd
 	pipe       io.ReadCloser
-	running    bool
 	disposed   bool
 	finished   atomic.Bool
 	format     pixconv.PixFmt
@@ -129,7 +128,6 @@ func (dec *VideoDecoder) beginStopLocked() chan struct{} {
 	if dec.stopCh != nil {
 		close(dec.stopCh)
 		dec.stopCh = nil
-		dec.running = false
 
 		cmd := dec.command
 		dec.command = nil
@@ -232,7 +230,6 @@ func (dec *VideoDecoder) StartFFmpeg(millis int64) {
 	dec.stopCh = stopCh
 	dec.eofCh = eofCh
 	dec.readerDone = readerDone
-	dec.running = true
 	dec.decodingQueue = decodingQueue
 	dec.readyQueue = readyQueue
 	dec.finished.Store(false)
