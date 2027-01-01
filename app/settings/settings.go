@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/itchio/lzma"
 	"github.com/wieku/danser-go/framework/files"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type defaultsFactory struct{}
@@ -19,8 +21,10 @@ type defaultsFactory struct{}
 var DefaultsFactory = &defaultsFactory{}
 
 type Config struct {
-	srcPath string
-	srcData []byte
+	srcPath       string
+	srcData       []byte
+	srcRaw        []byte
+	pendingCreate bool
 
 	General     *general     `icon:"\uF0AD"`                   // wrench
 	Graphics    *graphics    `icon:"\uE163"  liveedit:"false"` // display
@@ -56,6 +60,10 @@ type CombinedConfig struct {
 }
 
 func LoadConfig(file *os.File) (*Config, error) {
+	if file == nil {
+		return nil, fmt.Errorf("SettingsManager: Failed to load settings! Error: file is nil")
+	}
+
 	log.Println(fmt.Sprintf(`SettingsManager: Loading "%s"`, file.Name()))
 
 	data, err := io.ReadAll(files.NewUnicodeReader(file))
@@ -70,9 +78,15 @@ func LoadConfig(file *os.File) (*Config, error) {
 	config.srcPath = file.Name()
 	config.srcData = data
 
-	if err = json.Unmarshal(data, config); err != nil {
+	if err := json.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("SettingsManager: Failed to parse %s! Please re-check the file for mistakes. Error: %s", file.Name(), err)
 	}
+
+	// JSON nulls mean "use the default here": repair them before the migrations
+	// run, since those dereference sections and would panic on a null one. A
+	// hand-edited or partially written file then still loads with the rest of
+	// its settings intact instead of being discarded.
+	repairNullSections(config)
 
 	config.migrateCursorDance()
 	config.migrateHitCounterColors()
@@ -106,34 +120,54 @@ func NewConfigFile() *Config {
 }
 
 func (config *Config) migrateCursorDance() {
+	config.migrateCursorDanceFields(nil)
+}
+
+// migrateCursorDanceFields migrates legacy Dance fields into CursorDance.
+// When present is nil (full config load), all legacy fields overwrite
+// CursorDance. When present is non-nil (partial -sPatch), only fields whose
+// lowercased JSON keys appear in present overwrite existing CursorDance values.
+func (config *Config) migrateCursorDanceFields(present map[string]bool) {
 	if config.Dance == nil {
 		return
 	}
 
-	movers := make([]*mover, 0, len(config.Dance.Movers))
-	spinners := make([]*spinner, 0, len(config.Dance.Spinners))
-
-	for _, m := range config.Dance.Movers {
-		movers = append(movers, &mover{
-			Mover:             m,
-			SliderDance:       config.Dance.SliderDance,
-			RandomSliderDance: config.Dance.RandomSliderDance,
-		})
+	hasField := func(name string) bool {
+		return present == nil || present[name]
 	}
 
-	for _, m := range config.Dance.Spinners {
-		spinners = append(spinners, &spinner{
-			Mover:  m,
-			Radius: config.Dance.SpinnerRadius,
-		})
+	if hasField("movers") {
+		movers := make([]*mover, 0, len(config.Dance.Movers))
+		for _, m := range config.Dance.Movers {
+			movers = append(movers, &mover{
+				Mover:             m,
+				SliderDance:       config.Dance.SliderDance,
+				RandomSliderDance: config.Dance.RandomSliderDance,
+			})
+		}
+		config.CursorDance.Movers = movers
 	}
 
-	config.CursorDance.Movers = movers
-	config.CursorDance.Spinners = spinners
+	if hasField("spinners") {
+		spinners := make([]*spinner, 0, len(config.Dance.Spinners))
+		for _, m := range config.Dance.Spinners {
+			spinners = append(spinners, &spinner{
+				Mover:  m,
+				Radius: config.Dance.SpinnerRadius,
+			})
+		}
+		config.CursorDance.Spinners = spinners
+	}
 
-	config.CursorDance.Battle = config.Dance.Battle
-	config.CursorDance.DoSpinnersTogether = config.Dance.DoSpinnersTogether
-	config.CursorDance.TAGSliderDance = config.Dance.TAGSliderDance
+	if hasField("battle") {
+		config.CursorDance.Battle = config.Dance.Battle
+	}
+	if hasField("dospinnerstogether") {
+		config.CursorDance.DoSpinnersTogether = config.Dance.DoSpinnersTogether
+	}
+	if hasField("tagsliderdance") {
+		config.CursorDance.TAGSliderDance = config.Dance.TAGSliderDance
+	}
 
 	if config.Dance.Bezier != nil {
 		config.CursorDance.MoverSettings.Bezier = []*bezier{
@@ -175,30 +209,42 @@ func (config *Config) migrateCursorDance() {
 }
 
 func (config *Config) migrateHitCounterColors() {
-	if config.Gameplay.HitCounter.Color == nil {
+	colors := config.Gameplay.HitCounter.Color
+	if len(colors) == 0 {
+		// An empty (or missing) list carries no legacy color table, so the
+		// per-hit colors stay as they are.
+		config.Gameplay.HitCounter.Color = nil
 		return
+	}
+
+	// pick wraps around the legacy list and falls back to the default color for
+	// null entries, so a hand-edited list cannot leave a null color behind.
+	pick := func(idx int) *HSV {
+		if c := colors[idx%len(colors)]; c != nil {
+			return c
+		}
+
+		return DefaultsFactory.InitHSV()
 	}
 
 	idx := 0
 
-	ln := len(config.Gameplay.HitCounter.Color)
-
 	if config.Gameplay.HitCounter.Show300 {
-		config.Gameplay.HitCounter.Color300 = config.Gameplay.HitCounter.Color[idx%ln]
+		config.Gameplay.HitCounter.Color300 = pick(idx)
 		idx++
 	}
 
-	config.Gameplay.HitCounter.Color100 = config.Gameplay.HitCounter.Color[idx%ln]
+	config.Gameplay.HitCounter.Color100 = pick(idx)
 	idx++
 
-	config.Gameplay.HitCounter.Color50 = config.Gameplay.HitCounter.Color[idx%ln]
+	config.Gameplay.HitCounter.Color50 = pick(idx)
 	idx++
 
-	config.Gameplay.HitCounter.ColorMiss = config.Gameplay.HitCounter.Color[idx%ln]
+	config.Gameplay.HitCounter.ColorMiss = pick(idx)
 	idx++
 
 	if config.Gameplay.HitCounter.ShowSliderBreaks {
-		config.Gameplay.HitCounter.ColorSB = config.Gameplay.HitCounter.Color[idx%ln]
+		config.Gameplay.HitCounter.ColorSB = pick(idx)
 		idx++
 	}
 
@@ -251,9 +297,41 @@ func (config *Config) GetCombined() *CombinedConfig {
 	}
 }
 
-func (config *Config) Save(path string, forceSave bool) {
+// pendingSave is a serialized settings document ready to be written. Preparing
+// it separately from writing lets the settings watcher serialize a config while
+// it is still private (under configMu) and only touch the file after the reload
+// has been published, so runtime writes to the published settings cannot race
+// with the JSON marshalling. baseline holds the srcData observed when preparing,
+// used by the watcher to detect external writes before replacing the file.
+type pendingSave struct {
+	path       string
+	data       []byte
+	baseline   []byte
+	createOnly bool
+}
+
+// prepareSave returns the destination path and serialized document when the
+// config differs from the last loaded or saved data. It does not write to disk.
+// The caller must ensure config is not mutated concurrently with this call.
+func (config *Config) prepareSave(path string, forceSave bool) (pendingSave, bool) {
+	srcMetaMu.Lock()
+	srcPath := config.srcPath
+	srcData := config.srcData
+	srcRaw := config.srcRaw
+	pendingCreate := config.pendingCreate
+	srcMetaMu.Unlock()
+
 	if strings.TrimSpace(path) == "" {
-		path = config.srcPath
+		path = srcPath
+	}
+
+	if strings.TrimSpace(path) == "" {
+		// The config never came from a file (for example a startup fallback
+		// after an invalid settings file). Writing it would replace the file the
+		// user still has to fix.
+		log.Println("SettingsManager: not saving settings because there is no settings file to write to")
+
+		return pendingSave{}, false
 	}
 
 	data, err := json.MarshalIndent(config, "", "\t")
@@ -261,21 +339,236 @@ func (config *Config) Save(path string, forceSave bool) {
 		panic(err)
 	}
 
-	if forceSave || !bytes.Equal(data, config.srcData) { // Don't rewrite the file unless necessary
-		log.Println(fmt.Sprintf(`SettingsManager: Saving settings to "%s"`, path))
-
-		config.srcData = data
-
-		if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			panic(err)
-		}
-
-		if err = os.WriteFile(path, data, 0644); err != nil {
-			panic(err)
-		}
-
-		config.srcPath = path
+	if !forceSave && sameSettingsData(data, srcData) { // Don't rewrite the file unless necessary
+		return pendingSave{}, false
 	}
+
+	baseline := srcRaw
+	if baseline == nil {
+		baseline = srcData
+	}
+
+	return pendingSave{
+		path:       path,
+		data:       data,
+		baseline:   baseline,
+		createOnly: pendingCreate && srcPath == "",
+	}, true
+}
+
+// writeSaveAtomic writes save.data to a temporary file in the destination's
+// directory and renames it over the destination so readers never see a partially
+// written file. It never takes configMu or touches srcData/srcPath. Symlinked
+// targets are resolved so saving through a symlink updates the target file
+// instead of replacing the symlink with a regular file.
+func writeSaveAtomic(save pendingSave) error {
+	return writeSaveAtomicChecked(save, nil)
+}
+
+// resolveSymlinkTarget resolves symlinks in path, including dangling symlinks
+// whose final target does not exist yet, so writes target the linked location
+// rather than replacing the symlink with a regular file.
+func resolveSymlinkTarget(path string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
+		return resolved, nil
+	}
+
+	cur := path
+	const maxHops = 40
+	for i := 0; i < maxHops; i++ {
+		info, err := os.Lstat(cur)
+		if err != nil {
+			// Reached a non-existent target (or parent); return the target path.
+			return cur, nil
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+		link, err := os.Readlink(cur)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(cur), link)
+		}
+		cur = filepath.Clean(link)
+	}
+
+	return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
+}
+
+// writeSaveAtomicChecked behaves like writeSaveAtomic and runs beforeRename
+// immediately prior to os.Rename so callers can narrow the TOCTOU window
+// against concurrent external writes.
+func writeSaveAtomicChecked(save pendingSave, beforeRename func(target string) error) error {
+	target, err := resolveSymlinkTarget(save.path)
+	if err != nil {
+		return err
+	}
+
+	mode := os.FileMode(0644)
+	if info, err := os.Stat(target); err == nil {
+		mode = info.Mode().Perm()
+	}
+
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".danser-settings-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	// Removing an already-renamed path is a harmless no-op; on every failure
+	// path above the rename this cleans up the temporary file.
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if _, err := tmp.Write(save.data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	if beforeRename != nil {
+		if err := beforeRename(target); err != nil {
+			return err
+		}
+	}
+
+	// A config that was never associated with a file may only create one: if
+	// another process created the target after the startup write failed, keep
+	// that file instead of replacing it with defaults.
+	if save.createOnly {
+		if _, err := os.Lstat(target); err == nil {
+			return errSaveTargetAppeared
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	return renameAtomicFile(tmpName, target)
+}
+
+var (
+	renameFileFn           = os.Rename
+	isTransientRenameErrFn = isTransientRenameErr
+	renameRetryWait        = time.Sleep
+	renameRetryBackoffs    = []time.Duration{
+		10 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+		80 * time.Millisecond,
+	}
+)
+
+// renameAtomicFile replaces target with tmpName, retrying briefly on transient
+// Windows sharing/access errors caused by external editors, sync clients, or
+// antivirus scanners holding the target file open.
+func renameAtomicFile(tmpName, target string) error {
+	err := renameFileFn(tmpName, target)
+	if err == nil || !isTransientRenameErrFn(err) {
+		return err
+	}
+
+	for _, delay := range renameRetryBackoffs {
+		renameRetryWait(delay)
+		err = renameFileFn(tmpName, target)
+		if err == nil || !isTransientRenameErrFn(err) {
+			return err
+		}
+	}
+
+	return err
+}
+
+// writeSaveErr persists a document produced by prepareSave and records it as
+// the last saved state only after the disk write succeeds. It must not take
+// configMu so callers already holding configMu (such as loadSettings) cannot
+// deadlock.
+func (config *Config) writeSaveErr(save pendingSave) error {
+	log.Println(fmt.Sprintf(`SettingsManager: Saving settings to "%s"`, save.path))
+
+	if err := writeSaveAtomic(save); err != nil {
+		if errors.Is(err, errSaveTargetAppeared) {
+			srcMetaMu.Lock()
+			config.pendingCreate = false
+			srcMetaMu.Unlock()
+		}
+		return err
+	}
+
+	srcMetaMu.Lock()
+	config.srcData = save.data
+	config.srcRaw = save.data
+	config.srcPath = save.path
+	config.pendingCreate = false
+	srcMetaMu.Unlock()
+
+	return nil
+}
+
+func (config *Config) writeSave(save pendingSave) {
+	if err := config.writeSaveErr(save); err != nil {
+		panic(err)
+	}
+}
+
+func (config *Config) Save(path string, forceSave bool) {
+	save, ok := config.prepareSave(path, forceSave)
+	if !ok {
+		return
+	}
+
+	config.writeSave(save)
+}
+
+// saveStartup persists normalization or initial settings at startup, logging a
+// warning instead of terminating the process if the write fails.
+func (config *Config) saveStartup(path string, forceSave bool) {
+	save, ok := config.prepareSave(path, forceSave)
+	if !ok {
+		return
+	}
+
+	if err := config.writeSaveErr(save); err != nil {
+		if errors.Is(err, errSaveTargetAppeared) {
+			log.Printf("SettingsManager: not saving settings to %q because a file appeared there; keeping its contents", save.path)
+			return
+		}
+		log.Printf("SettingsManager: WARNING: failed to save settings to %q: %v", save.path, err)
+	}
+}
+
+// sameSettingsData reports whether two settings documents carry the same
+// values. The file on disk may use different indentation or a trailing newline
+// than the marshaller produces, and rewriting it for that alone would fire
+// another watcher event and reload for nothing.
+func sameSettingsData(marshalled, onDisk []byte) bool {
+	if bytes.Equal(marshalled, onDisk) {
+		return true
+	}
+
+	var compactedMarshalled, compactedOnDisk bytes.Buffer
+	if err := json.Compact(&compactedMarshalled, marshalled); err != nil {
+		return false
+	}
+	if err := json.Compact(&compactedOnDisk, onDisk); err != nil {
+		return false
+	}
+
+	return bytes.Equal(compactedMarshalled.Bytes(), compactedOnDisk.Bytes())
 }
 
 func (config *Config) GetCompressedString() string {

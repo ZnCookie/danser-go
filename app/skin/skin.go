@@ -702,6 +702,9 @@ func GetObjectColor(comboSet, comboSetHax int, base color.Color) (col color.Colo
 			col = info.ComboColors[cSet%len(info.ComboColors)]
 		} else if settings.Objects.Colors.UseComboColors && len(settings.Objects.Colors.ComboColors) > 0 {
 			cHSV := settings.Objects.Colors.ComboColors[cSet%len(settings.Objects.Colors.ComboColors)]
+			if cHSV == nil {
+				cHSV = settings.DefaultsFactory.InitHSV()
+			}
 			r, g, b := color.HSVToRGB(float32(cHSV.Hue), float32(cHSV.Saturation), float32(cHSV.Value))
 			col = color.NewRGB(r, g, b)
 		}

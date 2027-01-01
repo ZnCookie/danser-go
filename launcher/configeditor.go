@@ -1461,6 +1461,12 @@ func (editor *settingsEditor) buildColor(jsonPath string, f reflect.Value, d ref
 		imgui.SetNextItemWidth(imgui.ContentRegionAvail().X - 1)
 
 		hsv := f.Interface().(*settings.HSV)
+		if hsv == nil {
+			hsv = settings.DefaultsFactory.InitHSV()
+			if f.CanSet() {
+				f.Set(reflect.ValueOf(hsv))
+			}
+		}
 
 		r, g, b := color.HSVToRGB(float32(hsv.Hue), float32(hsv.Saturation), float32(hsv.Value))
 		rgb := [3]float32{r, g, b}

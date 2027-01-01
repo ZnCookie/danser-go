@@ -613,7 +613,7 @@ func run() {
 
 		if !newSettings {
 			settings.JsonPatch = *sPatch
-			settings.LoadPatch()
+			settings.ApplyStartupPatch()
 			log.Println("Current config:", settings.GetCompressedString())
 		}
 
@@ -722,7 +722,7 @@ func run() {
 			settings.Save()
 
 			settings.JsonPatch = *sPatch
-			settings.LoadPatch()
+			settings.ApplyStartupPatch()
 
 			log.Println("Current config:", settings.GetCompressedString())
 		}

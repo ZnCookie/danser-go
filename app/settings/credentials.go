@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/files"
 	"io"
 	"log"
@@ -34,11 +33,11 @@ type credentials struct {
 var srcDataCred []byte
 
 func LoadCredentials() {
-	if err := os.MkdirAll(env.ConfigDir(), 0755); err != nil {
+	if err := os.MkdirAll(settingsConfigDir(), 0755); err != nil {
 		panic(err)
 	}
 
-	file, err := os.Open(filepath.Join(env.ConfigDir(), "credentials.json"))
+	file, err := os.Open(filepath.Join(settingsConfigDir(), "credentials.json"))
 
 	if os.IsNotExist(err) {
 		SaveCredentials(true)
@@ -74,7 +73,7 @@ func SaveCredentials(forceSave bool) {
 		panic(err)
 	}
 
-	fPath := filepath.Join(env.ConfigDir(), "credentials.json")
+	fPath := filepath.Join(settingsConfigDir(), "credentials.json")
 
 	if forceSave || !bytes.Equal(data, srcDataCred) { // Don't rewrite the file unless necessary
 		log.Println(fmt.Sprintf(`ApiConnector: Saving current settings to "%s"`, fPath))

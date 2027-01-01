@@ -280,7 +280,14 @@ func TestStartAndCloseWatcherRaceFree(t *testing.T) {
 	staleCfg := NewConfigFile()
 	staleCfg.Graphics.Width = 3840
 	staleCfg.Graphics.Height = 2160
-	applyReloadedConfigForWatcher(&fsnotify.Watcher{}, staleCfg)
+
+	staleWatcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = staleWatcher.Close() })
+
+	applyReloadedConfigForWatcher(staleWatcher, staleCfg)
 	if currentConfig != origCfg || Graphics.Width != 1280 || Graphics.Height != 720 {
 		t.Fatalf("stale watcher reload overwrote active config: got %dx%d", Graphics.Width, Graphics.Height)
 	}
