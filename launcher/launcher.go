@@ -193,6 +193,7 @@ type launcher struct {
 	pendingWatchCancel chan struct{}
 	shuttingDown       atomic.Bool
 	closeConfirmOpen   atomic.Bool
+	exitCode           int
 	popupStack         []iPopup
 
 	selectWindow *songSelectPopup
@@ -376,11 +377,27 @@ func StartLauncher() {
 
 	// Save configs on exit
 	closeWatcher()
-	saveLauncherConfig()
-	if launcher.currentConfig != nil {
-		launcher.currentConfig.Save("", false)
-	}
+	launcher.saveConfigsOnExit(saveLauncherConfig)
 	cleanupLauncherSessions()
+
+	if launcher.exitCode != 0 {
+		log.Printf("Exiting with code %d.", launcher.exitCode)
+		os.Exit(launcher.exitCode)
+	}
+}
+
+// saveConfigsOnExit persists launcher.json and the active settings profile on a
+// normal exit. Fatal startup failures (exitCode != 0) leave launcher.json
+// untouched so a corrupted profile setup is not overwritten.
+func (l *launcher) saveConfigsOnExit(saveLauncher func()) {
+	if l.exitCode != 0 {
+		return
+	}
+
+	saveLauncher()
+	if l.currentConfig != nil {
+		l.currentConfig.Save("", false)
+	}
 }
 
 // closeHandler handles panics on non-RunMain background goroutines. It leaves
@@ -453,19 +470,17 @@ func (l *launcher) startContext() {
 
 	l.bld.config = *launcherConfig.Profile
 
-	c, err := l.loadConfig(l.bld.config)
-	if err != nil {
-		showMessage(mError, i18n.T("Failed to read \"%s\" profile.\nReverting to \"default\".\nError: %s"), l.bld.config, err)
-
-		l.bld.config = "default"
-		*launcherConfig.Profile = l.bld.config
-		saveLauncherConfig()
-
-		c, err = l.loadConfig(l.bld.config)
-		if err != nil {
-			panic(err)
-		}
+	selectedProfile := l.bld.config
+	c, selectedErr, err := loadConfigWithDefaultFallback(selectedProfile, l.loadConfig)
+	c, ok := l.handleProfileLoadResult(selectedProfile, c, selectedErr, err, func(format string, args ...any) {
+		showMessage(mError, format, args...)
+	}, saveLauncherConfig)
+	if !ok {
+		return
 	}
+	// Persist normalized launcher.json only after profile loading succeeds so a
+	// fatal profile load failure leaves launcher.json untouched on disk.
+	saveLauncherConfig()
 
 	settings.General.OsuSongsDir = c.General.OsuSongsDir
 	settings.General.OsuLazerRealmPath = c.General.OsuLazerRealmPath
@@ -2311,6 +2326,71 @@ func (l *launcher) loadConfig(name string) (*settings.Config, error) {
 	defer f.Close()
 
 	return settings.LoadConfig(f)
+}
+
+// loadConfigWithDefaultFallback loads the selected launcher profile and falls
+// back to "default" when it cannot be loaded. selectedErr is the error of the
+// selected profile when the fallback was used; err is the final load error
+// (non-nil when neither profile could be loaded).
+func loadConfigWithDefaultFallback(selected string, load func(string) (*settings.Config, error)) (cfg *settings.Config, selectedErr, err error) {
+	cfg, err = load(selected)
+	if err == nil {
+		return cfg, nil, nil
+	}
+
+	if selected == "default" {
+		return nil, err, err
+	}
+
+	selectedErr = err
+
+	cfg, err = load("default")
+	if err != nil {
+		return nil, selectedErr, err
+	}
+
+	return cfg, selectedErr, nil
+}
+
+// handleProfileLoadResult applies the outcome of loadConfigWithDefaultFallback.
+// It reverts to "default" only when the selected profile failed and the fallback
+// loaded, and never rewrites the saved profile when loading ultimately fails.
+// On fatal failure it reports once, sets exitCode and requests loop exit so
+// StartLauncher can run its normal cleanup before exiting with a non-zero code.
+// showErr and saveConfig are injectable so tests avoid native dialogs and real
+// launcher.json writes.
+func (l *launcher) handleProfileLoadResult(
+	selectedProfile string,
+	c *settings.Config,
+	selectedErr, err error,
+	showErr func(format string, args ...any),
+	saveConfig func(),
+) (*settings.Config, bool) {
+	if err != nil {
+		// Neither the selected profile nor "default" could be loaded. Leave
+		// launcher.json untouched, so a corrupted profile is not replaced by defaults.
+		if selectedErr != nil && selectedProfile != "default" {
+			log.Printf("Failed to load launcher profile %q (%v) and fallback \"default\" (%v), exiting", selectedProfile, selectedErr, err)
+			detail := fmt.Sprintf(i18n.T("%v; fallback \"%s\" profile error: %v"), selectedErr, "default", err)
+			showErr(i18n.T("Failed to read \"%s\" profile. Error: %s"), selectedProfile, detail)
+		} else {
+			log.Printf("Failed to load launcher profile %q, exiting: %v", selectedProfile, err)
+			showErr(i18n.T("Failed to read \"%s\" profile. Error: %s"), selectedProfile, err)
+		}
+		l.exitCode = 1
+		gcontext.SetShouldClose(true)
+		return nil, false
+	}
+
+	if selectedErr != nil && selectedProfile != "default" {
+		showErr(i18n.T("Failed to read \"%s\" profile.\nReverting to \"default\".\nError: %s"), selectedProfile, selectedErr)
+
+		l.bld.config = "default"
+		*launcherConfig.Profile = l.bld.config
+		saveConfig()
+	}
+
+	return c, true
 }
 
 func (l *launcher) setConfig(s string) {

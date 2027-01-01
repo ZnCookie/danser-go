@@ -60,6 +60,7 @@ func loadLauncherConfig() {
 
 	if file, err := os.Open(cPath); err == nil {
 		data, err := io.ReadAll(files.NewUnicodeReader(file))
+		_ = file.Close()
 		if err != nil {
 			panic(err)
 		}
@@ -100,8 +101,6 @@ func loadLauncherConfig() {
 	launcherConfig.CurrentMode = mutils.Clamp(launcherConfig.CurrentMode, CursorDance, Play)
 	launcherConfig.CurrentPMode = mutils.Clamp(launcherConfig.CurrentPMode, Watch, Screenshot)
 	launcherConfig.SortLazerReplaysBy = mutils.Clamp(launcherConfig.SortLazerReplaysBy, ReplaySortTitle, ReplaySortPlayer)
-
-	saveLauncherConfig()
 }
 
 func saveLauncherConfig() {
