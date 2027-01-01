@@ -86,8 +86,7 @@ If you try to run *danser-cli* without any arguments there's a surprise waiting 
   with `\\` or `/`. Overrides all map selection arguments
 * `-mods=HDHR` - displays the map with given mods. `-mods=AT` will
   trigger cursordance with replay UI. Does not override `-replay` mods (use `-mods2` to override replay mods)
-* `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - displays the map with given mods. It's using lazer's mod structure to support mod settings. If specified, it will override `-replay` mods. As above, adding AT will
-  trigger cursordance with replay UI
+* `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - displays the map with given mods using lazer's mod structure. Overrides `-replay` mods (use `[]` or `null` to clear them; cannot be combined with `-mods`)
 * `-skin` - overrides `Skin.CurrentSkin` in settings (also accepts `lazer:<ID>` with `-lazerRealm` for legacy Lazer skins)
 * `-cs`, `-ar`, `-od`, `-hp` - overrides maps' difficulty settings (values outside of osu!'s normal limits accepted). Ignored if DA (Difficulty Adjust) mod is specified in `-mods2`
 * `-nodbcheck` - skips full database validation and only imports new beatmap sets

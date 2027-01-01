@@ -429,7 +429,7 @@ func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *boo
 	f.ss = fs.Float64("ss", math.NaN(), i18n.T("Screenshot mode. Snap single frame from danser at given time in seconds. Specify the name of file by -out, resolution is managed by Recording settings"))
 
 	f.mods = fs.String("mods", "", i18n.T("Specify beatmap/play mods"))
-	f.mods2 = fs.String("mods2", "", i18n.T("Specify beatmap/play mods, lazer style"))
+	f.mods2 = fs.String("mods2", "", i18n.T("Specify beatmap/play mods, lazer style; null or [] clears the replay's mods"))
 
 	f.replay = fs.String("replay", "", i18n.T(replayDesc))
 	fs.StringVar(f.replay, "r", "", i18n.T(replayDesc)+i18n.T(shorthand))
