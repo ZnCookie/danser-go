@@ -51,16 +51,14 @@ func GetLatestVersionFromGitHub() (url string, tag string, err error) {
 	return data.URL, data.Tag, nil
 }
 
-const (
-	maxVersionPart = 4095  // 12 bits (0xFFF)
-	maxSnapshot    = 32766 // snapshot + 1 fits in 1..32767 (15 bits); release is 32768 (1 << 15)
-	releaseSnapKey = 1 << 15
-)
+// The version bounds are build.MaxVersionPart and build.MaxSnapshot, enforced
+// by parseVersion; scripts/releasebounds checks the release scripts against them.
+const releaseSnapKey = 1 << 15
 
 type parsedVersion struct {
-	parts      [4]uint16 // major, minor, patch, revision (each 0..maxVersionPart)
+	parts      [4]uint16 // major, minor, patch, revision (each 0..build.MaxVersionPart)
 	isSnapshot bool
-	snapshot   uint16 // 0..maxSnapshot when isSnapshot == true
+	snapshot   uint16 // 0..build.MaxSnapshot when isSnapshot == true
 }
 
 func (v parsedVersion) snapSortKey() uint64 {
@@ -123,8 +121,8 @@ func parseVersion(version string) (parsedVersion, error) {
 		if err != nil {
 			return parsedVersion{}, fmt.Errorf("invalid version segment %q in %q: %w", s, version, err)
 		}
-		if n > maxVersionPart {
-			return parsedVersion{}, fmt.Errorf("version segment %q in %q exceeds maximum %d", s, version, maxVersionPart)
+		if n > build.MaxVersionPart {
+			return parsedVersion{}, fmt.Errorf("version segment %q in %q exceeds maximum %d", s, version, build.MaxVersionPart)
 		}
 		parsed.parts[i] = uint16(n)
 	}
@@ -149,8 +147,8 @@ func parseVersion(version string) (parsedVersion, error) {
 			if err != nil {
 				return parsedVersion{}, fmt.Errorf("invalid snapshot number %q in %q: %w", snapStr, version, err)
 			}
-			if n > maxSnapshot {
-				return parsedVersion{}, fmt.Errorf("snapshot number %d in %q exceeds maximum %d", n, version, maxSnapshot)
+			if n > build.MaxSnapshot {
+				return parsedVersion{}, fmt.Errorf("snapshot number %d in %q exceeds maximum %d", n, version, build.MaxSnapshot)
 			}
 			parsed.isSnapshot = true
 			parsed.snapshot = uint16(n)

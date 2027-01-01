@@ -1,10 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 ]]; then
-  echo "Usage: $0 <version> [snapshot]" >&2
-  exit 1
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/release-version.sh
+source "$SCRIPT_DIR/scripts/release-version.sh"
+
+parse_release_version "$@"
 
 export GOOS=linux
 export GOARCH=amd64
@@ -13,53 +14,6 @@ export CC=gcc
 export CXX=g++
 export BUILD_DIR=./dist/build-linux
 export TARGET_DIR=./dist/artifacts
-
-exec=$1
-build=$1
-
-if [[ ! $1 =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
-  echo "Error: version '$1' must have 1 to 4 dot-separated numeric parts" >&2
-  exit 1
-fi
-
-IFS='.' read -ra verParts <<< "$1"
-if [[ ${#verParts[@]} -lt 1 || ${#verParts[@]} -gt 4 ]]; then
-  echo "Error: version '$1' must have 1 to 4 dot-separated numeric parts" >&2
-  exit 1
-fi
-
-if [[ $# -gt 1 && ${#verParts[@]} -ge 4 ]]; then
-  echo "Error: cannot combine a 4-part version '$1' with snapshot '$2'" >&2
-  exit 1
-fi
-
-# Match app/utils/update.go and dist-win.sh bounds (parts <= 4095, snapshot <= 32766)
-# so packaged builds always parse cleanly in the updater.
-validate_version_part() {
-  local name=$1
-  local val=$2
-  local max=$3
-  if [[ ! $val =~ ^[0-9]+$ ]]; then
-    echo "Error: invalid $name '$val' (must be an integer in 0..$max)" >&2
-    exit 1
-  fi
-  local normalized=${val#"${val%%[!0]*}"}
-  normalized=${normalized:-0}
-  if (( ${#normalized} > 5 || 10#$normalized > max )); then
-    echo "Error: invalid $name '$val' (must be an integer in 0..$max)" >&2
-    exit 1
-  fi
-}
-
-for part in "${verParts[@]}"; do
-  validate_version_part "version segment" "$part" 4095
-done
-
-if [[ $# -gt 1 ]]; then
-  validate_version_part "snapshot number" "$2" 32766
-  exec+='-s'$2
-  build+='-snapshot'$2
-fi
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
