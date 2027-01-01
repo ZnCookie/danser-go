@@ -2761,8 +2761,9 @@ func isDanserExitOK(waitErr error, processSuccess bool) bool {
 // readDanserOutput reads the child's stdout line by line with a bounded buffer.
 // Lines longer than 4 MiB (excluding the CRLF/LF line ending) are discarded and
 // reading continues, so an oversized encoder/panic line cannot stop progress
-// parsing or grow memory without bound. Reading always continues until EOF so
-// the child can never block forever on a full stdout pipe.
+// parsing or grow memory without bound. Reading continues until EOF, or drains
+// the buffered reader after a non-EOF read error, so the child can never block
+// forever on a full stdout pipe.
 func readDanserOutput(r io.Reader, onLine func(string)) {
 	const maxLineSize = 4 * 1024 * 1024
 
@@ -2802,14 +2803,19 @@ func readDanserOutput(r io.Reader, onLine func(string)) {
 				emitLine()
 				continue
 			}
-			if len(chunk) == 0 && err == io.EOF {
-				// A CR at EOF is a line ending, not line content.
+			if len(chunk) == 0 && err != nil {
+				// A CR at EOF or before a read error is a trailing line ending, not content.
 				pendingCR = false
 				if !discarding && len(line) > 0 {
-					onLine(string(line))
+					emitLine()
 				}
-				line = nil
-				discarding = false
+				if err == io.EOF {
+					return
+				}
+				log.Printf("Failed to read danser output: %v; draining remaining output.", err)
+				if _, drainErr := io.Copy(io.Discard, reader); drainErr != nil {
+					log.Printf("Failed to drain danser output: %v", drainErr)
+				}
 				return
 			}
 			pendingCR = false
@@ -2842,8 +2848,19 @@ func readDanserOutput(r io.Reader, onLine func(string)) {
 			}
 			return
 		default:
+			// ReadSlice can return buffered bytes together with a non-EOF error.
+			// Flush the partial line before draining so it is not dropped, and
+			// drain through reader (not raw r) to consume already-buffered bytes.
+			content := chunk
+			if len(content) > 0 && content[len(content)-1] == '\r' {
+				content = content[:len(content)-1]
+			}
+			appendContent(content)
+			if !discarding && len(line) > 0 {
+				emitLine()
+			}
 			log.Printf("Failed to read danser output: %v; draining remaining output.", err)
-			if _, drainErr := io.Copy(io.Discard, r); drainErr != nil {
+			if _, drainErr := io.Copy(io.Discard, reader); drainErr != nil {
 				log.Printf("Failed to drain danser output: %v", drainErr)
 			}
 			return
