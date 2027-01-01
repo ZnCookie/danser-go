@@ -35,8 +35,10 @@ func (controller *GenericController) SetBeatMap(beatMap *beatmap.BeatMap) {
 }
 
 func (controller *GenericController) InitCursors() {
-	controller.cursors = make([]*graphics.Cursor, settings.TAG)
-	controller.schedulers = make([]schedulers.Scheduler, settings.TAG)
+	tag := normalizeTag()
+
+	controller.cursors = make([]*graphics.Cursor, tag)
+	controller.schedulers = make([]schedulers.Scheduler, tag)
 
 	counter := make(map[string]int)
 
@@ -44,10 +46,7 @@ func (controller *GenericController) InitCursors() {
 	for i := range controller.cursors {
 		controller.cursors[i] = graphics.NewCursor()
 
-		mover := "flower"
-		if len(settings.CursorDance.Movers) > 0 {
-			mover = strings.ToLower(settings.CursorDance.Movers[i%len(settings.CursorDance.Movers)].Mover)
-		}
+		mover := cursorMoverName(i)
 
 		moverCtor, mName := movers.GetMoverCtorByName(mover)
 
@@ -55,12 +54,6 @@ func (controller *GenericController) InitCursors() {
 
 		counter[mName]++
 	}
-
-	type Queue struct {
-		hitObjects []objects.IHitObject
-	}
-
-	queues := make([]Queue, settings.TAG)
 
 	queue := controller.bMap.GetObjectsCopy()
 
@@ -73,7 +66,7 @@ func (controller *GenericController) InitCursors() {
 
 	// Convert sliders to pseudo-circles for tag cursors
 	if !settings.CursorDance.ComboTag && !settings.CursorDance.Battle &&
-		settings.CursorDance.TAGSliderDance && settings.TAG > 1 {
+		settings.CursorDance.TAGSliderDance && tag > 1 {
 		for i := range queue {
 			queue = utils.PreprocessQueue(i, queue, true)
 		}
@@ -83,32 +76,60 @@ func (controller *GenericController) InitCursors() {
 		queue = utils.Solve2B(queue)
 	}
 
+	queues := cursorQueues(queue, tag)
+
+	//Initialize spinner movers
+	for i := range controller.cursors {
+		spinMover := settings.CursorDance.SpinnerAt(i).Mover
+
+		controller.schedulers[i].Init(queues[i], controller.bMap.Diff, controller.cursors[i], spinners.GetMoverCtorByName(spinMover), true)
+	}
+}
+
+// normalizeTag clamps TAG to at least one cursor so non-positive -tag values
+// cannot cause modulo-by-zero or negative slice lengths, and keeps settings.TAG
+// consistent with the number of cursors created.
+func normalizeTag() int {
+	if settings.TAG < 1 {
+		settings.TAG = 1
+	}
+
+	return settings.TAG
+}
+
+// cursorQueues distributes objects across tag per-cursor queues for InitCursors.
+func cursorQueues(queue []objects.IHitObject, tag int) [][]objects.IHitObject {
+	if tag < 1 {
+		tag = 1
+	}
+
+	queues := make([][]objects.IHitObject, tag)
+
 	// If DoSpinnersTogether is true with tag mode, allow all tag cursors to spin the same spinner with different movers
 	for j, o := range queue {
 		_, isSpinner := o.(*objects.Spinner)
 
 		if (isSpinner && settings.CursorDance.DoSpinnersTogether) || settings.CursorDance.Battle {
 			for i := range queues {
-				queues[i].hitObjects = append(queues[i].hitObjects, o)
+				queues[i] = append(queues[i], o)
 			}
 		} else if settings.CursorDance.ComboTag {
-			i := int(o.GetComboSet()) % settings.TAG
-			queues[i].hitObjects = append(queues[i].hitObjects, o)
+			i := (int(o.GetComboSet())%tag + tag) % tag
+			queues[i] = append(queues[i], o)
 		} else {
-			i := j % settings.TAG
-			queues[i].hitObjects = append(queues[i].hitObjects, o)
+			i := j % tag
+			queues[i] = append(queues[i], o)
 		}
 	}
 
-	//Initialize spinner movers
-	for i := range controller.cursors {
-		spinMover := "circle"
-		if len(settings.CursorDance.Spinners) > 0 {
-			spinMover = settings.CursorDance.Spinners[i%len(settings.CursorDance.Spinners)].Mover
-		}
+	return queues
+}
 
-		controller.schedulers[i].Init(queues[i].hitObjects, controller.bMap.Diff, controller.cursors[i], spinners.GetMoverCtorByName(spinMover), true)
-	}
+// cursorMoverName returns the mover configured for the given cursor index,
+// falling back to the default mover when the list is empty or the entry is
+// null (a hand-edited config must not crash before the schedulers run).
+func cursorMoverName(index int) string {
+	return strings.ToLower(settings.CursorDance.MoverAt(index).Mover)
 }
 
 func (controller *GenericController) Update(time float64, delta float64) {

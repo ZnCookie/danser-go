@@ -15,7 +15,7 @@ func NewHeartMover() *HeartMover {
 }
 
 func (c *HeartMover) GetPositionAt(time float64) vector.Vector2f {
-	spS := settings.CursorDance.Spinners[c.id%len(settings.CursorDance.Spinners)]
+	spS := settings.CursorDance.SpinnerAt(c.id)
 
 	rad := rpms * c.GetSDelta(time) * 2 * math32.Pi
 	x := math32.Pow(math32.Sin(rad), 3)

@@ -44,7 +44,7 @@ func (spinner *DanceSpinner) GetEndAngleMod(diff *difficulty.Difficulty) float32
 }
 
 func (spinner *DanceSpinner) GetPartLen() float32 {
-	radius := settings.CursorDance.Spinners[spinner.id%len(settings.CursorDance.Spinners)].Radius
+	radius := settings.CursorDance.SpinnerAt(spinner.id).Radius
 
 	return float32(20.0) / float32(spinner.GetDuration()) * float32(radius)
 }

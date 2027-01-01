@@ -33,10 +33,17 @@ func (scheduler *GenericScheduler) Init(objs []objects.IHitObject, diff *difficu
 	scheduler.diff = diff
 	scheduler.cursor = cursor
 	scheduler.queue = objs
+	scheduler.input = nil
+	scheduler.lastTime = 0
 
 	scheduler.mover.Reset(diff, scheduler.id)
 
-	config := settings.CursorDance.Movers[scheduler.index%len(settings.CursorDance.Movers)]
+	if len(scheduler.queue) == 0 {
+		scheduler.resetEmptyQueue()
+		return
+	}
+
+	sliderDance, randomSliderDance := sliderDanceSettingsForIndex(scheduler.index)
 
 	if settings.CursorDance.Resolve2BAfterTAG {
 		scheduler.queue = utils.Solve2B(scheduler.queue)
@@ -44,7 +51,7 @@ func (scheduler *GenericScheduler) Init(objs []objects.IHitObject, diff *difficu
 
 	// Slider dance / random slider dance resolving
 	for i := 0; i < len(scheduler.queue); i++ {
-		scheduler.queue = utils.PreprocessQueue(i, scheduler.queue, (config.SliderDance && !config.RandomSliderDance) || (config.RandomSliderDance && rand.Intn(2) == 0))
+		scheduler.queue = utils.PreprocessQueue(i, scheduler.queue, (sliderDance && !randomSliderDance) || (randomSliderDance && rand.Intn(2) == 0))
 	}
 
 	// Convert spinners to pseudo spinners that have beginning and ending angles, simplifies mover codes as well
@@ -103,17 +110,46 @@ func (scheduler *GenericScheduler) Init(objs []objects.IHitObject, diff *difficu
 		}
 	}
 
+	if len(scheduler.queue) == 0 {
+		scheduler.resetEmptyQueue()
+		return
+	}
+
 	if initKeys {
 		scheduler.input = input.NewNaturalInputProcessor(scheduler.queue, cursor, scheduler.mover, diff.GetSpeed())
 	}
 
 	scheduler.queue = append([]objects.IHitObject{objects.DummyCircle(vector.NewVec2f(100, 100), -500)}, scheduler.queue...)
 
-	scheduler.cursor.SetPos(vector.NewVec2f(100, 100))
-	scheduler.cursor.Update(0)
+	if scheduler.cursor != nil {
+		scheduler.cursor.SetPos(vector.NewVec2f(100, 100))
+		scheduler.cursor.Update(0)
+	}
 
 	toRemove := scheduler.mover.SetObjects(scheduler.queue) - 1
+	if toRemove < 0 {
+		toRemove = 0
+	} else if toRemove > len(scheduler.queue) {
+		toRemove = len(scheduler.queue)
+	}
 	scheduler.queue = scheduler.queue[toRemove:]
+}
+
+// resetEmptyQueue clears queued objects and input state on an empty queue and
+// positions a non-nil cursor at the default start point.
+func (scheduler *GenericScheduler) resetEmptyQueue() {
+	scheduler.queue = nil
+	scheduler.input = nil
+
+	if scheduler.cursor != nil {
+		scheduler.cursor.SetPos(vector.NewVec2f(100, 100))
+		scheduler.cursor.Update(0)
+	}
+}
+
+func sliderDanceSettingsForIndex(index int) (sliderDance, randomSliderDance bool) {
+	config := settings.CursorDance.MoverAt(index)
+	return config.SliderDance, config.RandomSliderDance
 }
 
 func (scheduler *GenericScheduler) Update(time float64) {
@@ -157,6 +193,12 @@ func (scheduler *GenericScheduler) Update(time float64) {
 
 				if upperLimit-i > 1 {
 					toRemove = scheduler.mover.SetObjects(scheduler.queue[i:upperLimit]) - 1
+					maxRemove := upperLimit - i
+					if toRemove < 1 {
+						toRemove = 1
+					} else if toRemove > maxRemove {
+						toRemove = maxRemove
+					}
 				}
 
 				scheduler.queue = append(scheduler.queue[:i], scheduler.queue[i+toRemove:]...)
