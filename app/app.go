@@ -861,7 +861,13 @@ func run() {
 		gcontext.SetSwapInterval(1)
 		lastVSync = true
 
-		bass.Init(settings.RECORD)
+		if screenshotMode {
+			// Screenshot mode still uses the offscreen BASS path, but it does not
+			// render audio, so a missing mixer must not abort the capture.
+			bass.InitAllowMissingMixer(settings.RECORD)
+		} else {
+			bass.Init(settings.RECORD)
+		}
 		audio.LoadSamples()
 
 		if settings.PLAY || !settings.KNOCKOUT || allowDA {

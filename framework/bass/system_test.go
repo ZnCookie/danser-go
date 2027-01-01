@@ -1,6 +1,10 @@
 package bass
 
 import (
+	"bytes"
+	"fmt"
+	"log"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -582,4 +586,144 @@ func sampleChannelUsable(ch *SampleChannel) bool {
 	defer loopMu.Unlock()
 
 	return !ch.freed && ch.channel != 0 && ch.generation == bassEpoch
+}
+
+func TestCreateMasterMixerFailureHandling(t *testing.T) {
+	orig := mixerStreamCreate
+	t.Cleanup(func() { mixerStreamCreate = orig })
+
+	mixerStreamCreate = func(rate, channels int, flags uint32) uint32 {
+		if channels != 2 {
+			t.Errorf("mixer stream requested with %d channels, want 2", channels)
+		}
+		return 0
+	}
+
+	t.Run("required mixer panics with BASS error", func(t *testing.T) {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("createMasterMixer did not panic when the mixer is required")
+			}
+			msg, ok := r.(string)
+			if !ok || !strings.Contains(msg, "Failed to run BASS, error id:") {
+				t.Fatalf("panic = %v, want a BASS error message", r)
+			}
+		}()
+
+		createMasterMixer(48000, true, true, 0)
+	})
+
+	t.Run("missing mixer warns for offscreen screenshots", func(t *testing.T) {
+		var buf bytes.Buffer
+		origWriter := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(origWriter) })
+
+		if got := createMasterMixer(48000, true, false, 0); got != 0 {
+			t.Fatalf("createMasterMixer() = %d, want 0", got)
+		}
+		if out := buf.String(); !strings.Contains(out, "failed to create the BASS mixer stream") {
+			t.Fatalf("log = %q, want the mixer warning", out)
+		}
+	})
+
+	t.Run("missing mixer warns for interactive playback", func(t *testing.T) {
+		var buf bytes.Buffer
+		origWriter := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(origWriter) })
+
+		if got := createMasterMixer(44100, false, false, 0); got != 0 {
+			t.Fatalf("createMasterMixer() = %d, want 0", got)
+		}
+		if out := buf.String(); !strings.Contains(out, "failed to create the BASS mixer stream") {
+			t.Fatalf("log = %q, want the mixer warning", out)
+		}
+	})
+}
+
+func TestInitAndInitAllowMissingMixerWiringAndFreeOnPanic(t *testing.T) {
+	Close()
+	t.Cleanup(Close)
+
+	bassMu.Lock()
+	origSampleRate := sampleRate
+	bassMu.Unlock()
+	t.Cleanup(func() {
+		bassMu.Lock()
+		sampleRate = origSampleRate
+		bassMu.Unlock()
+	})
+
+	origCreate := mixerStreamCreate
+	t.Cleanup(func() { mixerStreamCreate = origCreate })
+
+	bassMu.Lock()
+	beforeEpoch := bassEpoch
+	bassMu.Unlock()
+
+	staleLoop := &SampleChannel{channel: 4242}
+	loopMu.Lock()
+	loopingStreams[staleLoop] = 1
+	loopMu.Unlock()
+
+	// Inject mixer creation failure: Init(true) must panic with BASS error text
+	// AND call BASS_Free so a subsequent Init(true) succeeds cleanly.
+	mixerStreamCreate = func(rate, channels int, flags uint32) uint32 { return 0 }
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		Init(true)
+	}()
+	if recovered == nil {
+		t.Fatal("Init(true) did not panic when mixer creation failed")
+	}
+	if msg := fmt.Sprint(recovered); !strings.Contains(msg, "Failed to run BASS, error id:") {
+		t.Fatalf("Init(true) panic = %q, want BASS error message", msg)
+	}
+	if bassIsInitialized() {
+		t.Fatal("BASS marked initialized after Init(true) mixer panic")
+	}
+
+	bassMu.Lock()
+	afterEpoch := bassEpoch
+	bassMu.Unlock()
+	if afterEpoch != beforeEpoch+1 {
+		t.Fatalf("bassEpoch after mixer panic = %d, want %d", afterEpoch, beforeEpoch+1)
+	}
+	loopMu.Lock()
+	_, stillTracked := loopingStreams[staleLoop]
+	loopLen := len(loopingStreams)
+	staleFreed := staleLoop.freed
+	loopMu.Unlock()
+	if stillTracked || loopLen != 0 || !staleFreed {
+		t.Fatalf("mixer panic cleanup: tracked=%v len=%d freed=%v, want false/0/true", stillTracked, loopLen, staleFreed)
+	}
+
+	// InitAllowMissingMixer(true) must tolerate mixer creation failure without
+	// panicking and leave BASS initialized (proving BASS_Free ran after the
+	// earlier panic, otherwise BASS_Init would fail with BASS_ERROR_ALREADY).
+	var buf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origWriter) })
+
+	InitAllowMissingMixer(true)
+	if !bassIsInitialized() {
+		t.Fatal("InitAllowMissingMixer(true) did not initialize BASS")
+	}
+	if !strings.Contains(buf.String(), "failed to create the BASS mixer stream") {
+		t.Fatalf("InitAllowMissingMixer(true) log = %q, want mixer warning", buf.String())
+	}
+	Close()
+
+	// Normal Init(true) after restoring mixerStreamCreate must also succeed.
+	mixerStreamCreate = origCreate
+	Init(true)
+	if !bassIsInitialized() {
+		t.Fatal("Init(true) failed after recovering from earlier mixer panic")
+	}
+	Close()
 }

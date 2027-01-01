@@ -66,9 +66,28 @@ func withInitRLock(fn func()) bool {
 
 var sampleRate = 44100
 
+// Init initializes BASS. For offscreen runs a failed master mixer is fatal,
+// because recording and audio-rendering runs exist to render audio; interactive
+// playback keeps running without sound.
 func Init(offscreen bool) {
+	initBass(offscreen, offscreen)
+}
+
+// InitAllowMissingMixer is like Init but treats a failed master mixer as a
+// warning. It is used by offscreen modes that do not render audio, such as -ss
+// screenshots.
+func InitAllowMissingMixer(offscreen bool) {
+	initBass(offscreen, false)
+}
+
+func initBass(offscreen, requireMixer bool) {
 	bassMu.Lock()
 	defer bassMu.Unlock()
+
+	// BASS error codes are per-thread; keep initialization on one OS thread so
+	// GetError() reports the error from the BASS call that just failed.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if initialized {
 		panic("Failed to run BASS, error id: 14, message: BASS_ERROR_ALREADY")
@@ -133,13 +152,16 @@ func Init(offscreen bool) {
 			log.Println("BASS Audio Latency: ", fmt.Sprintf("%dms", getLatency()))
 		}
 
-		mixer := C.BASS_Mixer_StreamCreate(C.DWORD(sampleRate), 2, C.DWORD(mixerFlags))
-		C.BASS_ChannelSetAttribute(mixer, C.BASS_ATTRIB_BUFFER, 0)
-		C.BASS_ChannelSetDevice(mixer, C.BASS_GetDevice())
-
-		if !offscreen {
-			C.BASS_ChannelPlay(mixer, 0)
-		}
+		var mixer C.HSTREAM
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					freeBASSResourcesLocked()
+					panic(r)
+				}
+			}()
+			mixer = C.HSTREAM(createMasterMixer(sampleRate, offscreen, requireMixer, uint32(mixerFlags)))
+		}()
 
 		masterMixer = mixer
 		initialized = true
@@ -147,6 +169,60 @@ func Init(offscreen bool) {
 		err := GetError()
 		panic(fmt.Sprintf("Failed to run BASS, error id: %d, message: %s", err, err.Message()))
 	}
+}
+
+// mixerStreamCreate creates the master mixer stream. It is a variable so tests
+// can inject a creation failure without an audio device.
+var mixerStreamCreate = func(rate, channels int, flags uint32) uint32 {
+	return uint32(C.BASS_Mixer_StreamCreate(C.DWORD(rate), C.DWORD(channels), C.DWORD(flags)))
+}
+
+// createMasterMixer creates and configures the master mixer stream. A zero
+// handle turns every later BASS call into a silent no-op, so it is fatal when
+// requireMixer is true (recording/audio-rendering runs would otherwise finish
+// without audio while reporting a healthy initialization). Otherwise it is
+// logged as a warning and playback continues without sound. The warning and
+// panic include the BASS error from the failed creation call.
+func createMasterMixer(rate int, offscreen, requireMixer bool, flags uint32) uint32 {
+	mixer := mixerStreamCreate(rate, 2, flags)
+	if mixer == 0 {
+		err := GetError()
+		if requireMixer {
+			panic(fmt.Sprintf("Failed to run BASS, error id: %d, message: %s", err, err.Message()))
+		}
+
+		log.Printf("WARNING: failed to create the BASS mixer stream, error id: %d, message: %s", err, err.Message())
+		return 0
+	}
+
+	C.BASS_ChannelSetAttribute(C.HSTREAM(mixer), C.BASS_ATTRIB_BUFFER, 0)
+	C.BASS_ChannelSetDevice(C.HSTREAM(mixer), C.BASS_GetDevice())
+
+	if !offscreen {
+		C.BASS_ChannelPlay(C.HSTREAM(mixer), 0)
+	}
+
+	return mixer
+}
+
+// freeBASSResourcesLocked releases the BASS instance and invalidates the
+// sample-channel bookkeeping that references it. The caller must hold bassMu.
+// It is shared by Close and the mixer-creation panic path so a failed Init
+// still advances the epoch and marks tracked loops freed before BASS_Free.
+func freeBASSResourcesLocked() {
+	bassEpoch++
+
+	// BASS_Free below releases every stream. Mark tracked loop channels freed
+	// so StopLoops/StopSample never pass their stale handles to BASS after a
+	// later Init. Lock ordering: always bassMu -> loopMu.
+	loopMu.Lock()
+	for channel := range loopingStreams {
+		channel.freed = true
+	}
+	clear(loopingStreams)
+	loopMu.Unlock()
+
+	C.BASS_Free()
 }
 
 // Close frees BASS resources and open file handles if Init succeeded.
@@ -161,19 +237,7 @@ func Close() {
 	masterMixer = 0
 	// Invalidates every SampleChannel from this BASS instance, including
 	// untracked non-loop channels.
-	bassEpoch++
-
-	// BASS_Free below releases every stream. Mark tracked loop channels freed
-	// so StopLoops/StopSample never pass their stale handles to BASS after a
-	// later Init. Lock ordering: always bassMu -> loopMu.
-	loopMu.Lock()
-	for channel := range loopingStreams {
-		channel.freed = true
-	}
-	clear(loopingStreams)
-	loopMu.Unlock()
-
-	C.BASS_Free()
+	freeBASSResourcesLocked()
 }
 
 func parseVersion(version int) string {
