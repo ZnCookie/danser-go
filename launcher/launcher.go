@@ -490,7 +490,7 @@ func (l *launcher) startContext() {
 	// fatal profile load failure leaves launcher.json untouched on disk.
 	saveLauncherConfig()
 
-	settings.General.OsuSongsDir = c.General.OsuSongsDir
+	settings.General.SetSongsDir(c.General.OsuSongsDir)
 	settings.General.OsuLazerRealmPath = c.General.OsuLazerRealmPath
 
 	l.currentConfig = c

@@ -34,11 +34,13 @@ var nameSplitter = regexp.MustCompile(`[A-Z]+[^A-Z]*`)
 type settingsEditor struct {
 	*popup
 
-	searchCache  map[string]int
-	scrollTo     string
-	blockSearch  bool
-	searchString string
-	lastLang     string
+	searchCache      map[string]int
+	scrollTo         string
+	blockSearch      bool
+	searchString     string
+	lastLang         string
+	syncedSkinsDir   string
+	syncedReplaysDir string
 
 	current  *settings.Config
 	combined *settings.CombinedConfig
@@ -75,6 +77,10 @@ func newSettingsEditor(config *settings.Config) *settingsEditor {
 
 	editor.current = config
 	editor.combined = config.GetCombined()
+	if editor.combined != nil && editor.combined.General != nil {
+		editor.syncedSkinsDir = editor.combined.General.OsuSkinsDir
+		editor.syncedReplaysDir = editor.combined.General.OsuReplaysDir
+	}
 	editor.lastLang = i18n.GetLanguage()
 
 	editor.search()
@@ -102,6 +108,38 @@ func (editor *settingsEditor) setSaveListener(saveListener func()) {
 	editor.saveListener = saveListener
 }
 
+// prepareDirCaches mirrors the editor's skins directory into the global settings
+// and invalidates resolved directory caches when the edited values actually
+// change. Without the resets, settings.SkinOptions keeps serving the previously
+// loaded skins directory and the launcher keeps listing the previous replays
+// directory until the launcher restarts. drawEditor calls it every frame;
+// prepareDirCaches itself does not touch ImGui, so it can be tested without an
+// ImGui context.
+func (editor *settingsEditor) prepareDirCaches() {
+	if editor == nil || editor.combined == nil || editor.combined.General == nil {
+		return
+	}
+
+	general := editor.combined.General
+
+	if settings.General != nil {
+		target := general.OsuSkinsDir
+		// Update OsuSkinsDir and clear the resolved cache under General's mutex so
+		// concurrent GetSkinsDir callers cannot race or cache a stale directory.
+		// Checking syncedSkinsDir as well handles the case where General aliases
+		// editor.combined.General and the field changed before this check.
+		if editor.syncedSkinsDir != target || settings.General.OsuSkinsDir != target {
+			editor.syncedSkinsDir = target
+			settings.General.SetSkinsDir(target)
+		}
+	}
+
+	if replaysTarget := general.OsuReplaysDir; editor.syncedReplaysDir != replaysTarget {
+		editor.syncedReplaysDir = replaysTarget
+		general.ResetReplaysDirCache()
+	}
+}
+
 func (editor *settingsEditor) drawEditor() {
 	if curLang := i18n.GetLanguage(); editor.lastLang != curLang {
 		editor.lastLang = curLang
@@ -110,7 +148,7 @@ func (editor *settingsEditor) drawEditor() {
 
 	imgui.PushItemFlag(imgui.ItemFlags(imgui.ItemFlagsDisabled), false)
 
-	settings.General.OsuSkinsDir = editor.combined.General.OsuSkinsDir
+	editor.prepareDirCaches()
 
 	imgui.PushStyleColorVec4(imgui.ColWindowBg, vec4(0, 0, 0, .9))
 	imgui.PushStyleColorVec4(imgui.ColFrameBg, vec4(.2, .2, .2, 1))
