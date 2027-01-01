@@ -229,12 +229,8 @@ clang -O3 -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -D LAUNCHER -o "$BUIL
 rm -f "$BUILD_DIR/danser-core.h"
 
 echo "=== Copying native dependencies ==="
-for dep in "${required_deps[@]}"; do
-  case "$dep" in
-    ffmpeg/*|*.dylib|kosmickrisp_mesa_icd.json) continue ;;
-    *) cp -fL "$DEPS_DIR/$dep" "$BUILD_DIR/$dep" ;;
-  esac
-done
+# required_deps only guards presence above; every entry is copied by one of the
+# dedicated steps below (dylibs, dri/, kosmickrisp ICD, ffmpeg binaries, licenses).
 for f in "$DEPS_DIR"/*.dylib; do
   [[ -f "$f" && ! -L "$f" ]] || continue
   cp -f "$f" "$BUILD_DIR/"
