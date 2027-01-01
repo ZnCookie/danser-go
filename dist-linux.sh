@@ -77,7 +77,7 @@ gcc -no-pie --verbose -O3 -D LAUNCHER -o "$BUILD_DIR/danser" -I. cmain/main_dans
 
 rm -f "$BUILD_DIR/danser-core.h"
 
-go run tools/ffmpeg/ffmpeg.go "$BUILD_DIR/"
+FFMPEG_ARCHIVE_REQUIRE_CHECKSUM=1 go run tools/ffmpeg/ffmpeg.go "$BUILD_DIR/"
 
 mkdir -p "$TARGET_DIR"
 

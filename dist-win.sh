@@ -151,7 +151,7 @@ $CC --verbose -O3 -D LAUNCHER -o "$BUILD_DIR/danser.exe" -I. cmain/main_danser.c
 
 rm -f "$BUILD_DIR/danser.syso" "$BUILD_DIR/danser-core.h"
 
-go run tools/ffmpeg/ffmpeg.go "$BUILD_DIR/"
+FFMPEG_ARCHIVE_REQUIRE_CHECKSUM=1 go run tools/ffmpeg/ffmpeg.go "$BUILD_DIR/"
 
 fi
 
