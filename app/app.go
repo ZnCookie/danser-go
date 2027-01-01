@@ -1179,7 +1179,11 @@ func mainLoopNormal() {
 					settings.DIVIDES += 1
 				case "O":
 					if event.Mod&sdl.KMOD_CTRL > 0 {
-						log.Println("Launcher: Open settings")
+						if token := strings.TrimSpace(os.Getenv("DANSER_OPEN_SETTINGS_TOKEN")); token != "" {
+							log.Println("Launcher: Open settings", token)
+						} else {
+							log.Println("Launcher: Open settings")
+						}
 					}
 				default:
 					if event.Name == settings.Input.ScreenshotKey {
