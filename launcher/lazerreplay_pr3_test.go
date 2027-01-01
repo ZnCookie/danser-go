@@ -1,8 +1,11 @@
 package launcher
 
 import (
+	"bytes"
 	stdctx "context"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,6 +158,12 @@ func TestLazerReplayAvailabilityMatchesLoadableMaps(t *testing.T) {
 
 func TestBackfillLazerReplayMD5sMatchesEmbeddedOSRAndCaps(t *testing.T) {
 	isolateLauncherConfig(t)
+
+	var buf bytes.Buffer
+	origLogWriter := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origLogWriter) })
+
 	md5 := "0123456789abcdef0123456789abcdef"
 	loadable := []lazer.Beatmap{{Hash: "real-sha", MD5Hash: md5, Title: "Song", Artist: "A", DifficultyName: "Easy"}}
 
@@ -182,18 +191,22 @@ func TestBackfillLazerReplayMD5sMatchesEmbeddedOSRAndCaps(t *testing.T) {
 	}
 
 	// Missing/unparseable .osr paths are bounded by maxFallbackOSRParses.
+	missingDir := t.TempDir()
 	many := make([]lazer.Score, maxFallbackOSRParses+50)
 	for i := range many {
 		many[i] = lazer.Score{
 			ID:           "m",
 			RulesetShort: "osu",
 			BeatmapHash:  "nonmatching",
-			Replay:       lazer.FileRef{Filename: "missing.osr", Path: filepath.Join(t.TempDir(), "nope.osr"), Exists: true},
+			Replay:       lazer.FileRef{Filename: "missing.osr", Path: filepath.Join(missingDir, "nope.osr"), Exists: true},
 		}
 	}
 	parsed, err = backfillLazerReplayMD5s(stdctx.Background(), many, loadable)
 	if err != nil || parsed != maxFallbackOSRParses {
 		t.Fatalf("bounded backfill parsed=%d err=%v, want %d", parsed, err, maxFallbackOSRParses)
+	}
+	if out := buf.String(); strings.Count(out, "Failed to parse") != 1 {
+		t.Fatalf("bounded backfill logged %d summaries, want exactly 1: %s", strings.Count(out, "Failed to parse"), out)
 	}
 
 	ctx, cancel := stdctx.WithCancel(stdctx.Background())
@@ -201,6 +214,208 @@ func TestBackfillLazerReplayMD5sMatchesEmbeddedOSRAndCaps(t *testing.T) {
 	parsed, err = backfillLazerReplayMD5s(ctx, many, loadable)
 	if !errors.Is(err, stdctx.Canceled) || parsed != 0 {
 		t.Fatalf("cancelled backfill parsed=%d err=%v, want 0, Canceled", parsed, err)
+	}
+}
+
+func TestBackfillLazerReplayMD5sLogsBoundedFailureSamples(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	var buf bytes.Buffer
+	origLogWriter := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origLogWriter) })
+
+	dir := t.TempDir()
+	scores := make([]lazer.Score, 5)
+	for i := range scores {
+		name := fmt.Sprintf("missing-%d.osr", i)
+		scores[i] = lazer.Score{
+			ID:           name,
+			RulesetShort: "osu",
+			BeatmapHash:  "nonmatching",
+			Replay:       lazer.FileRef{Filename: name, Path: filepath.Join(dir, name), Exists: true},
+		}
+	}
+
+	parsed, err := backfillLazerReplayMD5s(stdctx.Background(), scores, nil)
+	if err != nil || parsed != len(scores) {
+		t.Fatalf("backfill parsed=%d err=%v, want %d, nil", parsed, err, len(scores))
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "Failed to parse 5 of 5 attempted local .osr files") {
+		t.Fatalf("log missing summary count: %s", out)
+	}
+	for i := 0; i < 3; i++ {
+		name := fmt.Sprintf("missing-%d.osr", i)
+		if !strings.Contains(out, name) {
+			t.Errorf("log missing sample %q: %s", name, out)
+		}
+	}
+	for i := 3; i < len(scores); i++ {
+		name := fmt.Sprintf("missing-%d.osr", i)
+		if strings.Contains(out, name) {
+			t.Errorf("log exceeded sample limit with %q: %s", name, out)
+		}
+	}
+
+	// Failure samples must not leak the user's data directory.
+	if strings.Contains(out, dir) {
+		t.Errorf("log leaked the absolute data directory %q: %s", dir, out)
+	}
+	if !strings.Contains(out, "showing 3 of 5 failures") {
+		t.Errorf("log does not state how many failures are shown: %s", out)
+	}
+}
+
+func TestBackfillLazerReplayMD5sLogsMixedFailuresOnce(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	var buf bytes.Buffer
+	origLogWriter := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origLogWriter) })
+
+	md5 := "0123456789abcdef0123456789abcdef"
+	osrPath := filepath.Join(t.TempDir(), "good.osr")
+	writeSyntheticOSR(t, osrPath, md5)
+
+	missingDir := t.TempDir()
+	scores := []lazer.Score{
+		{
+			ID:           "good",
+			RulesetShort: "osu",
+			BeatmapHash:  "nonmatching",
+			Replay:       lazer.FileRef{Filename: "good.osr", Path: osrPath, Exists: true},
+		},
+		{
+			ID:           "missing-1",
+			RulesetShort: "osu",
+			BeatmapHash:  "nonmatching",
+			Replay:       lazer.FileRef{Filename: "missing-1.osr", Path: filepath.Join(missingDir, "missing-1.osr"), Exists: true},
+		},
+		{
+			ID:           "missing-2",
+			RulesetShort: "osu",
+			BeatmapHash:  "nonmatching",
+			Replay:       lazer.FileRef{Filename: "missing-2.osr", Path: filepath.Join(missingDir, "missing-2.osr"), Exists: true},
+		},
+	}
+
+	parsed, err := backfillLazerReplayMD5s(stdctx.Background(), scores, nil)
+	if err != nil || parsed != 3 {
+		t.Fatalf("backfill parsed=%d err=%v, want 3, nil", parsed, err)
+	}
+
+	if scores[0].ReplayInfo == nil {
+		t.Fatal("valid .osr did not populate ReplayInfo")
+	}
+	if scores[1].ReplayInfo != nil || scores[2].ReplayInfo != nil {
+		t.Fatal("unparseable .osr files populated ReplayInfo")
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "Failed to parse 2 of 3 attempted local .osr files") {
+		t.Fatalf("log missing mixed summary count: %s", out)
+	}
+	if count := strings.Count(out, "Failed to parse"); count != 1 {
+		t.Fatalf("failure summary logged %d times, want 1: %s", count, out)
+	}
+	if strings.Contains(out, "good.osr") {
+		t.Fatalf("log sampled a successfully parsed file: %s", out)
+	}
+}
+
+func TestBackfillLazerReplayMD5sLogsNothingOnFullSuccess(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	var buf bytes.Buffer
+	origLogWriter := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origLogWriter) })
+
+	md5 := "0123456789abcdef0123456789abcdef"
+	dir := t.TempDir()
+	scores := make([]lazer.Score, 2)
+	for i := range scores {
+		name := fmt.Sprintf("good-%d.osr", i)
+		path := filepath.Join(dir, name)
+		writeSyntheticOSR(t, path, md5)
+		scores[i] = lazer.Score{
+			ID:           name,
+			RulesetShort: "osu",
+			BeatmapHash:  "nonmatching",
+			Replay:       lazer.FileRef{Filename: name, Path: path, Exists: true},
+		}
+	}
+
+	parsed, err := backfillLazerReplayMD5s(stdctx.Background(), scores, nil)
+	if err != nil || parsed != 2 {
+		t.Fatalf("backfill parsed=%d err=%v, want 2, nil", parsed, err)
+	}
+	for i := range scores {
+		if scores[i].ReplayInfo == nil {
+			t.Fatalf("score %d has no ReplayInfo", i)
+		}
+	}
+
+	if out := buf.String(); strings.Contains(out, "Failed to parse") {
+		t.Fatalf("unexpected failure log on full success: %s", out)
+	}
+}
+
+// cancelAfterChecksContext reports Canceled once it has allowed a fixed number
+// of nil Err results. backfillLazerReplayMD5s checks the context once per
+// candidate, so this cancels the listing after a bounded number of failed .osr
+// parses without relying on a specific total number of Err calls.
+type cancelAfterChecksContext struct {
+	stdctx.Context
+	checks int
+	allow  int
+}
+
+func (c *cancelAfterChecksContext) Err() error {
+	if c.checks >= c.allow {
+		return stdctx.Canceled
+	}
+	c.checks++
+	return nil
+}
+
+func TestBackfillLazerReplayMD5sLogsFailuresOnContextCancel(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	var buf bytes.Buffer
+	origLogWriter := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origLogWriter) })
+
+	dir := t.TempDir()
+	scores := make([]lazer.Score, 2)
+	for i := range scores {
+		name := fmt.Sprintf("missing-%d.osr", i)
+		scores[i] = lazer.Score{
+			ID:           name,
+			RulesetShort: "osu",
+			BeatmapHash:  "nonmatching",
+			Replay:       lazer.FileRef{Filename: name, Path: filepath.Join(dir, name), Exists: true},
+		}
+	}
+
+	ctx := &cancelAfterChecksContext{Context: stdctx.Background(), allow: 1}
+	parsed, err := backfillLazerReplayMD5s(ctx, scores, nil)
+	if !errors.Is(err, stdctx.Canceled) {
+		t.Fatalf("backfill err=%v, want Canceled", err)
+	}
+	// At least one candidate must be attempted before cancellation so the
+	// deferred summary has something to report.
+	if parsed < 1 || parsed > len(scores) {
+		t.Fatalf("backfill parsed=%d, want between 1 and %d", parsed, len(scores))
+	}
+
+	wantSummary := fmt.Sprintf("Failed to parse %d of %d attempted local .osr files", parsed, parsed)
+	if out := buf.String(); !strings.Contains(out, wantSummary) {
+		t.Fatalf("log missing summary on context cancel: %s", out)
 	}
 }
 
@@ -213,4 +428,91 @@ func TestLazerReplayPopupSelectUnavailableEntry(t *testing.T) {
 	if !errors.Is(p.selectErr, errLazerBeatmapUnavailable) || p.selecting {
 		t.Fatalf("selectEntry on unavailable row: selectErr=%v selecting=%v", p.selectErr, p.selecting)
 	}
+}
+
+// Lazer's files directory stores replays under their content hash, so failure
+// samples must show the realm filename instead of the hash, without leaking the
+// data directory.
+func TestBackfillLazerReplayMD5sUsesRealmFileNameInFailureSamples(t *testing.T) {
+	isolateLauncherConfig(t)
+
+	var buf bytes.Buffer
+	origLogWriter := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origLogWriter) })
+
+	dir := t.TempDir()
+	hash := strings.Repeat("a", 64)
+	hashPath := filepath.Join(dir, hash[:1], hash[:2], hash)
+
+	t.Run("missing file", func(t *testing.T) {
+		buf.Reset()
+		scores := []lazer.Score{
+			{
+				ID:           "missing",
+				RulesetShort: "osu",
+				BeatmapHash:  "nonmatching",
+				Replay: lazer.FileRef{
+					Filename: "My Replay.osr",
+					Path:     hashPath,
+					Exists:   true,
+				},
+			},
+		}
+
+		parsed, err := backfillLazerReplayMD5s(stdctx.Background(), scores, nil)
+		if err != nil || parsed != 1 {
+			t.Fatalf("backfill parsed=%d err=%v, want 1, nil", parsed, err)
+		}
+
+		out := buf.String()
+		if !strings.Contains(out, "open My Replay.osr:") {
+			t.Fatalf("log does not name the realm replay file: %s", out)
+		}
+		if strings.Contains(out, dir) {
+			t.Errorf("log leaked the absolute data directory %q: %s", dir, out)
+		}
+		if strings.Contains(out, hash) {
+			t.Errorf("log shows the hashed file name instead of the realm filename: %s", out)
+		}
+	})
+
+	t.Run("corrupt file", func(t *testing.T) {
+		buf.Reset()
+		if err := os.MkdirAll(filepath.Dir(hashPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(hashPath, []byte("not a replay"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		scores := []lazer.Score{
+			{
+				ID:           "corrupt",
+				RulesetShort: "osu",
+				BeatmapHash:  "nonmatching",
+				Replay: lazer.FileRef{
+					Filename: "Broken Replay.osr",
+					Path:     hashPath,
+					Exists:   true,
+				},
+			},
+		}
+
+		parsed, err := backfillLazerReplayMD5s(stdctx.Background(), scores, nil)
+		if err != nil || parsed != 1 {
+			t.Fatalf("backfill parsed=%d err=%v, want 1, nil", parsed, err)
+		}
+
+		out := buf.String()
+		if !strings.Contains(out, "Broken Replay.osr") {
+			t.Fatalf("log does not name the realm replay file: %s", out)
+		}
+		if strings.Contains(out, dir) {
+			t.Errorf("log leaked the absolute data directory %q: %s", dir, out)
+		}
+		if strings.Contains(out, hash) {
+			t.Errorf("log shows the hashed file name instead of the realm filename: %s", out)
+		}
+	})
 }

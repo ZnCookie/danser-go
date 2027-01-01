@@ -4,7 +4,9 @@ import (
 	"cmp"
 	stdctx "context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"path/filepath"
 	"slices"
@@ -481,7 +483,8 @@ func loadLazerReplayEntriesContext(ctx stdctx.Context, realmPath, cacheRoot stri
 
 // backfillLazerReplayMD5s fills missing ReplayInfo from local .osr files for
 // scores whose BeatmapHash does not already match a loadable map. At most
-// maxFallbackOSRParses files are parsed per call. Returns number parsed.
+// maxFallbackOSRParses files are attempted per call. It returns the number of
+// local .osr files attempted, including files that failed to parse.
 func backfillLazerReplayMD5s(ctx stdctx.Context, scores []lazer.Score, loadable []lazer.Beatmap) (int, error) {
 	if ctx == nil {
 		ctx = stdctx.Background()
@@ -498,7 +501,17 @@ func backfillLazerReplayMD5s(ctx stdctx.Context, scores []lazer.Score, loadable 
 		}
 	}
 
-	parses := 0
+	attempted := 0
+	failed := 0
+	const maxFailureSamples = 3
+	var failureSamples []string
+	defer func() {
+		if failed > 0 {
+			log.Printf("Failed to parse %d of %d attempted local .osr files, keeping realm score metadata for those entries (showing %d of %d failures): %s",
+				failed, attempted, len(failureSamples), failed, strings.Join(failureSamples, "; "))
+		}
+	}()
+
 	for i := range scores {
 		sc := &scores[i]
 		if !strings.EqualFold(sc.RulesetShort, "osu") || !sc.Replay.Exists || sc.Replay.Filename == "" || !strings.EqualFold(filepath.Ext(sc.Replay.Filename), ".osr") {
@@ -519,18 +532,63 @@ func backfillLazerReplayMD5s(ctx stdctx.Context, scores []lazer.Score, loadable 
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return parses, err
+			return attempted, err
 		}
-		if parses >= maxFallbackOSRParses {
+		if attempted >= maxFallbackOSRParses {
 			break
 		}
-		parses++
+		attempted++
 		info, parseErr := lazer.ParseReplayInfo(sc.Replay.Path)
-		if parseErr == nil && info != nil {
+		if parseErr != nil {
+			failed++
+			if len(failureSamples) < maxFailureSamples {
+				failureSamples = append(failureSamples, shortReplayParseError(parseErr, sc.Replay.Filename, sc.Replay.Path))
+			}
+			continue
+		}
+		if info != nil {
 			sc.ReplayInfo = info
 		}
 	}
-	return parses, nil
+
+	return attempted, nil
+}
+
+// shortReplayParseError trims a parse error down to something that can be
+// logged without leaking the user's data directory. os.Open errors embed the
+// full path, and Lazer's file paths end in the content hash, so the realm
+// filename is shown instead of the hash where available (falling back to the
+// path's base name). Any line breaks are flattened so one failure cannot split
+// the single summary log line.
+func shortReplayParseError(err error, realmFileName, path string) string {
+	msg := err.Error()
+
+	name := strings.TrimSpace(realmFileName)
+	if name != "" {
+		name = filepath.Base(name)
+	}
+	if name == "." || name == string(filepath.Separator) {
+		name = ""
+	}
+
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Path != "" {
+		base := filepath.Base(pathErr.Path)
+		if name == "" {
+			name = base
+		}
+
+		msg = fmt.Sprintf("%s %s: %s", pathErr.Op, name, pathErr.Err)
+	} else if name != "" && path != "" {
+		if base := filepath.Base(path); base != "" && base != name {
+			msg = strings.ReplaceAll(msg, base, name)
+		}
+	}
+
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+
+	return msg
 }
 
 // replayLookupMD5 resolves the beatmap MD5 to match for a replay, preferring
