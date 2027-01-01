@@ -82,6 +82,14 @@ func (stat *Stat) compile() bool {
 
 	flds := compiled.FindAllString(stat.config.Template, -1)
 
+	type rollingSpec struct {
+		field    string
+		decimals int
+		toStr    bool
+	}
+
+	var rolling []rollingSpec
+
 	if flds != nil && len(flds) > 0 {
 		for _, fld := range flds {
 			extracted := fld[2:]
@@ -102,12 +110,18 @@ func (stat *Stat) compile() bool {
 					return false
 				}
 
-				stat.display.registerRollingValue(spl[0], decimals, strings.HasSuffix(spl[1], "S"))
+				rolling = append(rolling, rollingSpec{field: spl[0], decimals: decimals, toStr: strings.HasSuffix(spl[1], "S")})
 			}
 		}
 	}
 
 	stat.refreshText()
+
+	// Only register rolling counters once every field compiled and the initial
+	// text rendered, so a failed Stat never leaves orphan counters behind.
+	for _, spec := range rolling {
+		stat.display.registerRollingValue(spec.field, spec.decimals, spec.toStr)
+	}
 
 	return true
 }
@@ -156,21 +170,24 @@ func (stat *Stat) refreshText() {
 
 	stat.metrics = vector.NewVec2d(0, fntSize*float64(len(stat.generatedText)))
 
-	for i := range stat.generatedText {
-		stat.metrics.X = max(stat.metrics.X, fnt.GetWidthMonospaced(fntSize, stat.generatedText[i]))
+	if fnt != nil {
+		for i := range stat.generatedText {
+			stat.metrics.X = max(stat.metrics.X, fnt.GetWidthMonospaced(fntSize, stat.generatedText[i]))
+		}
 	}
 }
 
 func (stat *Stat) Draw(batch *batch.QuadBatch, alpha float64, sclWidth, sclHeight float64) {
-	stat.mtx.Lock()
+	func() {
+		stat.mtx.Lock()
+		defer stat.mtx.Unlock()
 
-	if stat.dirty {
-		stat.refreshText()
+		if stat.dirty {
+			stat.refreshText()
 
-		stat.dirty = false
-	}
-
-	stat.mtx.Unlock()
+			stat.dirty = false
+		}
+	}()
 
 	batch.ResetTransform()
 
@@ -181,6 +198,9 @@ func (stat *Stat) Draw(batch *batch.QuadBatch, alpha float64, sclWidth, sclHeigh
 	}
 
 	fnt := font.GetFont("HUDFont")
+	if fnt == nil {
+		return
+	}
 	fntSize := stat.config.Size
 
 	position := vector.NewVec2d(sclWidth, sclHeight).Mult(stat.anchor).AddS(stat.config.XPosition, stat.config.YPosition).Sub(stat.metrics.Mult(stat.origin))

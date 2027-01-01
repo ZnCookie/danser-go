@@ -157,6 +157,7 @@ type Player struct {
 	disposeDoneClosed     bool
 	disposeOK             bool
 	mediaStopOnce         sync.Once
+	overlayDisposeOnce    sync.Once
 }
 
 type timedRangeObject interface {
@@ -1475,6 +1476,12 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 	player.disposeMu.Unlock()
 
 	player.stopDebugMemTicker()
+
+	player.overlayDisposeOnce.Do(func() {
+		if d, ok := player.overlay.(interface{ Dispose() }); ok {
+			d.Dispose()
+		}
+	})
 
 	if alreadyOK {
 		return true
