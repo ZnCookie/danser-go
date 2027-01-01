@@ -769,9 +769,6 @@ func readStringLeafModeLimitB(data []byte, ref uint64, nullable, isBinary bool, 
 		}
 		return vals, nil
 	case wtypeIgnore:
-		if strict && limit > 0 && limit < 1 {
-			return nil, errors.New("list element budget exceeded")
-		}
 		key := strRefKey{ref: ref, nullable: nullable, isBinary: isBinary}
 		if cached, ok := b.cachedString(key); ok {
 			if err := b.takeSliceBytes(uint64(unsafe.Sizeof(Value{}))); err != nil {
