@@ -79,7 +79,7 @@ danser-cli <参数>
 * `-out=abcd` - 覆盖 `-record` 参数，录制到指定文件名而非自动生成。文件扩展名在设置中指定。配合 `-ss` 使用时也会设置输出文件名。
 * `-replay="path_to_replay.osr"` 或 `-r="path_to_replay.osr"` - 播放指定回放文件。请务必将 `\` 替换为 `\\` 或 `/`。覆盖所有谱面选择参数
 * `-mods=HDHR` - 使用指定模组显示谱面。`-mods=AT` 会触发带回放 UI 的光标舞蹈。不会覆盖 `-replay` 的模组（使用 `-mods2` 覆盖回放模组）
-* `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - 使用指定模组显示谱面，采用 lazer 模组结构以支持模组设置。指定后会覆盖 `-replay` 的模组（传 `[]` 或 `null` 可清除回放模组；不能与 `-mods` 同时使用）
+* `-mods2="[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.2}},{\"acronym\":\"HD\"}]"` - 使用指定模组显示谱面，采用 lazer 模组结构以支持模组设置。指定后会覆盖 `-replay` 的模组（传 `[]` 可清除回放模组；不能与 `-mods` 同时使用）。与上面相同，添加 AT 会触发带回放 UI 的光标舞蹈
 * `-skin` - 覆盖设置中的 `Skin.CurrentSkin`（配合 `-lazerRealm` 也支持旧式 Lazer 皮肤的 `lazer:<ID>`）
 * `-cs`、`-ar`、`-od`、`-hp` - 覆盖谱面难度设置（允许超出 osu! 常规范围的值）。如果在 `-mods2` 中指定了 DA（Difficulty Adjust）模组则会忽略
 * `-nodbcheck` - 跳过完整数据库校验，仅导入新增曲包

@@ -28,7 +28,7 @@ var zhCLI = map[string]string{
 	"Screenshot mode. Snap single frame from danser at given time in seconds. Specify the name of file by -out, resolution is managed by Recording settings":                             "截图模式：在指定时间点（秒）截取单帧画面，可通过 -out 指定文件名，分辨率由录制设置决定",
 	"Specify beatmap/play mods":                                                                                                   "指定经典模组（如 HDHR、DT 等）",
 	"Specify beatmap/play mods, lazer style":                                                                                      "指定 Lazer 风格模组",
-	"Specify beatmap/play mods, lazer style; null or [] clears the replay's mods":                                                 "指定 Lazer 风格模组；null 或 [] 会清除回放自带的模组",
+	"Specify beatmap/play mods, lazer style; [] clears the replay's mods":                                                         "指定 Lazer 风格模组；[] 会清除回放自带的模组",
 	"Play a map from specific replay file. Overrides -knockout, -mods and all beatmap arguments.":                                 "使用指定的 .osr 回放文件播放（将覆盖 -knockout、-mods 及谱面参数）",
 	"Replace Skin.CurrentSkin setting temporarily":                                                                                "临时覆盖当前使用的皮肤名称",
 	"Don't validate the database and only import new beatmap sets if there are any. Useful for slow drives.":                      "跳过数据库校验，仅导入新增谱面（适合机械硬盘提速）",
