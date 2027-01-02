@@ -7,3 +7,6 @@ framework/graphics/texture/stb_image.h linguist-detectable=false
 framework/graphics/texture/stb_image_write.h linguist-detectable=false
 # SHA-256-pinned license texts must keep exact LF bytes on Windows checkouts.
 scripts/macos-homebrew-licenses/* -text -whitespace
+# Shell scripts are sourced or executed by Bash; force LF on Windows checkouts
+# so CRLF does not break `source` (e.g. scripts/release-version.sh).
+*.sh text eol=lf

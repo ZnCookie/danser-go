@@ -2921,6 +2921,20 @@ func isOpenSettingsLineWithToken(line, token string) bool {
 	return rest == "Launcher: Open settings"
 }
 
+// isDanserPanicLine reports whether line is a real panic message written by
+// app.go's closeHandler via log.Println("panic:", err). Ordinary logs can
+// contain "panic:" inside a beatmap title ("Playing: Artist - Song panic: ..."),
+// so the marker is only accepted after the optional standard log timestamp at
+// the start of the line. Bare "panic: ..." lines without a timestamp remain
+// supported.
+func isDanserPanicLine(line string) bool {
+	rest := strings.TrimSpace(line)
+	if prefix := openSettingsLogTimestamp.FindString(rest); prefix != "" {
+		rest = rest[len(prefix):]
+	}
+	return strings.HasPrefix(rest, "panic:")
+}
+
 // queueOpenSettingsFromOutput marshals the Ctrl+O settings request from the
 // danser output scanner to the main thread. Window operations are passed in so
 // tests can substitute them without an SDL context. Requests are coalesced while
@@ -2973,7 +2987,7 @@ func (l *launcher) handleDanserOutput(cmd *exec.Cmd, state *danserOutputState, l
 		l.queueOpenSettingsFromOutput(restore, focus)
 	}
 
-	if strings.Contains(line, "panic:") {
+	if isDanserPanicLine(line) {
 		state.panicOnce.Do(func() {
 			state.panicMessage = line[strings.Index(line, "panic:"):]
 			state.panicWait.Done()

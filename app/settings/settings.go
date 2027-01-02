@@ -2,7 +2,9 @@ package settings
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -398,17 +400,19 @@ func resolveSymlinkTarget(path string) (string, error) {
 }
 
 // writeSaveAtomicChecked behaves like writeSaveAtomic and runs beforeRename
-// immediately prior to os.Rename so callers can narrow the TOCTOU window
-// against concurrent external writes.
+// immediately prior to every rename attempt, including retries, so callers can
+// narrow the TOCTOU window against concurrent external writes.
 func writeSaveAtomicChecked(save pendingSave, beforeRename func(target string) error) error {
 	target, err := resolveSymlinkTarget(save.path)
 	if err != nil {
 		return err
 	}
 
-	mode := os.FileMode(0644)
+	existingMode := os.FileMode(0)
+	preserveMode := false
 	if info, err := os.Stat(target); err == nil {
-		mode = info.Mode().Perm()
+		existingMode = info.Mode().Perm()
+		preserveMode = true
 	}
 
 	dir := filepath.Dir(target)
@@ -416,7 +420,7 @@ func writeSaveAtomicChecked(save pendingSave, beforeRename func(target string) e
 		return err
 	}
 
-	tmp, err := os.CreateTemp(dir, ".danser-settings-*.tmp")
+	tmp, err := createSaveTemp(dir, preserveMode)
 	if err != nil {
 		return err
 	}
@@ -429,9 +433,11 @@ func writeSaveAtomicChecked(save pendingSave, beforeRename func(target string) e
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
+	if preserveMode {
+		if err := tmp.Chmod(existingMode); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
@@ -441,24 +447,57 @@ func writeSaveAtomicChecked(save pendingSave, beforeRename func(target string) e
 		return err
 	}
 
-	if beforeRename != nil {
-		if err := beforeRename(target); err != nil {
-			return err
-		}
-	}
-
 	// A config that was never associated with a file may only create one: if
 	// another process created the target after the startup write failed, keep
-	// that file instead of replacing it with defaults.
-	if save.createOnly {
-		if _, err := os.Lstat(target); err == nil {
-			return errSaveTargetAppeared
-		} else if !os.IsNotExist(err) {
-			return err
+	// that file instead of replacing it with defaults. The guard runs before
+	// every rename attempt so an external write during a retry backoff is not
+	// overwritten either.
+	guard := func() error {
+		if beforeRename != nil {
+			if err := beforeRename(target); err != nil {
+				return err
+			}
+		}
+
+		if save.createOnly {
+			if _, err := os.Lstat(target); err == nil {
+				return errSaveTargetAppeared
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	return renameAtomicFileChecked(tmpName, target, guard)
+}
+
+// createSaveTemp keeps staged replacements private until their original mode
+// is restored. For new settings files, the creation mode of 0644 is subject
+// to the process umask.
+func createSaveTemp(dir string, replacingExisting bool) (*os.File, error) {
+	if replacingExisting {
+		return os.CreateTemp(dir, ".danser-settings-*.tmp")
+	}
+
+	for i := 0; i < 100; i++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, err
+		}
+
+		name := filepath.Join(dir, ".danser-settings-"+hex.EncodeToString(suffix[:])+".tmp")
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+		if err == nil {
+			return f, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
 		}
 	}
 
-	return renameAtomicFile(tmpName, target)
+	return nil, fmt.Errorf("failed to create temporary settings file in %q", dir)
 }
 
 var (
@@ -477,20 +516,31 @@ var (
 // Windows sharing/access errors caused by external editors, sync clients, or
 // antivirus scanners holding the target file open.
 func renameAtomicFile(tmpName, target string) error {
-	err := renameFileFn(tmpName, target)
-	if err == nil || !isTransientRenameErrFn(err) {
-		return err
-	}
+	return renameAtomicFileChecked(tmpName, target, nil)
+}
 
-	for _, delay := range renameRetryBackoffs {
-		renameRetryWait(delay)
-		err = renameFileFn(tmpName, target)
+// renameAtomicFileChecked behaves like renameAtomicFile and runs beforeRename
+// before every rename attempt, including retries, so a caller's TOCTOU check is
+// re-evaluated after each backoff.
+func renameAtomicFileChecked(tmpName, target string, beforeRename func() error) error {
+	for attempt := 0; ; attempt++ {
+		if beforeRename != nil {
+			if err := beforeRename(); err != nil {
+				return err
+			}
+		}
+
+		err := renameFileFn(tmpName, target)
 		if err == nil || !isTransientRenameErrFn(err) {
 			return err
 		}
-	}
 
-	return err
+		if attempt >= len(renameRetryBackoffs) {
+			return err
+		}
+
+		renameRetryWait(renameRetryBackoffs[attempt])
+	}
 }
 
 // writeSaveErr persists a document produced by prepareSave and records it as

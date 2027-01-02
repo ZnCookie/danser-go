@@ -280,6 +280,10 @@ func (editor *settingsEditor) search() {
 }
 
 func (editor *settingsEditor) buildSearchCache(path string, u reflect.Value, search string, omitSearch bool) bool {
+	if !u.IsValid() || u.Kind() != reflect.Pointer || u.IsNil() {
+		return false
+	}
+
 	typ := u.Elem()
 	def := u.Type().Elem()
 
@@ -688,13 +692,21 @@ func (editor *settingsEditor) buildArrayElement(jsonPath, sPath string, u reflec
 }
 
 func (editor *settingsEditor) traverseChildren(jsonPath, lPath string, u reflect.Value, d reflect.StructField) {
-	typ := u.Elem()
-	def := u.Type().Elem()
+	if !u.IsValid() {
+		return
+	}
 
 	if u.Type().AssignableTo(reflect.TypeFor[*settings.HSV]()) { // special case, if it's an array of colors we want to see color picker instead of Hue, Saturation and Value sliders
 		editor.buildColor(jsonPath, u, d, false)
 		return
 	}
+
+	if u.Kind() != reflect.Pointer || u.IsNil() {
+		return
+	}
+
+	typ := u.Elem()
+	def := u.Type().Elem()
 
 	count := typ.NumField()
 

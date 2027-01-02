@@ -165,7 +165,14 @@ func TestSharedVersionHelperBehaviorInBash(t *testing.T) {
 		t.Skip("bash not available")
 	}
 
-	helperPath := filepath.Join(repoRoot(t), "scripts", "release-version.sh")
+	// Windows checkouts with core.autocrlf=true can turn the workspace script
+	// into CRLF, which Bash rejects when sourced. Source a normalized LF copy
+	// in a temp directory instead of the workspace file directly.
+	helperSrc := readNormalized(t, filepath.Join("scripts", "release-version.sh"))
+	helperPath := filepath.Join(t.TempDir(), "release-version.sh")
+	if err := os.WriteFile(helperPath, []byte(helperSrc), 0o600); err != nil {
+		t.Fatalf("write normalized release-version.sh: %v", err)
+	}
 
 	cases := []struct {
 		name      string

@@ -1291,6 +1291,25 @@ func GetCompressedString() string {
 // encoding. Config.Save itself stays free of configMu because loadSettings calls
 // it while already holding configMu.
 func Save() {
+	if _, err := saveCurrent(); err != nil {
+		panic(err)
+	}
+}
+
+// SaveStartup persists currentConfig like Save but logs a warning instead of
+// panicking when the write fails. Startup uses it after applying monitor-derived
+// defaults so a read-only settings directory cannot abort the run after
+// LoadSettings already logged the initial save failure.
+func SaveStartup() {
+	if path, err := saveCurrent(); err != nil {
+		log.Printf("SettingsManager: WARNING: failed to save settings to %q: %v", path, err)
+	}
+}
+
+// saveCurrent is the shared implementation of Save and SaveStartup. Saves that
+// are intentionally skipped (no loaded config, a newer config was reloaded, or
+// a create-only target appeared) are logged and reported as no error.
+func saveCurrent() (string, error) {
 	saveMu.Lock()
 	defer saveMu.Unlock()
 
@@ -1328,7 +1347,7 @@ func Save() {
 	}()
 
 	if !ok {
-		return
+		return "", nil
 	}
 
 	log.Println(fmt.Sprintf(`SettingsManager: Saving settings to "%s"`, save.path))
@@ -1344,7 +1363,7 @@ func Save() {
 	if err := writeSaveAtomicChecked(save, beforeRename); err != nil {
 		if errors.Is(err, errDiskChangedDuringReload) {
 			log.Printf("SettingsManager: skipping save to %q because a newer config was reloaded", save.path)
-			return
+			return "", nil
 		}
 		if errors.Is(err, errSaveTargetAppeared) {
 			configMu.Lock()
@@ -1355,9 +1374,9 @@ func Save() {
 			}
 			configMu.Unlock()
 			log.Printf("SettingsManager: not saving settings to %q because a file appeared there; keeping its contents", save.path)
-			return
+			return "", nil
 		}
-		panic(err)
+		return save.path, err
 	}
 
 	// Record the written state under srcMetaMu only after the atomic write
@@ -1372,6 +1391,8 @@ func Save() {
 		srcMetaMu.Unlock()
 	}
 	configMu.Unlock()
+
+	return save.path, nil
 }
 
 func GetFormat() *Config {

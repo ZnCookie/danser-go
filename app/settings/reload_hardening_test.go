@@ -1313,3 +1313,92 @@ func TestLoadSettingsWarnsInsteadOfPanickingOnSaveFailure(t *testing.T) {
 		t.Fatalf("expected startup save failure warning, got: %s", logBuf.String())
 	}
 }
+
+func TestLoadSettingsNewConfigAndSaveStartupSurviveReadOnlyDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("read-only directory permissions do not block file creation on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("read-only directory permissions do not block writes as root")
+	}
+
+	cfgDir := isolateSettingsDirs(t)
+	isolateWatcherSettings(t)
+	isolateCredentials(t)
+
+	// Pre-create credentials.json so LoadCredentials does not need to write.
+	credData, err := json.MarshalIndent(Credentails, "", "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "credentials.json"), credData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(cfgDir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfgDir, 0755) })
+
+	var logBuf bytes.Buffer
+	origLog := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origLog) })
+
+	if !LoadSettingsNoWatch("startup-new-ro") {
+		t.Fatal("LoadSettingsNoWatch() = false for a missing config, want true")
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("SaveStartup panicked: %v", r)
+		}
+	}()
+
+	SaveStartup()
+
+	if !strings.Contains(logBuf.String(), "WARNING: failed to save settings") {
+		t.Fatalf("expected startup save failure warning, got: %s", logBuf.String())
+	}
+}
+
+func TestLoadSettingsMissingCredentialsInReadOnlyDirWarnsInsteadOfPanicking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("read-only directory permissions do not block file creation on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("read-only directory permissions do not block writes as root")
+	}
+
+	cfgDir := isolateSettingsDirs(t)
+	isolateWatcherSettings(t)
+	isolateCredentials(t)
+
+	if err := os.Chmod(cfgDir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfgDir, 0755) })
+
+	var logBuf bytes.Buffer
+	origLog := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origLog) })
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("LoadSettingsNoWatch panicked with missing credentials in read-only dir: %v", r)
+		}
+	}()
+
+	if !LoadSettingsNoWatch("startup-missing-creds-ro") {
+		t.Fatal("LoadSettingsNoWatch() = false for a missing config, want true")
+	}
+
+	out := logBuf.String()
+	if !strings.Contains(out, "WARNING: failed to create credentials file") {
+		t.Fatalf("expected read-only credentials warning, got: %s", out)
+	}
+	if !strings.Contains(out, "WARNING: failed to save settings") {
+		t.Fatalf("expected startup save failure warning, got: %s", out)
+	}
+}

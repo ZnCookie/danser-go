@@ -652,3 +652,81 @@ func TestReadDanserOutputPendingCRFollowedByReadError(t *testing.T) {
 		t.Fatalf("pending CR was appended to line end on non-EOF read error: suffix=%q", lines[0][len(lines[0])-4:])
 	}
 }
+
+// A beatmap title can contain "panic:" inside an ordinary log line. Only a
+// real crash line emitted by app.go's closeHandler (after the optional standard
+// log timestamp, at the start of the line) may release panicWait and populate
+// panicMessage.
+func TestHandleDanserOutputIgnoresPanicSubstringInOrdinaryLog(t *testing.T) {
+	l := &launcher{}
+	state := &danserOutputState{panicOnce: &sync.Once{}, panicWait: &sync.WaitGroup{}}
+	state.panicWait.Add(1)
+	// Mirrors startDanser's defer panicOnce.Do(panicWait.Done) so a failed
+	// assertion below cannot leak the waiter goroutine.
+	defer state.panicOnce.Do(state.panicWait.Done)
+
+	waitDone := make(chan struct{})
+	go func() {
+		state.panicWait.Wait()
+		close(waitDone)
+	}()
+
+	l.handleDanserOutput(&exec.Cmd{}, state,
+		"2027/01/02 16:00:00 Playing: Artist - Song panic: soundtrack [Hard]",
+		func() {}, func() {})
+
+	select {
+	case <-waitDone:
+		t.Fatal("panicWait was released by an ordinary log line containing \"panic:\"")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if state.panicMessage != "" {
+		t.Fatalf("panicMessage = %q, want empty after ordinary log line", state.panicMessage)
+	}
+
+	l.handleDanserOutput(&exec.Cmd{}, state,
+		"2027/01/02 16:00:00 panic: real crash",
+		func() {}, func() {})
+
+	if got := state.panicMessage; got != "panic: real crash" {
+		t.Fatalf("panicMessage = %q, want %q", got, "panic: real crash")
+	}
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("panicWait was not released by a real panic log line")
+	}
+
+	// panicOnce keeps the first real panic message; later crash lines must not
+	// overwrite it.
+	l.handleDanserOutput(&exec.Cmd{}, state,
+		"2027/01/02 16:00:01 panic: later crash",
+		func() {}, func() {})
+	if got := state.panicMessage; got != "panic: real crash" {
+		t.Fatalf("panicMessage = %q, want first crash message %q", got, "panic: real crash")
+	}
+}
+
+func TestHandleDanserOutputRecognizesBarePanicLine(t *testing.T) {
+	l := &launcher{}
+	state := &danserOutputState{panicOnce: &sync.Once{}, panicWait: &sync.WaitGroup{}}
+	state.panicWait.Add(1)
+	defer state.panicOnce.Do(state.panicWait.Done)
+
+	l.handleDanserOutput(&exec.Cmd{}, state, "panic: bare crash", func() {}, func() {})
+
+	if got := state.panicMessage; got != "panic: bare crash" {
+		t.Fatalf("panicMessage = %q, want %q", got, "panic: bare crash")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		state.panicWait.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("panicWait was not released for a bare panic line")
+	}
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/graphics"
+	"github.com/wieku/danser-go/app/states/components/overlays"
 	"github.com/wieku/danser-go/app/states/components/overlays/play"
 )
 
@@ -35,6 +36,29 @@ func (c *gatedDisposeController) Dispose() {
 	select {
 	case <-c.release:
 	case <-time.After(c.maxBlock):
+	}
+}
+
+// gatedDisposeOverlay embeds the Overlay interface so the test only needs to
+// implement Dispose; any other method would panic if called.
+type gatedDisposeOverlay struct {
+	overlays.Overlay
+
+	started     chan struct{}
+	release     chan struct{}
+	maxBlock    time.Duration
+	startedOnce sync.Once
+	calls       atomic.Int32
+}
+
+func (o *gatedDisposeOverlay) Dispose() {
+	o.calls.Add(1)
+	o.startedOnce.Do(func() {
+		close(o.started)
+	})
+	select {
+	case <-o.release:
+	case <-time.After(o.maxBlock):
 	}
 }
 
@@ -215,5 +239,84 @@ func TestPlayerConcurrentDisposeCallsControllerDisposeOnce(t *testing.T) {
 	}
 	if got := controller.calls.Load(); got != 1 {
 		t.Fatalf("controller Dispose calls after completion = %d, want 1", got)
+	}
+}
+
+func TestPlayerDisposeWithTimeoutBoundsOverlayDispose(t *testing.T) {
+	overlay := &gatedDisposeOverlay{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		maxBlock: time.Second,
+	}
+	p := &Player{overlay: overlay}
+
+	start := time.Now()
+	if ok := p.DisposeWithTimeout(20 * time.Millisecond); ok {
+		t.Fatal("DisposeWithTimeout = true while overlay dispose is blocked")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("DisposeWithTimeout took %v, want a bounded wait", elapsed)
+	}
+
+	select {
+	case <-overlay.started:
+	case <-time.After(time.Second):
+		t.Fatal("overlay Dispose was not started")
+	}
+	if got := overlay.calls.Load(); got != 1 {
+		t.Fatalf("overlay Dispose calls = %d, want 1", got)
+	}
+
+	close(overlay.release)
+	if !p.DisposeWithTimeout(time.Second) {
+		t.Fatal("DisposeWithTimeout = false after overlay dispose finished")
+	}
+	if got := overlay.calls.Load(); got != 1 {
+		t.Fatalf("overlay Dispose calls after retry = %d, want 1", got)
+	}
+}
+
+func TestPlayerConcurrentDisposeCallsOverlayDisposeOnce(t *testing.T) {
+	overlay := &gatedDisposeOverlay{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		maxBlock: time.Second,
+	}
+	p := &Player{overlay: overlay}
+
+	const callers = 8
+	results := make(chan bool, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- p.DisposeWithTimeout(20 * time.Millisecond)
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	for ok := range results {
+		if ok {
+			t.Fatal("concurrent DisposeWithTimeout = true while overlay dispose is blocked")
+		}
+	}
+
+	select {
+	case <-overlay.started:
+	case <-time.After(time.Second):
+		t.Fatal("overlay Dispose was not started")
+	}
+	if got := overlay.calls.Load(); got != 1 {
+		t.Fatalf("overlay Dispose calls = %d, want 1", got)
+	}
+
+	close(overlay.release)
+	if !p.DisposeWithTimeout(time.Second) {
+		t.Fatal("DisposeWithTimeout = false after overlay dispose finished")
+	}
+	if got := overlay.calls.Load(); got != 1 {
+		t.Fatalf("overlay Dispose calls after completion = %d, want 1", got)
 	}
 }

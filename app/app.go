@@ -746,7 +746,7 @@ func run() {
 		if newSettings {
 			logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
 			settings.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
-			settings.Save()
+			settings.SaveStartup()
 
 			settings.JsonPatch = *sPatch
 			settings.ApplyStartupPatch()
