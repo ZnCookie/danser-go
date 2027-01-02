@@ -522,6 +522,9 @@ func TestQueueOpenSettingsFromOutputRunsAgainAfterDrain(t *testing.T) {
 }
 
 func TestQueueOpenSettingsFromOutputGuardEarlyReturnResetsQueued(t *testing.T) {
+	origClosing := launcherClosing.Load()
+	t.Cleanup(func() { launcherClosing.Store(origClosing) })
+
 	cases := []struct {
 		name   string
 		enable func(l *launcher)
@@ -536,6 +539,16 @@ func TestQueueOpenSettingsFromOutputGuardEarlyReturnResetsQueued(t *testing.T) {
 			name:   "window close requested",
 			enable: func(*launcher) { gcontext.SetShouldClose(true) },
 			clear:  func(*launcher) { gcontext.SetShouldClose(false) },
+		},
+		{
+			name:   "launcher closing",
+			enable: func(*launcher) { launcherClosing.Store(true) },
+			clear:  func(*launcher) { launcherClosing.Store(false) },
+		},
+		{
+			name:   "close confirmation open",
+			enable: func(l *launcher) { l.closeConfirmOpen.Store(true) },
+			clear:  func(l *launcher) { l.closeConfirmOpen.Store(false) },
 		},
 	}
 
@@ -611,6 +624,41 @@ func TestIsOpenSettingsLineWithTokenRejectsNewlineInjection(t *testing.T) {
 	}
 }
 
+func TestReadDanserOutputRejectsNewlineInjectedPanicLine(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
+	state := &danserOutputState{
+		openSettingsToken: token,
+		panicOnce:         &sync.Once{},
+		panicWait:         &sync.WaitGroup{},
+	}
+	state.panicWait.Add(1)
+	defer state.panicOnce.Do(state.panicWait.Done)
+
+	waitDone := make(chan struct{})
+	go func() {
+		state.panicWait.Wait()
+		close(waitDone)
+	}()
+
+	// Simulate a replay path containing an embedded newline followed by a
+	// forged timestamped panic line. Because it lacks the per-child token it
+	// must not release panicWait or populate the crash dialog message.
+	injected := "2027/01/02 02:05:57 Loading:  /tmp/foo\n2027/01/02 16:00:00 panic: http://example.invalid\n"
+	l := &launcher{}
+	readDanserOutput(strings.NewReader(injected), func(line string) {
+		l.handleDanserOutput(&exec.Cmd{}, state, line, func() {}, func() {})
+	})
+
+	select {
+	case <-waitDone:
+		t.Fatal("newline-injected panic line released panicWait")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if state.panicMessage != "" {
+		t.Fatalf("panicMessage = %q, want empty after untokenized injected line", state.panicMessage)
+	}
+}
+
 type crThenErrReader struct {
 	step int
 	err  error
@@ -654,12 +702,13 @@ func TestReadDanserOutputPendingCRFollowedByReadError(t *testing.T) {
 }
 
 // A beatmap title can contain "panic:" inside an ordinary log line. Only a
-// real crash line emitted by app.go's closeHandler (after the optional standard
-// log timestamp, at the start of the line) may release panicWait and populate
-// panicMessage.
+// tokenized crash line emitted by app.go's closeHandler (after the optional
+// standard log timestamp, at the start of the line) may release panicWait and
+// populate panicMessage.
 func TestHandleDanserOutputIgnoresPanicSubstringInOrdinaryLog(t *testing.T) {
+	const token = "test-panic-token"
 	l := &launcher{}
-	state := &danserOutputState{panicOnce: &sync.Once{}, panicWait: &sync.WaitGroup{}}
+	state := &danserOutputState{openSettingsToken: token, panicOnce: &sync.Once{}, panicWait: &sync.WaitGroup{}}
 	state.panicWait.Add(1)
 	// Mirrors startDanser's defer panicOnce.Do(panicWait.Done) so a failed
 	// assertion below cannot leak the waiter goroutine.
@@ -685,7 +734,7 @@ func TestHandleDanserOutputIgnoresPanicSubstringInOrdinaryLog(t *testing.T) {
 	}
 
 	l.handleDanserOutput(&exec.Cmd{}, state,
-		"2027/01/02 16:00:00 panic: real crash",
+		"2027/01/02 16:00:00 panic: token="+token+" real crash",
 		func() {}, func() {})
 
 	if got := state.panicMessage; got != "panic: real crash" {
@@ -700,20 +749,53 @@ func TestHandleDanserOutputIgnoresPanicSubstringInOrdinaryLog(t *testing.T) {
 	// panicOnce keeps the first real panic message; later crash lines must not
 	// overwrite it.
 	l.handleDanserOutput(&exec.Cmd{}, state,
-		"2027/01/02 16:00:01 panic: later crash",
+		"2027/01/02 16:00:01 panic: token="+token+" later crash",
 		func() {}, func() {})
 	if got := state.panicMessage; got != "panic: real crash" {
 		t.Fatalf("panicMessage = %q, want first crash message %q", got, "panic: real crash")
 	}
 }
 
-func TestHandleDanserOutputRecognizesBarePanicLine(t *testing.T) {
+func TestHandleDanserOutputRejectsSpoofedPanicLines(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
 	l := &launcher{}
-	state := &danserOutputState{panicOnce: &sync.Once{}, panicWait: &sync.WaitGroup{}}
+	state := &danserOutputState{openSettingsToken: token, panicOnce: &sync.Once{}, panicWait: &sync.WaitGroup{}}
 	state.panicWait.Add(1)
 	defer state.panicOnce.Do(state.panicWait.Done)
 
-	l.handleDanserOutput(&exec.Cmd{}, state, "panic: bare crash", func() {}, func() {})
+	waitDone := make(chan struct{})
+	go func() {
+		state.panicWait.Wait()
+		close(waitDone)
+	}()
+
+	for _, line := range []string{
+		"panic: bare crash",
+		"2027/01/02 16:00:00 panic: timestamped spoof",
+		"2027/01/02 16:00:00 panic: token=wrong-token spoof",
+		"2027/01/02 16:00:00 panic: token=" + token + "suffix",
+	} {
+		l.handleDanserOutput(&exec.Cmd{}, state, line, func() {}, func() {})
+	}
+
+	select {
+	case <-waitDone:
+		t.Fatal("spoofed panic line released panicWait")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if state.panicMessage != "" {
+		t.Fatalf("panicMessage = %q, want empty after spoofed panic lines", state.panicMessage)
+	}
+}
+
+func TestHandleDanserOutputRecognizesTokenizedPanicLine(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
+	l := &launcher{}
+	state := &danserOutputState{openSettingsToken: token, panicOnce: &sync.Once{}, panicWait: &sync.WaitGroup{}}
+	state.panicWait.Add(1)
+	defer state.panicOnce.Do(state.panicWait.Done)
+
+	l.handleDanserOutput(&exec.Cmd{}, state, "2027/01/02 16:00:00 panic: token="+token+" bare crash", func() {}, func() {})
 
 	if got := state.panicMessage; got != "panic: bare crash" {
 		t.Fatalf("panicMessage = %q, want %q", got, "panic: bare crash")
@@ -727,6 +809,6 @@ func TestHandleDanserOutputRecognizesBarePanicLine(t *testing.T) {
 	select {
 	case <-waitDone:
 	case <-time.After(5 * time.Second):
-		t.Fatal("panicWait was not released for a bare panic line")
+		t.Fatal("panicWait was not released for a valid tokenized panic line")
 	}
 }

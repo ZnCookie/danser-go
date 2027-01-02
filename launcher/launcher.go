@@ -480,15 +480,21 @@ func (l *launcher) startContext() {
 
 	selectedProfile := l.bld.config
 	c, selectedErr, err := loadConfigWithDefaultFallback(selectedProfile, l.loadConfig)
+	savedOnFallback := false
 	c, ok := l.handleProfileLoadResult(selectedProfile, c, selectedErr, err, func(format string, args ...any) {
 		showMessage(mError, format, args...)
-	}, saveLauncherConfig)
+	}, func() {
+		saveLauncherConfig()
+		savedOnFallback = true
+	})
 	if !ok {
 		return
 	}
 	// Persist normalized launcher.json only after profile loading succeeds so a
 	// fatal profile load failure leaves launcher.json untouched on disk.
-	saveLauncherConfig()
+	if !savedOnFallback {
+		saveLauncherConfig()
+	}
 
 	settings.General.SetSongsDir(c.General.OsuSongsDir)
 	settings.General.OsuLazerRealmPath = c.General.OsuLazerRealmPath
@@ -2241,20 +2247,41 @@ func (l *launcher) openCurrentSettingsEditor() {
 	l.openPopup(l.currentEditor)
 }
 
-func (l *launcher) tryCreateDefaultConfig() {
-	_, err := os.Stat(filepath.Join(env.ConfigDir(), "default.json"))
-	if err != nil {
-		l.createConfig("default")
+var (
+	primaryVideoSize = func() (int64, int64) {
+		vm := gcontext.GetPrimaryVideoMode()
+		return int64(vm.W), int64(vm.H)
 	}
+	primaryLogicalSize = func() (int64, int64) {
+		w, h := gcontext.GetPrimaryLogicalSize()
+		return int64(w), int64(h)
+	}
+)
+
+func newConfigWithDisplayDefaults() *settings.Config {
+	vmW, vmH := primaryVideoSize()
+	logicalW, logicalH := primaryLogicalSize()
+
+	conf := settings.NewConfigFile()
+	conf.Graphics.SetDefaultsWithLogical(vmW, vmH, logicalW, logicalH)
+
+	return conf
+}
+
+func (l *launcher) tryCreateDefaultConfig() {
+	path := filepath.Join(env.ConfigDir(), "default.json")
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+
+	// Only create the missing default profile file. Selecting it here would
+	// overwrite the profile loaded from launcher.json before the new startup
+	// fallback logic can attempt to load that selected profile.
+	newConfigWithDisplayDefaults().Save(path, true)
 }
 
 func (l *launcher) createConfig(name string) {
-	vm := gcontext.GetPrimaryVideoMode()
-	logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
-
-	conf := settings.NewConfigFile()
-	conf.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
-	conf.Save(filepath.Join(env.ConfigDir(), name+".json"), true)
+	newConfigWithDisplayDefaults().Save(filepath.Join(env.ConfigDir(), name+".json"), true)
 
 	l.createConfigList()
 
@@ -2876,6 +2903,8 @@ func readDanserOutput(r io.Reader, onLine func(string)) {
 	}
 }
 
+// openSettingsTokenEnv carries a per-child secret that authenticates both the
+// Ctrl+O settings marker and crash panic markers emitted on stdout.
 const openSettingsTokenEnv = "DANSER_OPEN_SETTINGS_TOKEN"
 
 var openSettingsLogTimestamp = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s+`)
@@ -2921,26 +2950,50 @@ func isOpenSettingsLineWithToken(line, token string) bool {
 	return rest == "Launcher: Open settings"
 }
 
-// isDanserPanicLine reports whether line is a real panic message written by
-// app.go's closeHandler via log.Println("panic:", err). Ordinary logs can
-// contain "panic:" inside a beatmap title ("Playing: Artist - Song panic: ..."),
-// so the marker is only accepted after the optional standard log timestamp at
-// the start of the line. Bare "panic: ..." lines without a timestamp remain
-// supported.
-func isDanserPanicLine(line string) bool {
+// danserPanicMessage returns the panic message when line is a real panic
+// message written by app.go's closeHandler. Ordinary logs can contain "panic:"
+// inside a beatmap title ("Playing: Artist - Song panic: ..."), and untrusted
+// paths can inject newline-separated lines into stdout, so the marker must
+// carry the per-child token when one is configured. The token is stripped from
+// the returned message. When token is empty (for example direct unit tests),
+// the legacy timestamp-prefixed form is accepted without authentication.
+func danserPanicMessage(line, token string) (string, bool) {
 	rest := strings.TrimSpace(line)
 	if prefix := openSettingsLogTimestamp.FindString(rest); prefix != "" {
 		rest = rest[len(prefix):]
 	}
-	return strings.HasPrefix(rest, "panic:")
+
+	if token == "" {
+		if strings.HasPrefix(rest, "panic:") {
+			return rest, true
+		}
+		return "", false
+	}
+
+	prefix := "panic: token=" + token
+	if !strings.HasPrefix(rest, prefix) {
+		return "", false
+	}
+	if len(rest) == len(prefix) {
+		return "panic:", true
+	}
+	if rest[len(prefix)] != ' ' {
+		return "", false
+	}
+
+	return "panic: " + rest[len(prefix)+1:], true
 }
 
 // queueOpenSettingsFromOutput marshals the Ctrl+O settings request from the
 // danser output scanner to the main thread. Window operations are passed in so
 // tests can substitute them without an SDL context. Requests are coalesced while
 // one is pending so a burst of marker lines cannot steal focus repeatedly.
+func (l *launcher) openSettingsBlocked() bool {
+	return l.shuttingDown.Load() || launcherClosing.Load() || l.closeConfirmOpen.Load() || gcontext.ShouldClose()
+}
+
 func (l *launcher) queueOpenSettingsFromOutput(restore, focus func()) {
-	if l.shuttingDown.Load() || gcontext.ShouldClose() {
+	if l.openSettingsBlocked() {
 		return
 	}
 
@@ -2951,7 +3004,7 @@ func (l *launcher) queueOpenSettingsFromOutput(restore, focus func()) {
 	goroutines.CallNonBlockMain(func() {
 		defer l.openSettingsQueued.Store(false)
 
-		if l.shuttingDown.Load() || gcontext.ShouldClose() {
+		if l.openSettingsBlocked() {
 			return
 		}
 
@@ -2987,9 +3040,9 @@ func (l *launcher) handleDanserOutput(cmd *exec.Cmd, state *danserOutputState, l
 		l.queueOpenSettingsFromOutput(restore, focus)
 	}
 
-	if isDanserPanicLine(line) {
+	if panicMessage, ok := danserPanicMessage(line, state.openSettingsToken); ok {
 		state.panicOnce.Do(func() {
-			state.panicMessage = line[strings.Index(line, "panic:"):]
+			state.panicMessage = panicMessage
 			state.panicWait.Done()
 		})
 	}

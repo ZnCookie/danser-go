@@ -1440,7 +1440,7 @@ func closeHandler(err any, stackTrace []string) {
 	platform.EnableQuickEdit()
 
 	if err != nil {
-		log.Println("panic:", err)
+		log.Println(formatPanicLogLine(err))
 
 		for _, s := range stackTrace {
 			log.Println(s)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/i18n"
@@ -558,8 +559,8 @@ func backfillLazerReplayMD5s(ctx stdctx.Context, scores []lazer.Score, loadable 
 // logged without leaking the user's data directory. os.Open errors embed the
 // full path, and Lazer's file paths end in the content hash, so the realm
 // filename is shown instead of the hash where available (falling back to the
-// path's base name). Any line breaks are flattened so one failure cannot split
-// the single summary log line.
+// path's base name). Control characters are replaced with spaces so one failure
+// cannot split the summary log line or inject terminal escapes.
 func shortReplayParseError(err error, realmFileName, path string) string {
 	msg := err.Error()
 
@@ -585,8 +586,12 @@ func shortReplayParseError(err error, realmFileName, path string) string {
 		}
 	}
 
-	msg = strings.ReplaceAll(msg, "\r", " ")
-	msg = strings.ReplaceAll(msg, "\n", " ")
+	msg = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, msg)
 
 	return msg
 }

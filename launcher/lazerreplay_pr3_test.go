@@ -5,11 +5,13 @@ import (
 	stdctx "context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/wieku/danser-go/app/lazer"
 	"github.com/wieku/danser-go/app/lazer/realm"
@@ -515,4 +517,24 @@ func TestBackfillLazerReplayMD5sUsesRealmFileNameInFailureSamples(t *testing.T) 
 			t.Errorf("log shows the hashed file name instead of the realm filename: %s", out)
 		}
 	})
+}
+
+func TestShortReplayParseErrorSanitizesControlCharacters(t *testing.T) {
+	err := &fs.PathError{
+		Op:   "open",
+		Path: "/secret/data/" + strings.Repeat("a", 64),
+		Err:  errors.New("permission\x1bdenied\r\n"),
+	}
+
+	msg := shortReplayParseError(err, "replay\nname\x1b[31m.osr", "/secret/data/"+strings.Repeat("a", 64))
+
+	if strings.ContainsFunc(msg, unicode.IsControl) {
+		t.Fatalf("shortReplayParseError left control characters in %q", msg)
+	}
+	if strings.Contains(msg, "/secret/data") {
+		t.Fatalf("shortReplayParseError leaked the data directory: %q", msg)
+	}
+	if !strings.Contains(msg, "open replay name [31m.osr: permission denied") {
+		t.Fatalf("shortReplayParseError = %q, want sanitized realm name and error", msg)
+	}
 }
