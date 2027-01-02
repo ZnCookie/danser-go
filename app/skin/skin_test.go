@@ -9,6 +9,7 @@ import (
 
 	"github.com/wieku/danser-go/app/settings"
 	"github.com/wieku/danser-go/framework/env"
+	"github.com/wieku/danser-go/framework/math/color"
 )
 
 func setupSkinGlobals(t *testing.T) {
@@ -219,5 +220,33 @@ func TestSetLazerSkinsDirOverride(t *testing.T) {
 	wantDefault := filepath.Join(env.DataDir(), "lazer-cache", "skins", id)
 	if !ok || got != wantDefault {
 		t.Fatalf("ResolveLazerSkinDir after reset = (%q, %v), want (%q, true)", got, ok, wantDefault)
+	}
+}
+
+func TestGetObjectColorFallsBackForNilComboColor(t *testing.T) {
+	origObjects := settings.Objects
+	origSkin := settings.Skin
+	t.Cleanup(func() {
+		settings.Objects = origObjects
+		settings.Skin = origSkin
+	})
+
+	cfg := settings.NewConfigFile()
+	cfg.Skin.UseColorsFromSkin = false
+	cfg.Skin.UseBeatmapColors = false
+	cfg.Objects.Colors.UseComboColors = true
+	cfg.Objects.Colors.UseSkinComboColors = false
+	cfg.Objects.Colors.UseBeatmapComboColors = false
+	cfg.Objects.Colors.ComboColors = []*settings.HSV{nil}
+	settings.Objects = cfg.Objects
+	settings.Skin = cfg.Skin
+
+	base := color.NewRGB(0.25, 0.5, 0.75)
+	got := GetObjectColor(0, 0, base)
+
+	r, g, b := color.HSVToRGB(0, 1, 1)
+	want := color.NewRGB(r, g, b)
+	if got != want {
+		t.Fatalf("GetObjectColor with a null combo color = %+v, want default color %+v", got, want)
 	}
 }

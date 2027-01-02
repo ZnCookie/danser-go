@@ -1129,6 +1129,13 @@ func (overlay *ScoreOverlay) DisableAudioSubmission(b bool) {
 	overlay.comboCounter.DisableAudioSubmission(b)
 }
 
+// Dispose releases custom statistics from the settings reload fan-out.
+func (overlay *ScoreOverlay) Dispose() {
+	if overlay != nil && overlay.customStats != nil {
+		overlay.customStats.Close()
+	}
+}
+
 func (overlay *ScoreOverlay) SetBeatmapEnd(end float64) {
 	overlay.beatmapEnd = end
 }

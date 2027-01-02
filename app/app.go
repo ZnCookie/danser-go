@@ -134,10 +134,42 @@ func trackActiveLoop() func() {
 	}
 }
 
-// shouldApplyMods2 distinguishes an explicit -mods2 override (including "[]"
-// which clears mods) from replay ScoreInfo.Mods that was absent/all-nil.
+// shouldApplyMods2 distinguishes an explicit non-null -mods2 override
+// (including "[]", which clears mods) from replay ScoreInfo.Mods that was
+// absent/all-nil. "null" is not an override and matches upstream behavior.
 func shouldApplyMods2(mods2Provided bool, modsNew []rplpa.ModInfo) bool {
 	return mods2Provided || len(modsNew) > 0
+}
+
+// parseMods2Override parses the -mods2 flag value. An empty flag or JSON null
+// is not an override; "[]" and non-empty lists are provided overrides.
+func parseMods2Override(raw string) (mods []rplpa.ModInfo, provided bool, err error) {
+	if raw == "" {
+		return nil, false, nil
+	}
+
+	if err := json.Unmarshal([]byte(raw), &mods); err != nil {
+		return nil, false, err
+	}
+
+	return mods, mods != nil, nil
+}
+
+// modsOverridesConflict reports whether classic -mods and lazer -mods2 were both
+// supplied, which is rejected because they are mutually exclusive.
+func modsOverridesConflict(mods, mods2 string) bool {
+	return mods != "" && mods2 != ""
+}
+
+// applyMods2Override resolves the mods a map is played with. An explicit
+// non-null -mods2 value (including "[]") replaces the replay's own mods;
+// otherwise the mods parsed from -mods or the replay are used.
+func applyMods2Override(diff *difficulty2.Difficulty, mods2Provided bool, modsNew []rplpa.ModInfo, fallback difficulty2.Modifier) {
+	if shouldApplyMods2(mods2Provided, modsNew) {
+		diff.SetMods2(modsNew)
+	} else {
+		diff.SetMods(fallback)
+	}
 }
 
 func shouldReleaseRuntimeResources(loopStopped, stateStopped bool) bool {
@@ -398,7 +430,7 @@ func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *boo
 	f.ss = fs.Float64("ss", math.NaN(), i18n.T("Screenshot mode. Snap single frame from danser at given time in seconds. Specify the name of file by -out, resolution is managed by Recording settings"))
 
 	f.mods = fs.String("mods", "", i18n.T("Specify beatmap/play mods"))
-	f.mods2 = fs.String("mods2", "", i18n.T("Specify beatmap/play mods, lazer style"))
+	f.mods2 = fs.String("mods2", "", i18n.T("Specify beatmap/play mods, lazer style; [] clears the replay's mods"))
 
 	f.replay = fs.String("replay", "", i18n.T(replayDesc))
 	fs.StringVar(f.replay, "r", "", i18n.T(replayDesc)+i18n.T(shorthand))
@@ -474,7 +506,7 @@ func run() {
 
 		i18n.SetLanguage(*lang)
 
-		if *mods != "" && *mods2 != "" {
+		if modsOverridesConflict(*mods, *mods2) {
 			panic(i18n.T("You can't specify classic and lazer mods at the same time"))
 		}
 
@@ -559,15 +591,11 @@ func run() {
 			settings.REPLAY = *replay
 		}
 
-		if *mods2 != "" {
-			var mods2I []rplpa.ModInfo
-
-			if err := json.Unmarshal([]byte(*mods2), &mods2I); err != nil {
-				panic(i18n.Tf("Failed to parse mods2 list: %s", err))
-			}
-
+		if parsedMods2, provided, err := parseMods2Override(*mods2); err != nil {
+			panic(i18n.Tf("Failed to parse mods2 list: %s", err))
+		} else if provided {
 			mods2Provided = true
-			modsNew = mods2I
+			modsNew = parsedMods2
 		}
 
 		if shouldApplyMods2(mods2Provided, modsNew) {
@@ -610,10 +638,11 @@ func run() {
 		}
 
 		newSettings := settings.LoadSettingsNoWatch(*settingsVersion)
+		fallbackSettings := settings.UsingFallbackConfig()
 
-		if !newSettings {
+		if !startupUsesDisplayDefaults(newSettings, fallbackSettings) {
 			settings.JsonPatch = *sPatch
-			settings.LoadPatch()
+			settings.ApplyStartupPatch()
 			log.Println("Current config:", settings.GetCompressedString())
 		}
 
@@ -716,13 +745,15 @@ func run() {
 
 		monitorHz = int(vm.RefreshRate)
 
-		if newSettings {
+		if startupUsesDisplayDefaults(newSettings, fallbackSettings) {
 			logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
 			settings.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
-			settings.Save()
+			if newSettings {
+				settings.SaveStartup()
+			}
 
 			settings.JsonPatch = *sPatch
-			settings.LoadPatch()
+			settings.ApplyStartupPatch()
 
 			log.Println("Current config:", settings.GetCompressedString())
 		}
@@ -861,7 +892,13 @@ func run() {
 		gcontext.SetSwapInterval(1)
 		lastVSync = true
 
-		bass.Init(settings.RECORD)
+		if screenshotMode {
+			// Screenshot mode still uses the offscreen BASS path, but it does not
+			// render audio, so a missing mixer must not abort the capture.
+			bass.InitAllowMissingMixer(settings.RECORD)
+		} else {
+			bass.Init(settings.RECORD)
+		}
 		audio.LoadSamples()
 
 		if settings.PLAY || !settings.KNOCKOUT || allowDA {
@@ -939,11 +976,7 @@ func run() {
 			}
 		}
 
-		if shouldApplyMods2(mods2Provided, modsNew) {
-			beatMap.Diff.SetMods2(modsNew)
-		} else {
-			beatMap.Diff.SetMods(modsParsed)
-		}
+		applyMods2Override(beatMap.Diff, mods2Provided, modsNew, modsParsed)
 
 		beatmap.ParseTimingPointsAndPauses(beatMap)
 		beatmap.ParseObjects(beatMap, false, true)
@@ -1179,7 +1212,11 @@ func mainLoopNormal() {
 					settings.DIVIDES += 1
 				case "O":
 					if event.Mod&sdl.KMOD_CTRL > 0 {
-						log.Println("Launcher: Open settings")
+						if token := strings.TrimSpace(os.Getenv("DANSER_OPEN_SETTINGS_TOKEN")); token != "" {
+							log.Println("Launcher: Open settings", token)
+						} else {
+							log.Println("Launcher: Open settings")
+						}
 					}
 				default:
 					if event.Name == settings.Input.ScreenshotKey {
@@ -1403,7 +1440,7 @@ func closeHandler(err any, stackTrace []string) {
 	platform.EnableQuickEdit()
 
 	if err != nil {
-		log.Println("panic:", err)
+		log.Println(formatPanicLogLine(err))
 
 		for _, s := range stackTrace {
 			log.Println(s)
@@ -1413,6 +1450,14 @@ func closeHandler(err any, stackTrace []string) {
 	}
 
 	log.Println("Exiting normally.")
+}
+
+// startupUsesDisplayDefaults reports whether startup must replace the default
+// 1920x1080 graphics values with the primary display mode. Fresh settings and
+// invalid-file fallbacks both need monitor-derived defaults; the fallback path
+// applies them in memory only and never saves over the invalid file.
+func startupUsesDisplayDefaults(newSettings, fallbackSettings bool) bool {
+	return newSettings || fallbackSettings
 }
 
 func shouldCleanupLazerSession(loopStopped, stateStopped bool) bool {

@@ -153,6 +153,7 @@ type Player struct {
 	disposeMu             sync.Mutex
 	disposed              bool
 	controllerDisposeDone chan struct{}
+	overlayDisposeDone    chan struct{}
 	disposeDone           chan struct{}
 	disposeDoneClosed     bool
 	disposeOK             bool
@@ -1438,10 +1439,10 @@ func remainingTime(deadline time.Time, total time.Duration) time.Duration {
 }
 
 // DisposeWithTimeout requests stop and waits up to timeout (0 waits indefinitely)
-// for the player update thread, controller cleanup, background loads and
-// ranking loads. Failed attempts do NOT latch failure permanently: later calls
-// re-wait on the same child task handles and return true once all of them have
-// actually exited.
+// for the player update thread, controller cleanup, overlay cleanup, background
+// loads and ranking loads. Failed attempts do NOT latch failure permanently:
+// later calls re-wait on the same child task handles and return true once all of
+// them have actually exited.
 func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 	if player == nil {
 		return true
@@ -1472,6 +1473,24 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 			close(controllerDone)
 		}
 	}
+
+	// Overlay cleanup may block (for example when a reload holds the stats
+	// display lock), so it runs in its own goroutine and is awaited within the
+	// timeout budget instead of blocking before the deadline is computed.
+	overlayDone := player.overlayDisposeDone
+	if overlayDone == nil {
+		overlayDone = make(chan struct{})
+		player.overlayDisposeDone = overlayDone
+
+		if disposable, ok := player.overlay.(interface{ Dispose() }); ok {
+			goroutines.Run(func() {
+				defer close(overlayDone)
+				disposable.Dispose()
+			})
+		} else {
+			close(overlayDone)
+		}
+	}
 	player.disposeMu.Unlock()
 
 	player.stopDebugMemTicker()
@@ -1485,31 +1504,22 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 		deadline = time.Now().Add(timeout)
 	}
 
-	stopped := done == nil
-	if done != nil {
+	waitDone := func(ch <-chan struct{}) bool {
 		if timeout <= 0 {
-			<-done
-			stopped = true
-		} else {
-			select {
-			case <-done:
-				stopped = true
-			case <-time.After(remainingTime(deadline, timeout)):
-				stopped = false
-			}
+			<-ch
+			return true
+		}
+		select {
+		case <-ch:
+			return true
+		case <-time.After(remainingTime(deadline, timeout)):
+			return false
 		}
 	}
 
-	controllerStopped := true
-	if timeout <= 0 {
-		<-controllerDone
-	} else {
-		select {
-		case <-controllerDone:
-		case <-time.After(remainingTime(deadline, timeout)):
-			controllerStopped = false
-		}
-	}
+	stopped := done == nil || waitDone(done)
+	controllerStopped := waitDone(controllerDone)
+	overlayStopped := waitDone(overlayDone)
 
 	bgStopped := true
 	if bg != nil {
@@ -1518,7 +1528,7 @@ func (player *Player) DisposeWithTimeout(timeout time.Duration) bool {
 
 	rankingStopped := play.WaitPendingLoads(remainingTime(deadline, timeout))
 
-	allStopped := stopped && controllerStopped && bgStopped && rankingStopped
+	allStopped := stopped && controllerStopped && overlayStopped && bgStopped && rankingStopped
 	player.disposeMu.Lock()
 	player.disposeOK = player.disposeOK || allStopped
 	ok := player.disposeOK

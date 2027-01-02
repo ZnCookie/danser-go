@@ -30,7 +30,7 @@ func NewSplineMover() MultiPointMover {
 }
 
 func (mover *SplineMover) SetObjects(objs []objects.IHitObject) int {
-	config := settings.CursorDance.MoverSettings.Spline[mover.id%len(settings.CursorDance.MoverSettings.Spline)]
+	config := settings.CursorDance.MoverSettings.SplineAt(mover.id)
 
 	mover.objs = mover.objs[:0]
 	points := make([]vector.Vector2f, 0)

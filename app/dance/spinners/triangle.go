@@ -21,7 +21,7 @@ func NewTriangleMover() *TriangleMover {
 func (c *TriangleMover) GetPositionAt(time float64) vector.Vector2f {
 	sDelta := c.GetSDelta(time)
 
-	spS := settings.CursorDance.Spinners[c.id%len(settings.CursorDance.Spinners)]
+	spS := settings.CursorDance.SpinnerAt(c.id)
 
 	mat := mgl32.Rotate3DZ(sDelta / 2000 * 2 * math32.Pi).Mul3(mgl32.Scale2D(float32(spS.Radius), float32(spS.Radius)))
 

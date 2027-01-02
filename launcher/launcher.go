@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"cmp"
 	stdctx "context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -193,6 +196,8 @@ type launcher struct {
 	pendingWatchCancel chan struct{}
 	shuttingDown       atomic.Bool
 	closeConfirmOpen   atomic.Bool
+	openSettingsQueued atomic.Bool
+	exitCode           int
 	popupStack         []iPopup
 
 	selectWindow *songSelectPopup
@@ -367,6 +372,10 @@ func StartLauncher() {
 		}
 	})
 
+	// The main loop has stopped, so a callback still queued for it will never
+	// run and cannot clear the coalescing flag itself.
+	launcher.openSettingsQueued.Store(false)
+
 	launcherCloseMu.Lock()
 	defer launcherCloseMu.Unlock()
 
@@ -376,11 +385,27 @@ func StartLauncher() {
 
 	// Save configs on exit
 	closeWatcher()
-	saveLauncherConfig()
-	if launcher.currentConfig != nil {
-		launcher.currentConfig.Save("", false)
-	}
+	launcher.saveConfigsOnExit(saveLauncherConfig)
 	cleanupLauncherSessions()
+
+	if launcher.exitCode != 0 {
+		log.Printf("Exiting with code %d.", launcher.exitCode)
+		os.Exit(launcher.exitCode)
+	}
+}
+
+// saveConfigsOnExit persists launcher.json and the active settings profile on a
+// normal exit. Fatal startup failures (exitCode != 0) leave launcher.json
+// untouched so a corrupted profile setup is not overwritten.
+func (l *launcher) saveConfigsOnExit(saveLauncher func()) {
+	if l.exitCode != 0 {
+		return
+	}
+
+	saveLauncher()
+	if l.currentConfig != nil {
+		l.currentConfig.Save("", false)
+	}
 }
 
 // closeHandler handles panics on non-RunMain background goroutines. It leaves
@@ -453,21 +478,25 @@ func (l *launcher) startContext() {
 
 	l.bld.config = *launcherConfig.Profile
 
-	c, err := l.loadConfig(l.bld.config)
-	if err != nil {
-		showMessage(mError, i18n.T("Failed to read \"%s\" profile.\nReverting to \"default\".\nError: %s"), l.bld.config, err)
-
-		l.bld.config = "default"
-		*launcherConfig.Profile = l.bld.config
+	selectedProfile := l.bld.config
+	c, selectedErr, err := loadConfigWithDefaultFallback(selectedProfile, l.loadConfig)
+	savedOnFallback := false
+	c, ok := l.handleProfileLoadResult(selectedProfile, c, selectedErr, err, func(format string, args ...any) {
+		showMessage(mError, format, args...)
+	}, func() {
 		saveLauncherConfig()
-
-		c, err = l.loadConfig(l.bld.config)
-		if err != nil {
-			panic(err)
-		}
+		savedOnFallback = true
+	})
+	if !ok {
+		return
+	}
+	// Persist normalized launcher.json only after profile loading succeeds so a
+	// fatal profile load failure leaves launcher.json untouched on disk.
+	if !savedOnFallback {
+		saveLauncherConfig()
 	}
 
-	settings.General.OsuSongsDir = c.General.OsuSongsDir
+	settings.General.SetSongsDir(c.General.OsuSongsDir)
 	settings.General.OsuLazerRealmPath = c.General.OsuLazerRealmPath
 
 	l.currentConfig = c
@@ -2218,20 +2247,41 @@ func (l *launcher) openCurrentSettingsEditor() {
 	l.openPopup(l.currentEditor)
 }
 
-func (l *launcher) tryCreateDefaultConfig() {
-	_, err := os.Stat(filepath.Join(env.ConfigDir(), "default.json"))
-	if err != nil {
-		l.createConfig("default")
+var (
+	primaryVideoSize = func() (int64, int64) {
+		vm := gcontext.GetPrimaryVideoMode()
+		return int64(vm.W), int64(vm.H)
 	}
+	primaryLogicalSize = func() (int64, int64) {
+		w, h := gcontext.GetPrimaryLogicalSize()
+		return int64(w), int64(h)
+	}
+)
+
+func newConfigWithDisplayDefaults() *settings.Config {
+	vmW, vmH := primaryVideoSize()
+	logicalW, logicalH := primaryLogicalSize()
+
+	conf := settings.NewConfigFile()
+	conf.Graphics.SetDefaultsWithLogical(vmW, vmH, logicalW, logicalH)
+
+	return conf
+}
+
+func (l *launcher) tryCreateDefaultConfig() {
+	path := filepath.Join(env.ConfigDir(), "default.json")
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+
+	// Only create the missing default profile file. Selecting it here would
+	// overwrite the profile loaded from launcher.json before the new startup
+	// fallback logic can attempt to load that selected profile.
+	newConfigWithDisplayDefaults().Save(path, true)
 }
 
 func (l *launcher) createConfig(name string) {
-	vm := gcontext.GetPrimaryVideoMode()
-	logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
-
-	conf := settings.NewConfigFile()
-	conf.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
-	conf.Save(filepath.Join(env.ConfigDir(), name+".json"), true)
+	newConfigWithDisplayDefaults().Save(filepath.Join(env.ConfigDir(), name+".json"), true)
 
 	l.createConfigList()
 
@@ -2311,6 +2361,71 @@ func (l *launcher) loadConfig(name string) (*settings.Config, error) {
 	defer f.Close()
 
 	return settings.LoadConfig(f)
+}
+
+// loadConfigWithDefaultFallback loads the selected launcher profile and falls
+// back to "default" when it cannot be loaded. selectedErr is the error of the
+// selected profile when the fallback was used; err is the final load error
+// (non-nil when neither profile could be loaded).
+func loadConfigWithDefaultFallback(selected string, load func(string) (*settings.Config, error)) (cfg *settings.Config, selectedErr, err error) {
+	cfg, err = load(selected)
+	if err == nil {
+		return cfg, nil, nil
+	}
+
+	if selected == "default" {
+		return nil, err, err
+	}
+
+	selectedErr = err
+
+	cfg, err = load("default")
+	if err != nil {
+		return nil, selectedErr, err
+	}
+
+	return cfg, selectedErr, nil
+}
+
+// handleProfileLoadResult applies the outcome of loadConfigWithDefaultFallback.
+// It reverts to "default" only when the selected profile failed and the fallback
+// loaded, and never rewrites the saved profile when loading ultimately fails.
+// On fatal failure it reports once, sets exitCode and requests loop exit so
+// StartLauncher can run its normal cleanup before exiting with a non-zero code.
+// showErr and saveConfig are injectable so tests avoid native dialogs and real
+// launcher.json writes.
+func (l *launcher) handleProfileLoadResult(
+	selectedProfile string,
+	c *settings.Config,
+	selectedErr, err error,
+	showErr func(format string, args ...any),
+	saveConfig func(),
+) (*settings.Config, bool) {
+	if err != nil {
+		// Neither the selected profile nor "default" could be loaded. Leave
+		// launcher.json untouched, so a corrupted profile is not replaced by defaults.
+		if selectedErr != nil && selectedProfile != "default" {
+			log.Printf("Failed to load launcher profile %q (%v) and fallback \"default\" (%v), exiting", selectedProfile, selectedErr, err)
+			detail := fmt.Sprintf(i18n.T("%v; fallback \"%s\" profile error: %v"), selectedErr, "default", err)
+			showErr(i18n.T("Failed to read \"%s\" profile. Error: %s"), selectedProfile, detail)
+		} else {
+			log.Printf("Failed to load launcher profile %q, exiting: %v", selectedProfile, err)
+			showErr(i18n.T("Failed to read \"%s\" profile. Error: %s"), selectedProfile, err)
+		}
+		l.exitCode = 1
+		gcontext.SetShouldClose(true)
+		return nil, false
+	}
+
+	if selectedErr != nil && selectedProfile != "default" {
+		showErr(i18n.T("Failed to read \"%s\" profile.\nReverting to \"default\".\nError: %s"), selectedProfile, selectedErr)
+
+		l.bld.config = "default"
+		*launcherConfig.Profile = l.bld.config
+		saveConfig()
+	}
+
+	return c, true
 }
 
 func (l *launcher) setConfig(s string) {
@@ -2681,8 +2796,9 @@ func isDanserExitOK(waitErr error, processSuccess bool) bool {
 // readDanserOutput reads the child's stdout line by line with a bounded buffer.
 // Lines longer than 4 MiB (excluding the CRLF/LF line ending) are discarded and
 // reading continues, so an oversized encoder/panic line cannot stop progress
-// parsing or grow memory without bound. Reading always continues until EOF so
-// the child can never block forever on a full stdout pipe.
+// parsing or grow memory without bound. Reading continues until EOF, or drains
+// the buffered reader after a non-EOF read error, so the child can never block
+// forever on a full stdout pipe.
 func readDanserOutput(r io.Reader, onLine func(string)) {
 	const maxLineSize = 4 * 1024 * 1024
 
@@ -2722,14 +2838,19 @@ func readDanserOutput(r io.Reader, onLine func(string)) {
 				emitLine()
 				continue
 			}
-			if len(chunk) == 0 && err == io.EOF {
-				// A CR at EOF is a line ending, not line content.
+			if len(chunk) == 0 && err != nil {
+				// A CR at EOF or before a read error is a trailing line ending, not content.
 				pendingCR = false
 				if !discarding && len(line) > 0 {
-					onLine(string(line))
+					emitLine()
 				}
-				line = nil
-				discarding = false
+				if err == io.EOF {
+					return
+				}
+				log.Printf("Failed to read danser output: %v; draining remaining output.", err)
+				if _, drainErr := io.Copy(io.Discard, reader); drainErr != nil {
+					log.Printf("Failed to drain danser output: %v", drainErr)
+				}
 				return
 			}
 			pendingCR = false
@@ -2762,11 +2883,235 @@ func readDanserOutput(r io.Reader, onLine func(string)) {
 			}
 			return
 		default:
+			// ReadSlice can return buffered bytes together with a non-EOF error.
+			// Flush the partial line before draining so it is not dropped, and
+			// drain through reader (not raw r) to consume already-buffered bytes.
+			content := chunk
+			if len(content) > 0 && content[len(content)-1] == '\r' {
+				content = content[:len(content)-1]
+			}
+			appendContent(content)
+			if !discarding && len(line) > 0 {
+				emitLine()
+			}
 			log.Printf("Failed to read danser output: %v; draining remaining output.", err)
-			if _, drainErr := io.Copy(io.Discard, r); drainErr != nil {
+			if _, drainErr := io.Copy(io.Discard, reader); drainErr != nil {
 				log.Printf("Failed to drain danser output: %v", drainErr)
 			}
 			return
+		}
+	}
+}
+
+// openSettingsTokenEnv carries a per-child secret that authenticates both the
+// Ctrl+O settings marker and crash panic markers emitted on stdout.
+const openSettingsTokenEnv = "DANSER_OPEN_SETTINGS_TOKEN"
+
+var openSettingsLogTimestamp = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s+`)
+
+func newOpenSettingsToken() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		// Fall back to a timestamp-derived token if crypto/rand ever fails.
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+func withEnvVar(envList []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(envList)+1)
+	for _, entry := range envList {
+		if runtime.GOOS == "windows" {
+			if len(entry) >= len(prefix) && strings.EqualFold(entry[:len(prefix)], prefix) {
+				continue
+			}
+		} else if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, prefix+value)
+	return out
+}
+
+// isOpenSettingsLineWithToken verifies the Ctrl+O marker line. When token is
+// non-empty (set per child process via DANSER_OPEN_SETTINGS_TOKEN), the line
+// must carry that exact secret token so untrusted stdout (including newline
+// injection from filenames or replay paths) cannot spoof it.
+func isOpenSettingsLineWithToken(line, token string) bool {
+	rest := strings.TrimSpace(line)
+	if prefix := openSettingsLogTimestamp.FindString(rest); prefix != "" {
+		rest = strings.TrimSpace(rest[len(prefix):])
+	}
+	if token != "" {
+		return rest == "Launcher: Open settings "+token
+	}
+	return rest == "Launcher: Open settings"
+}
+
+// danserPanicMessage returns the panic message when line is a real panic
+// message written by app.go's closeHandler. Ordinary logs can contain "panic:"
+// inside a beatmap title ("Playing: Artist - Song panic: ..."), and untrusted
+// paths can inject newline-separated lines into stdout, so the marker must
+// carry the per-child token when one is configured. The token is stripped from
+// the returned message. When token is empty (for example direct unit tests),
+// the legacy timestamp-prefixed form is accepted without authentication.
+func danserPanicMessage(line, token string) (string, bool) {
+	rest := strings.TrimSpace(line)
+	if prefix := openSettingsLogTimestamp.FindString(rest); prefix != "" {
+		rest = rest[len(prefix):]
+	}
+
+	if token == "" {
+		if strings.HasPrefix(rest, "panic:") {
+			return rest, true
+		}
+		return "", false
+	}
+
+	prefix := "panic: token=" + token
+	if !strings.HasPrefix(rest, prefix) {
+		return "", false
+	}
+	if len(rest) == len(prefix) {
+		return "panic:", true
+	}
+	if rest[len(prefix)] != ' ' {
+		return "", false
+	}
+
+	return "panic: " + rest[len(prefix)+1:], true
+}
+
+// queueOpenSettingsFromOutput marshals the Ctrl+O settings request from the
+// danser output scanner to the main thread. Window operations are passed in so
+// tests can substitute them without an SDL context. Requests are coalesced while
+// one is pending so a burst of marker lines cannot steal focus repeatedly.
+func (l *launcher) openSettingsBlocked() bool {
+	return l.shuttingDown.Load() || launcherClosing.Load() || l.closeConfirmOpen.Load() || gcontext.ShouldClose()
+}
+
+func (l *launcher) queueOpenSettingsFromOutput(restore, focus func()) {
+	if l.openSettingsBlocked() {
+		return
+	}
+
+	if !l.openSettingsQueued.CompareAndSwap(false, true) {
+		return
+	}
+
+	goroutines.CallNonBlockMain(func() {
+		defer l.openSettingsQueued.Store(false)
+
+		if l.openSettingsBlocked() {
+			return
+		}
+
+		if l.currentEditor == nil || !l.currentEditor.opened {
+			l.openCurrentSettingsEditor()
+		}
+
+		restore()
+		focus()
+	})
+}
+
+// danserOutputState holds the values collected by the danser stdout scanner and
+// read after the scanner finishes.
+type danserOutputState struct {
+	openSettingsToken string
+	panicMessage      string
+	panicOnce         *sync.Once
+	panicWait         *sync.WaitGroup
+	resultFile        string
+	sawEncodeStart    bool
+}
+
+// handleDanserOutput reacts to a single line of danser's stdout. It is the
+// function startDanser's output scanner calls for every line, so it runs on the
+// output-scanning goroutine and must not touch ImGui state or the SDL window
+// directly: the popup stack is mutated on the main thread every frame and
+// SDL/AppKit require window calls to originate from the main thread. The Ctrl+O
+// settings request is therefore queued for the main loop. Window operations are
+// passed in so tests can drive this handler without an SDL context.
+func (l *launcher) handleDanserOutput(cmd *exec.Cmd, state *danserOutputState, line string, restore, focus func()) {
+	if isOpenSettingsLineWithToken(line, state.openSettingsToken) {
+		l.queueOpenSettingsFromOutput(restore, focus)
+	}
+
+	if panicMessage, ok := danserPanicMessage(line, state.openSettingsToken); ok {
+		state.panicOnce.Do(func() {
+			state.panicMessage = panicMessage
+			state.panicWait.Done()
+		})
+	}
+
+	if strings.Contains(line, "Starting encoding!") {
+		state.sawEncodeStart = true
+		l.recordMu.Lock()
+		active := l.danserCmd == cmd
+		if active {
+			l.encodeInProgress = true
+			l.encodeStart = time.Now()
+		}
+		l.recordMu.Unlock()
+
+		if active {
+			goroutines.CallNonBlockMain(func() {
+				gcontext.StartProgress()
+			})
+		}
+	}
+
+	if strings.Contains(line, "Finishing rendering") {
+		l.recordMu.Lock()
+		active := l.danserCmd == cmd
+		if active {
+			l.encodeInProgress = false
+			l.recordProgress = 1
+			l.recordStatus = "Finalizing..."
+			l.recordStatusSpeed = ""
+			l.recordStatusETA = ""
+		}
+		l.recordMu.Unlock()
+
+		if active {
+			goroutines.CallNonBlockMain(func() {
+				gcontext.SetProgress(1)
+			})
+		}
+	}
+
+	if idx := strings.Index(line, "Video is available at: "); idx > -1 {
+		state.resultFile = strings.TrimPrefix(line[idx:], "Video is available at: ")
+	}
+
+	if idx := strings.Index(line, "Screenshot "); idx > -1 && strings.Contains(line, " saved!") {
+		state.resultFile = strings.TrimSuffix(strings.TrimPrefix(line[idx:], "Screenshot "), " saved!")
+		state.resultFile = filepath.Join(env.DataDir(), "screenshots", state.resultFile)
+	}
+
+	if status, progress, speedText, speedVal, etaText, ok := parseRecordProgressLine(line); ok {
+		l.recordMu.Lock()
+		encoding := l.danserCmd == cmd && l.encodeInProgress
+		if encoding {
+			l.recordStatus = status
+			l.recordStatusSpeed = speedText
+			l.recordStatusETA = etaText
+			l.recordProgress = progress
+		}
+		l.recordMu.Unlock()
+
+		if encoding {
+			prog := progress
+			speed := speedVal
+			goroutines.CallNonBlockMain(func() {
+				if l.triangleSpeed != nil {
+					l.triangleSpeed.AddEvent(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+500, speed)
+				}
+				gcontext.SetProgress(prog)
+			})
 		}
 	}
 }
@@ -2791,9 +3136,10 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 	}
 
 	childSession := lazer.NewSessionCache(env.DataDir())
+	openSettingsToken := newOpenSettingsToken()
 	cmd := exec.Command(dExec, args...)
 	cmd.WaitDelay = danserWaitDelay
-	cmd.Env = withChildSessionEnv(os.Environ(), childSession)
+	cmd.Env = withEnvVar(withChildSessionEnv(os.Environ(), childSession), openSettingsTokenEnv, openSettingsToken)
 	prepareDanserCmd(cmd)
 
 	rFile, oFile, err := os.Pipe()
@@ -2843,13 +3189,11 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 	l.recordStatus = "Preparing..."
 	l.recordMu.Unlock()
 
-	panicMessage := ""
 	panicWait := &sync.WaitGroup{}
 	panicWait.Add(1)
 	var panicOnce sync.Once
 
-	resultFile := ""
-	sawEncodeStart := false
+	state := &danserOutputState{openSettingsToken: openSettingsToken, panicOnce: &panicOnce, panicWait: panicWait}
 	scanDone := make(chan struct{})
 
 	goroutines.Run(func() {
@@ -2863,87 +3207,7 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 		l.recordMu.Unlock()
 
 		readDanserOutput(rFile, func(line string) {
-			if strings.Contains(line, "Launcher: Open settings") {
-				if l.currentEditor == nil || !l.currentEditor.opened {
-					l.openCurrentSettingsEditor()
-				}
-
-				gcontext.Restore()
-				gcontext.Focus()
-			}
-
-			if strings.Contains(line, "panic:") {
-				panicMessage = line[strings.Index(line, "panic:"):]
-				panicOnce.Do(panicWait.Done)
-			}
-
-			if strings.Contains(line, "Starting encoding!") {
-				sawEncodeStart = true
-				l.recordMu.Lock()
-				active := l.danserCmd == cmd
-				if active {
-					l.encodeInProgress = true
-					l.encodeStart = time.Now()
-				}
-				l.recordMu.Unlock()
-
-				if active {
-					goroutines.CallNonBlockMain(func() {
-						gcontext.StartProgress()
-					})
-				}
-			}
-
-			if strings.Contains(line, "Finishing rendering") {
-				l.recordMu.Lock()
-				active := l.danserCmd == cmd
-				if active {
-					l.encodeInProgress = false
-					l.recordProgress = 1
-					l.recordStatus = "Finalizing..."
-					l.recordStatusSpeed = ""
-					l.recordStatusETA = ""
-				}
-				l.recordMu.Unlock()
-
-				if active {
-					goroutines.CallNonBlockMain(func() {
-						gcontext.SetProgress(1)
-					})
-				}
-			}
-
-			if idx := strings.Index(line, "Video is available at: "); idx > -1 {
-				resultFile = strings.TrimPrefix(line[idx:], "Video is available at: ")
-			}
-
-			if idx := strings.Index(line, "Screenshot "); idx > -1 && strings.Contains(line, " saved!") {
-				resultFile = strings.TrimSuffix(strings.TrimPrefix(line[idx:], "Screenshot "), " saved!")
-				resultFile = filepath.Join(env.DataDir(), "screenshots", resultFile)
-			}
-
-			if status, progress, speedText, speedVal, etaText, ok := parseRecordProgressLine(line); ok {
-				l.recordMu.Lock()
-				encoding := l.danserCmd == cmd && l.encodeInProgress
-				if encoding {
-					l.recordStatus = status
-					l.recordStatusSpeed = speedText
-					l.recordStatusETA = etaText
-					l.recordProgress = progress
-				}
-				l.recordMu.Unlock()
-
-				if encoding {
-					prog := progress
-					speed := speedVal
-					goroutines.CallNonBlockMain(func() {
-						if l.triangleSpeed != nil {
-							l.triangleSpeed.AddEvent(l.triangleSpeed.GetTime(), l.triangleSpeed.GetTime()+500, speed)
-						}
-						gcontext.SetProgress(prog)
-					})
-				}
-			}
+			l.handleDanserOutput(cmd, state, line, gcontext.Restore, gcontext.Focus)
 		})
 	})
 
@@ -2963,7 +3227,7 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 		close(done)
 
 		exitOK := isDanserExitOK(waitErr, cmd.ProcessState != nil && cmd.ProcessState.Success())
-		_, canceled := l.danserCleanup(cmd, exitOK, sawEncodeStart)
+		_, canceled := l.danserCleanup(cmd, exitOK, state.sawEncodeStart)
 
 		restore := true
 
@@ -2971,7 +3235,7 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 			panicWait.Wait()
 
 			goroutines.CallMain(func() {
-				pMsg := panicMessage
+				pMsg := state.panicMessage
 				if idx := strings.Index(pMsg, "Error:"); idx > -1 {
 					pMsg = pMsg[:idx-1] + "\n\n" + pMsg[idx+7:]
 				}
@@ -2985,8 +3249,8 @@ func (l *launcher) startDanser(args []string, pMode PMode, cMode Mode, showFileA
 				showMessage(mError, i18n.T("danser crashed! %s\n\n%s"), waitErr.Error(), pMsg)
 			})
 		} else if exitOK && !canceled && pMode != Watch && cMode != Play {
-			if showFileAfter && resultFile != "" {
-				platform.ShowFileInManager(resultFile)
+			if showFileAfter && state.resultFile != "" {
+				platform.ShowFileInManager(state.resultFile)
 			}
 
 			platform.Beep(platform.Ok)

@@ -13,11 +13,13 @@ import (
 func TestBeatMapConcurrentPathCacheInit(t *testing.T) {
 	env.Init("danser")
 	dir := t.TempDir()
-	savedGeneral := *settings.General
+	savedSongsDir := settings.General.OsuSongsDir
 	t.Cleanup(func() {
-		*settings.General = savedGeneral
+		settings.General.OsuSongsDir = savedSongsDir
+		settings.General.ResetDirCaches()
 	})
 	settings.General.OsuSongsDir = dir
+	settings.General.ResetDirCaches()
 
 	relDir := "concurrent-set"
 	bMap := NewBeatMap()

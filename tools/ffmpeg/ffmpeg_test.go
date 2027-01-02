@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -144,7 +146,7 @@ func TestDownloadStatusCheck(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if f, err := download(srv.URL + "/missing"); err == nil {
+	if f, err := download(srv.URL+"/missing", ""); err == nil {
 		f.Close()
 		os.Remove(f.Name())
 		t.Fatal("expected error for HTTP 404, got nil")
@@ -152,7 +154,7 @@ func TestDownloadStatusCheck(t *testing.T) {
 		t.Errorf("expected 404 in error, got %v", err)
 	}
 
-	f, err := download(srv.URL + "/ok")
+	f, err := download(srv.URL+"/ok", "")
 	if err != nil {
 		t.Fatalf("download(/ok) unexpected error: %v", err)
 	}
@@ -180,7 +182,7 @@ func TestDownloadTimeout(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f, err := download(srv.URL + "/slow")
+	f, err := download(srv.URL+"/slow", "")
 	if err == nil {
 		f.Close()
 		os.Remove(f.Name())
@@ -566,17 +568,15 @@ func TestDownloadSizeLimitAndSHA256(t *testing.T) {
 		orig := maxDownloadBytes
 		maxDownloadBytes = 8
 		t.Cleanup(func() { maxDownloadBytes = orig })
-		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
 
-		if _, err := download(srv.URL); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		if _, err := download(srv.URL, ""); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 			t.Fatalf("download error = %v, want size limit error", err)
 		}
 	})
 
 	t.Run("matching sha256 succeeds", func(t *testing.T) {
-		t.Setenv("FFMPEG_ARCHIVE_SHA256", strings.ToUpper(wantHex))
-
-		f, err := download(srv.URL)
+		// Uppercase input must be accepted (checksum files are lowercase).
+		f, err := download(srv.URL, strings.ToUpper(wantHex))
 		if err != nil {
 			t.Fatalf("download failed: %v", err)
 		}
@@ -594,10 +594,224 @@ func TestDownloadSizeLimitAndSHA256(t *testing.T) {
 	})
 
 	t.Run("mismatched sha256 fails", func(t *testing.T) {
-		t.Setenv("FFMPEG_ARCHIVE_SHA256", "deadbeef")
-
-		if _, err := download(srv.URL); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		if _, err := download(srv.URL, "deadbeef"); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 			t.Fatalf("download error = %v, want sha256 mismatch error", err)
+		}
+	})
+
+	t.Run("mismatch removes the temporary archive", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("TMPDIR", tmp)
+		t.Setenv("TMP", tmp)
+		t.Setenv("TEMP", tmp)
+
+		if _, err := download(srv.URL, "deadbeef"); err == nil {
+			t.Fatal("download succeeded with a wrong digest")
+		}
+
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "ffmpeg-dist") {
+				t.Fatalf("download left temporary archive %q behind after a mismatch", entry.Name())
+			}
+		}
+	})
+}
+
+func TestDownloadVerifiedArchiveRetriesStaleChecksum(t *testing.T) {
+	const archive = "ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.zip"
+
+	payload := []byte("fresh-archive-bytes")
+	fresh := sha256.Sum256(payload)
+	freshHex := hex.EncodeToString(fresh[:])
+	staleHex := strings.Repeat("ab", sha256.Size)
+
+	t.Run("republished checksum is re-fetched after a mismatch", func(t *testing.T) {
+		var checksumRequests, archiveRequests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/checksums.sha256"):
+				n := atomic.AddInt32(&checksumRequests, 1)
+				if n == 1 {
+					// The first response still describes the previous release.
+					_, _ = io.WriteString(w, staleHex+"  "+archive+"\n")
+					return
+				}
+				_, _ = io.WriteString(w, freshHex+"  "+archive+"\n")
+			default:
+				atomic.AddInt32(&archiveRequests, 1)
+				_, _ = w.Write(payload)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		f, err := downloadVerifiedArchive(srv.URL+"/download/latest/"+archive, archive)
+		if err != nil {
+			t.Fatalf("downloadVerifiedArchive() error = %v, want success after a retry", err)
+		}
+		defer func() {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}()
+
+		got, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Errorf("downloaded = %q, want %q", got, payload)
+		}
+		if n := atomic.LoadInt32(&checksumRequests); n != 2 {
+			t.Errorf("checksum endpoint requested %d times, want 2 (initial + retry)", n)
+		}
+		if n := atomic.LoadInt32(&archiveRequests); n != 2 {
+			t.Errorf("archive endpoint requested %d times, want 2 (rejected + retried)", n)
+		}
+	})
+
+	t.Run("persistent mismatch still fails", func(t *testing.T) {
+		var archiveRequests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/checksums.sha256") {
+				_, _ = io.WriteString(w, staleHex+"  "+archive+"\n")
+				return
+			}
+			atomic.AddInt32(&archiveRequests, 1)
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(srv.Close)
+
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		_, err := downloadVerifiedArchive(srv.URL+"/download/latest/"+archive, archive)
+		if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+			t.Fatalf("downloadVerifiedArchive() error = %v, want sha256 mismatch", err)
+		}
+		if n := atomic.LoadInt32(&archiveRequests); n != int32(archiveDownloadAttempts) {
+			t.Errorf("archive endpoint requested %d times, want %d", n, archiveDownloadAttempts)
+		}
+	})
+
+	t.Run("FFMPEG_ARCHIVE_SHA256 mismatch fails without retrying", func(t *testing.T) {
+		var archiveRequests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&archiveRequests, 1)
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(srv.Close)
+
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", staleHex)
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		if _, err := downloadVerifiedArchive(srv.URL+"/download/latest/"+archive, archive); err == nil {
+			t.Fatal("downloadVerifiedArchive() succeeded with an independent digest that does not match")
+		}
+		if n := atomic.LoadInt32(&archiveRequests); n != 1 {
+			t.Errorf("archive endpoint requested %d times, want 1 (an independent digest must not be retried)", n)
+		}
+	})
+
+	t.Run("checksum unavailable on retry fails instead of downloading unverified", func(t *testing.T) {
+		var checksumRequests, archiveRequests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/checksums.sha256") {
+				if atomic.AddInt32(&checksumRequests, 1) == 1 {
+					_, _ = io.WriteString(w, staleHex+"  "+archive+"\n")
+					return
+				}
+				http.NotFound(w, r)
+				return
+			}
+			atomic.AddInt32(&archiveRequests, 1)
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(srv.Close)
+
+		// Not strict: a missing checksum on the first attempt may still degrade,
+		// but once a mismatch was observed the retry must not download unverified
+		// bytes when the checksum becomes unavailable.
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		if _, err := downloadVerifiedArchive(srv.URL+"/download/latest/"+archive, archive); err == nil {
+			t.Fatal("downloadVerifiedArchive() succeeded without verification after a mismatch")
+		}
+		if n := atomic.LoadInt32(&archiveRequests); n != 1 {
+			t.Errorf("archive endpoint requested %d times, want 1 (the retry must not download unverified)", n)
+		}
+		if n := atomic.LoadInt32(&checksumRequests); n != 2 {
+			t.Errorf("checksum endpoint requested %d times, want 2", n)
+		}
+	})
+}
+
+func TestDownloadVerifiedArchiveDoesNotRetryNonMismatchErrors(t *testing.T) {
+	const archive = "ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.zip"
+
+	t.Run("strict checksum failure is not retried", func(t *testing.T) {
+		var checksumRequests, archiveRequests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/checksums.sha256") {
+				atomic.AddInt32(&checksumRequests, 1)
+				http.NotFound(w, r)
+				return
+			}
+			atomic.AddInt32(&archiveRequests, 1)
+		}))
+		t.Cleanup(srv.Close)
+
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		if _, err := downloadVerifiedArchive(srv.URL+"/download/latest/"+archive, archive); err == nil {
+			t.Fatal("downloadVerifiedArchive() succeeded without checksum data in strict mode")
+		}
+		if n := atomic.LoadInt32(&checksumRequests); n != 1 {
+			t.Errorf("checksum endpoint requested %d times, want 1 (checksum errors are not retried)", n)
+		}
+		if n := atomic.LoadInt32(&archiveRequests); n != 0 {
+			t.Errorf("archive endpoint requested %d times, want 0", n)
+		}
+	})
+
+	t.Run("malformed override is not retried", func(t *testing.T) {
+		var checksumRequests, archiveRequests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/checksums.sha256") {
+				atomic.AddInt32(&checksumRequests, 1)
+				http.NotFound(w, r)
+				return
+			}
+			atomic.AddInt32(&archiveRequests, 1)
+		}))
+		t.Cleanup(srv.Close)
+
+		var buf bytes.Buffer
+		origLogWriter := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(origLogWriter) })
+
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", strings.Repeat("z", sha256.Size*2))
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		if _, err := downloadVerifiedArchive(srv.URL+"/download/latest/"+archive, archive); err == nil {
+			t.Fatal("downloadVerifiedArchive() accepted a malformed FFMPEG_ARCHIVE_SHA256")
+		}
+		if n := atomic.LoadInt32(&checksumRequests); n != 0 {
+			t.Errorf("checksum endpoint requested %d times, want 0", n)
+		}
+		if n := atomic.LoadInt32(&archiveRequests); n != 0 {
+			t.Errorf("archive endpoint requested %d times, want 0", n)
+		}
+		if strings.Contains(buf.String(), "retrying the ffmpeg archive download") {
+			t.Fatalf("malformed override logged a retry: %s", buf.String())
 		}
 	})
 }
@@ -902,4 +1116,444 @@ func mustSingleBackupDir(t *testing.T, targetDir string) string {
 		t.Fatalf("expected 1 leftover backup dir, got %d (%v)", backups, entries)
 	}
 	return name
+}
+
+func TestParseArchiveChecksum(t *testing.T) {
+	const digest = "456f9e17ffaedacfb42dbaa10319aa9af694714e8047bffce109afc36486d109"
+	const archive = "ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.zip"
+
+	sums := "a316227e1664108ad488469fa95c82e4648b0a284c7abb30561ef20e90405849  ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip\n" +
+		digest + "  " + archive + "\n"
+
+	tests := []struct {
+		name    string
+		content string
+		asset   string
+		want    string
+		wantErr string
+	}{
+		{
+			name:    "parses sha256sum line for the requested asset",
+			content: sums,
+			asset:   archive,
+			want:    digest,
+		},
+		{
+			name:    "accepts the binary marker and surrounding whitespace",
+			content: "\r\n" + strings.ToUpper(digest) + " *" + archive + "  \r\n",
+			asset:   archive,
+			want:    digest,
+		},
+		{
+			name:    "accepts a leading ./ prefix on the asset name",
+			content: digest + "  ./" + archive + "\n",
+			asset:   archive,
+			want:    digest,
+		},
+		{
+			name:    "accepts repeated ./ prefixes on the asset name",
+			content: digest + "  ././" + archive + "\n",
+			asset:   archive,
+			want:    digest,
+		},
+		{
+			name: "conflicting duplicate digests are rejected",
+			content: digest + "  " + archive + "\n" +
+				"a316227e1664108ad488469fa95c82e4648b0a284c7abb30561ef20e90405849  " + archive + "\n",
+			asset:   archive,
+			wantErr: "conflicting checksums for " + archive,
+		},
+		{
+			name:    "matching duplicate digests are accepted",
+			content: digest + "  " + archive + "\n" + strings.ToUpper(digest) + " *" + archive + "\n",
+			asset:   archive,
+			want:    digest,
+		},
+		{
+			name:    "missing asset returns empty",
+			content: sums,
+			asset:   "ffmpeg-n9.9-latest-linux64-gpl-shared-9.9.zip",
+			want:    "",
+		},
+		{
+			name:    "malformed digest is rejected",
+			content: "not-a-digest  " + archive + "\n" + strings.Repeat("z", 64) + "  " + archive + "\n",
+			asset:   archive,
+			wantErr: "malformed sha256 digest",
+		},
+		{
+			name:    "mixed malformed and valid digest is rejected",
+			content: "not-a-digest  " + archive + "\n" + strings.Repeat("a", 64) + "  " + archive + "\n",
+			asset:   archive,
+			wantErr: "malformed sha256 digest",
+		},
+		{
+			name:    "empty contents returns empty",
+			content: "",
+			asset:   archive,
+			want:    "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseArchiveChecksum(tt.content, tt.asset)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseArchiveChecksum() error = %v, want %q", err, tt.wantErr)
+				}
+				if got != "" {
+					t.Fatalf("parseArchiveChecksum() = %q with error, want empty digest", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseArchiveChecksum() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("parseArchiveChecksum() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReleaseChecksumURL(t *testing.T) {
+	tests := []struct {
+		name       string
+		archiveURL string
+		assetName  string
+		want       string
+		wantErr    bool
+	}{
+		{
+			name:       "replaces the archive name with checksums.sha256",
+			archiveURL: "https://github.com/Wieku/FFmpeg-Builds/releases/download/latest/a.zip",
+			assetName:  "a.zip",
+			want:       "https://github.com/Wieku/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+		},
+		{
+			name:       "keeps the query string",
+			archiveURL: "https://mirror.example/download/a.zip?token=secret",
+			assetName:  "a.zip",
+			want:       "https://mirror.example/download/checksums.sha256?token=secret",
+		},
+		{
+			name:       "drops the fragment",
+			archiveURL: "https://mirror.example/download/a.zip#frag",
+			assetName:  "a.zip",
+			want:       "https://mirror.example/download/checksums.sha256",
+		},
+		{
+			name:       "rejects a url that does not end with the asset name",
+			archiveURL: "https://mirror.example/download/renamed.zip",
+			assetName:  "a.zip",
+			wantErr:    true,
+		},
+		{
+			name:       "rejects an invalid url",
+			archiveURL: "://bad",
+			assetName:  "a.zip",
+			wantErr:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := releaseChecksumURL(tt.archiveURL, tt.assetName)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("releaseChecksumURL(%q, %q) = %q, want error", tt.archiveURL, tt.assetName, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("releaseChecksumURL() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("releaseChecksumURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestArchiveChecksumFor(t *testing.T) {
+	const digest = "456f9e17ffaedacfb42dbaa10319aa9af694714e8047bffce109afc36486d109"
+	const archive = "ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.zip"
+
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		if r.URL.Path != "/download/latest/checksums.sha256" {
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(w, digest+"  "+archive+"\n")
+	}))
+	t.Cleanup(srv.Close)
+	url := srv.URL + "/download/latest/" + archive
+
+	archiveURL := func(t *testing.T, handler http.HandlerFunc) string {
+		t.Helper()
+		ts := httptest.NewServer(handler)
+		t.Cleanup(ts.Close)
+		return ts.URL + "/download/latest/" + archive
+	}
+
+	missingURL := archiveURL(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Not Found", http.StatusNotFound)
+	})
+
+	unlistedURL := archiveURL(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "a316227e1664108ad488469fa95c82e4648b0a284c7abb30561ef20e90405849  other.zip\n")
+	})
+
+	conflictingURL := archiveURL(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, digest+"  "+archive+"\n"+
+			"a316227e1664108ad488469fa95c82e4648b0a284c7abb30561ef20e90405849  "+archive+"\n")
+	})
+
+	t.Run("FFMPEG_ARCHIVE_SHA256 takes precedence", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "  "+strings.ToUpper(digest)+"  ")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+		atomic.StoreInt32(&requests, 0)
+
+		got, err := archiveChecksumFor(url, archive)
+		if err != nil || got != strings.ToUpper(digest) {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (%q, nil)", got, err, strings.ToUpper(digest))
+		}
+		if n := atomic.LoadInt32(&requests); n != 0 {
+			t.Fatalf("checksum endpoint requested %d times despite FFMPEG_ARCHIVE_SHA256", n)
+		}
+	})
+
+	t.Run("published checksum is used when the override is empty", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+		atomic.StoreInt32(&requests, 0)
+
+		got, err := archiveChecksumFor(url, archive)
+		if err != nil || got != digest {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (%q, nil)", got, err, digest)
+		}
+		if n := atomic.LoadInt32(&requests); n != 1 {
+			t.Fatalf("checksum endpoint requested %d times, want 1", n)
+		}
+	})
+
+	t.Run("malformed FFMPEG_ARCHIVE_SHA256 is rejected up front", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "0")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+		atomic.StoreInt32(&requests, 0)
+
+		got, err := archiveChecksumFor(url, archive)
+		if err == nil || !strings.Contains(err.Error(), "FFMPEG_ARCHIVE_SHA256") {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want an invalid override error", got, err)
+		}
+		if !strings.Contains(err.Error(), "64") {
+			t.Fatalf("archiveChecksumFor() error = %v, want the expected digest length", err)
+		}
+		if n := atomic.LoadInt32(&requests); n != 0 {
+			t.Fatalf("checksum endpoint requested %d times for a malformed override", n)
+		}
+	})
+
+	t.Run("non-hexadecimal FFMPEG_ARCHIVE_SHA256 is rejected up front", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", strings.Repeat("z", sha256.Size*2))
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+		atomic.StoreInt32(&requests, 0)
+
+		got, err := archiveChecksumFor(url, archive)
+		if err == nil || !strings.Contains(err.Error(), "not hexadecimal") {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want a non-hexadecimal override error", got, err)
+		}
+		if n := atomic.LoadInt32(&requests); n != 0 {
+			t.Fatalf("checksum endpoint requested %d times for a non-hexadecimal override", n)
+		}
+	})
+
+	t.Run("must verify mode rejects missing checksum without strict mode", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		got, err := archiveChecksumForAttempt(missingURL, archive, true)
+		if err == nil || got != "" {
+			t.Fatalf("archiveChecksumForAttempt(missing, true) = (%q, %v), want an error", got, err)
+		}
+		if !strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("archiveChecksumForAttempt() error = %v, want the mismatch reason", err)
+		}
+	})
+
+	t.Run("whitespace-only override falls back to the published checksum", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "  \t ")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+		atomic.StoreInt32(&requests, 0)
+
+		got, err := archiveChecksumFor(url, archive)
+		if err != nil || got != digest {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (%q, nil)", got, err, digest)
+		}
+		if n := atomic.LoadInt32(&requests); n != 1 {
+			t.Fatalf("checksum endpoint requested %d times, want 1", n)
+		}
+	})
+
+	t.Run("strict mode accepts a published checksum", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		got, err := archiveChecksumFor(url, archive)
+		if err != nil || got != digest {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (%q, nil)", got, err, digest)
+		}
+	})
+
+	t.Run("missing checksum degrades without strict mode", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		got, err := archiveChecksumFor(missingURL, archive)
+		if err != nil || got != "" {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (\"\", nil)", got, err)
+		}
+	})
+
+	t.Run("unlisted asset degrades without strict mode", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		got, err := archiveChecksumFor(unlistedURL, archive)
+		if err != nil || got != "" {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (\"\", nil)", got, err)
+		}
+	})
+
+	t.Run("checksum fetch timeout degrades without strict mode", func(t *testing.T) {
+		orig := checksumTimeout
+		checksumTimeout = 25 * time.Millisecond
+		t.Cleanup(func() { checksumTimeout = orig })
+
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		slowURL := archiveURL(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		})
+
+		start := time.Now()
+		if got, err := archiveChecksumFor(slowURL, archive); err != nil || got != "" {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (\"\", nil) on timeout", got, err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("archiveChecksumFor() took %v on timeout, want fast failure", elapsed)
+		}
+	})
+
+	t.Run("oversized checksums response degrades without strict mode", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		oversizedURL := archiveURL(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, strings.Repeat("a", int(maxChecksumsBytes)+1))
+		})
+
+		if got, err := archiveChecksumFor(oversizedURL, archive); err != nil || got != "" {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want (\"\", nil) on oversized checksums", got, err)
+		}
+	})
+
+	t.Run("strict mode rejects a missing checksum", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		got, err := archiveChecksumFor(missingURL, archive)
+		if err == nil || !strings.Contains(err.Error(), "FFMPEG_ARCHIVE_REQUIRE_CHECKSUM") {
+			t.Fatalf("archiveChecksumFor() error = %v, want strict-mode error", err)
+		}
+		if !strings.Contains(err.Error(), "HTTP 404") {
+			t.Fatalf("archiveChecksumFor() error = %v, want the underlying fetch cause", err)
+		}
+		if got != "" {
+			t.Fatalf("archiveChecksumFor() = %q, want empty digest", got)
+		}
+	})
+
+	t.Run("conflicting checksums are rejected without strict mode", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "")
+
+		got, err := archiveChecksumFor(conflictingURL, archive)
+		if err == nil || !strings.Contains(err.Error(), "conflicting checksums") {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want conflicting checksums error", got, err)
+		}
+		if strings.Contains(err.Error(), "does not list") {
+			t.Fatalf("conflicting checksums were reported as an unlisted asset: %v", err)
+		}
+		if got != "" {
+			t.Fatalf("archiveChecksumFor() = %q, want empty digest", got)
+		}
+	})
+
+	t.Run("conflicting checksums are rejected in strict mode", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		if got, err := archiveChecksumFor(conflictingURL, archive); err == nil || got != "" {
+			t.Fatalf("archiveChecksumFor() = (%q, %v), want conflicting checksums error", got, err)
+		}
+	})
+
+	t.Run("error does not repeat the checksum url", func(t *testing.T) {
+		t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+		t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", "1")
+
+		sumsURL, err := releaseChecksumURL(missingURL, archive)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = archiveChecksumFor(missingURL, archive)
+		if err == nil {
+			t.Fatal("archiveChecksumFor() succeeded, want HTTP 404 error")
+		}
+		if count := strings.Count(err.Error(), sumsURL); count != 1 {
+			t.Fatalf("archiveChecksumFor() error mentions the url %d times, want 1: %v", count, err)
+		}
+	})
+
+	for _, value := range []string{"true", "TRUE", "yes", "on"} {
+		t.Run("strict mode accepts truthy "+value, func(t *testing.T) {
+			t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+			t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", value)
+
+			if _, err := archiveChecksumFor(missingURL, archive); err == nil {
+				t.Fatalf("archiveChecksumFor() with FFMPEG_ARCHIVE_REQUIRE_CHECKSUM=%q succeeded, want error", value)
+			}
+		})
+	}
+
+	for _, value := range []string{"0", "false", "no", "off"} {
+		t.Run("falsy FFMPEG_ARCHIVE_REQUIRE_CHECKSUM degrades: "+value, func(t *testing.T) {
+			t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+			t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", value)
+
+			if got, err := archiveChecksumFor(missingURL, archive); err != nil || got != "" {
+				t.Fatalf("archiveChecksumFor() = (%q, %v), want (\"\", nil) for %q", got, err, value)
+			}
+		})
+	}
+
+	for _, value := range []string{"enabled", "random"} {
+		t.Run("invalid FFMPEG_ARCHIVE_REQUIRE_CHECKSUM errors: "+value, func(t *testing.T) {
+			t.Setenv("FFMPEG_ARCHIVE_SHA256", "")
+			t.Setenv("FFMPEG_ARCHIVE_REQUIRE_CHECKSUM", value)
+
+			if _, err := archiveChecksumFor(missingURL, archive); err == nil || !strings.Contains(err.Error(), "invalid FFMPEG_ARCHIVE_REQUIRE_CHECKSUM") {
+				t.Fatalf("archiveChecksumFor() with FFMPEG_ARCHIVE_REQUIRE_CHECKSUM=%q error = %v, want invalid env error", value, err)
+			}
+		})
+	}
 }

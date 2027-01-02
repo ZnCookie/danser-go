@@ -260,6 +260,7 @@ var zhUI = map[string]string{
 	"This config has different osu! Songs directory.\nRestart the launcher to see updated maps":                                       "该配置使用了不同的 osu! Songs 目录。\n请重启启动器以加载更新后的谱面。",
 	"invalid file state. Please don't modify the folder while launcher is running. Error: %s":                                         "文件状态异常。请勿在启动器运行时手动修改配置文件夹。错误：%s",
 	"Failed to read \"%s\" profile. Error: %s":                                                                                        "读取配置 \"%s\" 失败。错误：%s",
+	"%v; fallback \"%s\" profile error: %v":                                                                                           "%v；回退配置 \"%s\" 错误：%v",
 	"danser failed to start! %s":                                                                                                      "danser 启动失败！%s",
 	"danser crashed! %s\n\n%s":                                                                                                        "danser 发生崩溃！%s\n\n%s",
 	"Failed to move \"%s\" to Songs folder: %s":                                                                                       "无法将 \"%s\" 移动到 Songs 文件夹：%s",

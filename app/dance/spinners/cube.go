@@ -32,7 +32,7 @@ func NewCubeMover() *CubeMover {
 func (c *CubeMover) GetPositionAt(time float64) vector.Vector2f {
 	sDelta := c.GetSDelta(time)
 
-	spS := settings.CursorDance.Spinners[c.id%len(settings.CursorDance.Spinners)]
+	spS := settings.CursorDance.SpinnerAt(c.id)
 
 	radY := math32.Sin(sDelta/9000*2*math32.Pi) * 3.0 / 18 * math32.Pi
 	radX := math32.Sin(sDelta/5000*2*math32.Pi) * 3.0 / 18 * math32.Pi

@@ -17,7 +17,6 @@ func TestVideoDecoderDisposeUnblocksGetFrameAndPreventsRestart(t *testing.T) {
 		readyQueue:    make(chan Frame, BufferSize),
 		stopCh:        make(chan struct{}),
 		eofCh:         make(chan struct{}),
-		running:       true,
 	}
 
 	gotCh := make(chan Frame, 1)
@@ -61,7 +60,6 @@ func TestVideoDecoderEOFAndDisposeTimeout(t *testing.T) {
 			readyQueue:    make(chan Frame, BufferSize),
 			stopCh:        make(chan struct{}),
 			eofCh:         eofCh,
-			running:       true,
 		}
 		gotCh := make(chan Frame, 1)
 		go func() {
@@ -88,7 +86,6 @@ func TestVideoDecoderEOFAndDisposeTimeout(t *testing.T) {
 			stopCh:        make(chan struct{}),
 			eofCh:         make(chan struct{}),
 			readerDone:    readerDone,
-			running:       true,
 		}
 		start := time.Now()
 		if ok := dec.DisposeWithTimeout(30 * time.Millisecond); ok {
@@ -113,7 +110,6 @@ func TestVideoDecoderRepeatedStopWhileReaderAliveReturnsFalse(t *testing.T) {
 		stopCh:        make(chan struct{}),
 		eofCh:         make(chan struct{}),
 		readerDone:    readerDone,
-		running:       true,
 	}
 
 	if ok := dec.DisposeWithTimeout(20 * time.Millisecond); ok {

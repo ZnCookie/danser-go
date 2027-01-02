@@ -3,6 +3,7 @@ package settings
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/wieku/danser-go/framework/env"
 )
@@ -20,6 +21,12 @@ func initGeneral() *general {
 		UnpackOszFiles:    true,
 		VerboseImportLogs: false,
 	}
+}
+
+type cachedDir struct {
+	raw      string
+	dataDir  string
+	resolved string
 }
 
 type general struct {
@@ -44,51 +51,83 @@ type general struct {
 	// Whether import details should be shown. If false, only failures will be logged.
 	VerboseImportLogs bool
 
-	songsDir   *string
-	skinsDir   *string
-	replaysDir *string
+	dirMu      sync.RWMutex
+	songsDir   *cachedDir
+	skinsDir   *cachedDir
+	replaysDir *cachedDir
+}
+
+func (g *general) resolveCachedDir(slot **cachedDir, raw *string) string {
+	dataDir := env.DataDir()
+
+	g.dirMu.RLock()
+	r := *raw
+	if cached := *slot; cached != nil && cached.raw == r && cached.dataDir == dataDir {
+		resolved := cached.resolved
+		g.dirMu.RUnlock()
+		return resolved
+	}
+	g.dirMu.RUnlock()
+
+	g.dirMu.Lock()
+	defer g.dirMu.Unlock()
+
+	r = *raw
+	if cached := *slot; cached != nil && cached.raw == r && cached.dataDir == dataDir {
+		return cached.resolved
+	}
+
+	dir := filepath.Join(dataDir, r)
+	if filepath.IsAbs(r) {
+		dir = r
+	}
+
+	*slot = &cachedDir{
+		raw:      r,
+		dataDir:  dataDir,
+		resolved: dir,
+	}
+	return dir
 }
 
 func (g *general) GetSongsDir() string {
-	if g.songsDir == nil {
-		dir := filepath.Join(env.DataDir(), g.OsuSongsDir)
-
-		if filepath.IsAbs(g.OsuSongsDir) {
-			dir = g.OsuSongsDir
-		}
-
-		g.songsDir = &dir
-	}
-
-	return *g.songsDir
+	return g.resolveCachedDir(&g.songsDir, &g.OsuSongsDir)
 }
 
 func (g *general) GetSkinsDir() string {
-	if g.skinsDir == nil {
-		dir := filepath.Join(env.DataDir(), g.OsuSkinsDir)
-
-		if filepath.IsAbs(g.OsuSkinsDir) {
-			dir = g.OsuSkinsDir
-		}
-
-		g.skinsDir = &dir
-	}
-
-	return *g.skinsDir
+	return g.resolveCachedDir(&g.skinsDir, &g.OsuSkinsDir)
 }
 
 func (g *general) GetReplaysDir() string {
-	if g.replaysDir == nil {
-		dir := filepath.Join(env.DataDir(), g.OsuReplaysDir)
+	return g.resolveCachedDir(&g.replaysDir, &g.OsuReplaysDir)
+}
 
-		if filepath.IsAbs(g.OsuReplaysDir) {
-			dir = g.OsuReplaysDir
-		}
+// SetSongsDir updates OsuSongsDir and invalidates the resolved songs directory
+// cache atomically.
+func (g *general) SetSongsDir(dir string) {
+	g.dirMu.Lock()
+	g.OsuSongsDir = dir
+	g.songsDir = nil
+	g.dirMu.Unlock()
+}
 
-		g.replaysDir = &dir
-	}
+// SetSkinsDir updates OsuSkinsDir and invalidates the resolved skins directory
+// cache atomically so concurrent GetSkinsDir calls never race or store a stale
+// resolved path.
+func (g *general) SetSkinsDir(dir string) {
+	g.dirMu.Lock()
+	g.OsuSkinsDir = dir
+	g.skinsDir = nil
+	g.dirMu.Unlock()
+}
 
-	return *g.replaysDir
+// SetReplaysDir updates OsuReplaysDir and invalidates the resolved replays
+// directory cache atomically.
+func (g *general) SetReplaysDir(dir string) {
+	g.dirMu.Lock()
+	g.OsuReplaysDir = dir
+	g.replaysDir = nil
+	g.dirMu.Unlock()
 }
 
 // GetLazerRealmPath resolves OsuLazerRealmPath against env.DataDir() when
@@ -111,7 +150,26 @@ func (g *general) GetLazerRealmPath() string {
 // ResetDirCaches clears the cached resolved paths so subsequent Get*Dir calls
 // pick up newly assigned relative fields.
 func (g *general) ResetDirCaches() {
+	g.dirMu.Lock()
 	g.songsDir = nil
 	g.skinsDir = nil
 	g.replaysDir = nil
+	g.dirMu.Unlock()
+}
+
+// ResetSkinsDirCache clears only the cached resolved skins path so subsequent
+// GetSkinsDir calls pick up a newly assigned OsuSkinsDir without touching the
+// unrelated songs/replays caches that other goroutines may be reading.
+func (g *general) ResetSkinsDirCache() {
+	g.dirMu.Lock()
+	g.skinsDir = nil
+	g.dirMu.Unlock()
+}
+
+// ResetReplaysDirCache clears only the cached resolved replays path so
+// subsequent GetReplaysDir calls pick up a newly assigned OsuReplaysDir.
+func (g *general) ResetReplaysDirCache() {
+	g.dirMu.Lock()
+	g.replaysDir = nil
+	g.dirMu.Unlock()
 }

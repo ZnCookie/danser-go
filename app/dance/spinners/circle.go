@@ -15,6 +15,6 @@ func NewCircleMover() *CircleMover {
 }
 
 func (c *CircleMover) GetPositionAt(time float64) vector.Vector2f {
-	spS := settings.CursorDance.Spinners[c.id%len(settings.CursorDance.Spinners)]
+	spS := settings.CursorDance.SpinnerAt(c.id)
 	return vector.NewVec2fRad(rpms*c.GetSDelta(time)*2*math32.Pi, float32(spS.Radius)).Add(center.AddS(float32(spS.CenterOffsetX), float32(spS.CenterOffsetY)))
 }

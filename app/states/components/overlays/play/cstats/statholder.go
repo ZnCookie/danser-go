@@ -1,6 +1,8 @@
 package cstats
 
 import (
+	"sync"
+
 	"github.com/wieku/danser-go/app/beatmap"
 	"github.com/wieku/danser-go/app/beatmap/difficulty"
 	"github.com/wieku/danser-go/app/rulesets/osu"
@@ -12,11 +14,19 @@ type mod struct {
 	Name    string
 }
 
+// StatHolder keeps the values custom statistics templates read. The map is
+// written from the main thread (score updates) and from the settings reload
+// listener (registerRollingValue), and the click list is written from the main
+// thread, so every access goes through mu. StatDisplay.Update holds mu for the
+// whole update so rolling counters and time values are computed against a
+// consistent map.
 type StatHolder struct {
 	bMap       *beatmap.BeatMap
 	diff       *difficulty.Difficulty
 	stats      map[string]any
 	clickTimes []float64
+
+	mu sync.Mutex
 }
 
 func NewStatHolder(bMap *beatmap.BeatMap, diff *difficulty.Difficulty) *StatHolder {
@@ -37,6 +47,9 @@ func NewStatHolder(bMap *beatmap.BeatMap, diff *difficulty.Difficulty) *StatHold
 }
 
 func (h *StatHolder) SetMapStats(bMap *beatmap.BeatMap, pDiff *difficulty.Difficulty) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["artist"] = bMap.Artist
 	h.stats["title"] = bMap.Name
 	h.stats["creator"] = bMap.Creator
@@ -47,7 +60,7 @@ func (h *StatHolder) SetMapStats(bMap *beatmap.BeatMap, pDiff *difficulty.Diffic
 	h.stats["baseAR"] = pDiff.GetBaseAR()
 	h.stats["realAR"] = pDiff.ARReal
 
-	h.stats["baseOD"] = pDiff.GetBaseAR()
+	h.stats["baseOD"] = pDiff.GetBaseOD()
 	h.stats["realOD"] = pDiff.ODReal
 
 	h.stats["baseCS"] = pDiff.GetBaseCS()
@@ -78,18 +91,35 @@ func (h *StatHolder) SetMapStats(bMap *beatmap.BeatMap, pDiff *difficulty.Diffic
 }
 
 func (h *StatHolder) UpdateBPM() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.updateBPMLocked()
+}
+
+// updateBPMLocked requires h.mu to be held.
+func (h *StatHolder) updateBPMLocked() {
 	h.stats["bpm"] = h.bMap.Timings.Current.GetBaseBPM() * h.diff.GetSpeed()
 }
 
 func (h *StatHolder) SetUsername(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["name"] = name
 }
 
 func (h *StatHolder) SetHP(hp float64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["currentHP"] = hp
 }
 
 func (h *StatHolder) SetStars(attribs api.Attributes) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["starsAim"] = attribs.Aim
 	h.stats["starsSpeed"] = attribs.Speed
 	h.stats["starsFL"] = attribs.Flashlight
@@ -97,6 +127,9 @@ func (h *StatHolder) SetStars(attribs api.Attributes) {
 }
 
 func (h *StatHolder) SetCurrentStars(attribs api.Attributes) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["cStarsAim"] = attribs.Aim
 	h.stats["cStarsSpeed"] = attribs.Speed
 	h.stats["cStarsFL"] = attribs.Flashlight
@@ -104,6 +137,9 @@ func (h *StatHolder) SetCurrentStars(attribs api.Attributes) {
 }
 
 func (h *StatHolder) SetScoreStats(score osu.Score) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["score"] = score.Score
 
 	h.stats["countMiss"] = int64(score.CountMiss)
@@ -133,6 +169,9 @@ func (h *StatHolder) SetScoreStats(score osu.Score) {
 }
 
 func (h *StatHolder) SetFCPP(pp api.PPv2Results) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["fcPP"] = pp.Total
 	h.stats["fcPPAim"] = pp.Aim
 	h.stats["fcPPSpeed"] = pp.Speed
@@ -141,6 +180,9 @@ func (h *StatHolder) SetFCPP(pp api.PPv2Results) {
 }
 
 func (h *StatHolder) SetSSPP(pp api.PPv2Results) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.stats["ssPP"] = pp.Total
 	h.stats["ssPPAim"] = pp.Aim
 	h.stats["ssPPSpeed"] = pp.Speed
@@ -149,10 +191,21 @@ func (h *StatHolder) SetSSPP(pp api.PPv2Results) {
 }
 
 func (h *StatHolder) AddClick(time float64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.clickTimes = append(h.clickTimes, time)
 }
 
 func (h *StatHolder) UpdateTime(time float64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.updateTimeLocked(time)
+}
+
+// updateTimeLocked requires h.mu to be held.
+func (h *StatHolder) updateTimeLocked(time float64) {
 	var count int64
 
 	earliestTimeValid := time - 1000*h.diff.GetSpeed()

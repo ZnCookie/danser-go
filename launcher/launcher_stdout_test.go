@@ -1,7 +1,9 @@
 package launcher
 
 import (
+	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -131,4 +133,130 @@ func TestReadDanserOutputHandlesCRLFAtSizeLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+type readStep struct {
+	data string
+	err  error
+}
+
+// stepErrorReader returns scripted (data, err) pairs on successive Read calls
+// and then returns fallback on every further Read.
+type stepErrorReader struct {
+	steps    []readStep
+	index    int
+	fallback error
+	reads    int
+}
+
+func (r *stepErrorReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.index < len(r.steps) {
+		s := r.steps[r.index]
+		r.index++
+		return copy(p, s.data), s.err
+	}
+	return 0, r.fallback
+}
+
+func runReadDanserOutputWithTimeout(t *testing.T, r io.Reader) []string {
+	t.Helper()
+
+	var lines []string
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		readDanserOutput(r, func(line string) {
+			lines = append(lines, line)
+		})
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("readDanserOutput did not return after a non-EOF read error")
+	}
+
+	return lines
+}
+
+func TestReadDanserOutputFlushesPartialLineOnNonEOFError(t *testing.T) {
+	readErr := errors.New("simulated pipe read failure")
+	r := &stepErrorReader{
+		steps:    []readStep{{data: "first partial line"}},
+		fallback: readErr,
+	}
+
+	lines := runReadDanserOutputWithTimeout(t, r)
+	want := []string{"first partial line"}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("lines = %q, want %q (partial line must be emitted once)", lines, want)
+	}
+}
+
+func TestReadDanserOutputReadErrorKeepsBufferedLinesAndTail(t *testing.T) {
+	readErr := errors.New("simulated pipe read failure")
+
+	cases := []struct {
+		name string
+		data string
+		want []string
+	}{
+		{"complete line and partial tail", "line A\npartial tail", []string{"line A", "partial tail"}},
+		{"two complete lines and partial tail", "line A\nline B\npartial tail", []string{"line A", "line B", "partial tail"}},
+		{"CRLF and trailing CR stripped", "line A\r\npartial tail\r", []string{"line A", "partial tail"}},
+		{"error on first read without data", "", nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &stepErrorReader{
+				steps:    []readStep{{data: tc.data, err: readErr}},
+				fallback: readErr,
+			}
+
+			lines := runReadDanserOutputWithTimeout(t, r)
+			if !slices.Equal(lines, tc.want) {
+				t.Fatalf("lines = %q, want %q", lines, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadDanserOutputDrainsAfterNonEOFError(t *testing.T) {
+	readErr := errors.New("simulated pipe read failure")
+
+	t.Run("persistent error stops drain promptly", func(t *testing.T) {
+		r := &stepErrorReader{
+			steps:    []readStep{{data: "tail-before-error", err: readErr}},
+			fallback: readErr,
+		}
+
+		lines := runReadDanserOutputWithTimeout(t, r)
+		if !slices.Equal(lines, []string{"tail-before-error"}) {
+			t.Fatalf("lines = %q, want [tail-before-error]", lines)
+		}
+		if r.reads > 10 {
+			t.Fatalf("underlying reader read %d times after persistent errors; io.Copy should stop on error", r.reads)
+		}
+	})
+
+	t.Run("remaining reader output is drained and discarded", func(t *testing.T) {
+		r := &stepErrorReader{
+			steps: []readStep{
+				{data: "emitted\npartial", err: readErr},
+				{data: "after error line\nalso drained\n", err: nil},
+			},
+			fallback: readErr,
+		}
+
+		lines := runReadDanserOutputWithTimeout(t, r)
+		want := []string{"emitted", "partial"}
+		if !slices.Equal(lines, want) {
+			t.Fatalf("lines = %q, want %q (bytes drained after the error must not be emitted)", lines, want)
+		}
+		if r.index < 2 {
+			t.Fatalf("drain consumed only %d scripted chunks, want remaining reader output drained", r.index)
+		}
+	})
 }

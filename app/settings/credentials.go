@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/files"
 	"io"
 	"log"
@@ -34,14 +33,16 @@ type credentials struct {
 var srcDataCred []byte
 
 func LoadCredentials() {
-	if err := os.MkdirAll(env.ConfigDir(), 0755); err != nil {
+	if err := os.MkdirAll(settingsConfigDir(), 0755); err != nil {
 		panic(err)
 	}
 
-	file, err := os.Open(filepath.Join(env.ConfigDir(), "credentials.json"))
+	file, err := os.Open(filepath.Join(settingsConfigDir(), "credentials.json"))
 
 	if os.IsNotExist(err) {
-		SaveCredentials(true)
+		if saveErr := saveCredentials(true); saveErr != nil {
+			log.Printf("ApiConnector: WARNING: failed to create credentials file: %v", saveErr)
+		}
 	} else if err != nil {
 		panic(err)
 	} else {
@@ -49,7 +50,9 @@ func LoadCredentials() {
 
 		loadCredentials(file)
 
-		SaveCredentials(false) // this is done to save additions from the current format
+		if saveErr := saveCredentials(false); saveErr != nil { // this is done to save additions from the current format
+			log.Printf("ApiConnector: WARNING: failed to save credentials file: %v", saveErr)
+		}
 	}
 }
 
@@ -69,24 +72,47 @@ func loadCredentials(file *os.File) {
 }
 
 func SaveCredentials(forceSave bool) {
-	data, err := json.MarshalIndent(Credentails, "", "\t")
-	if err != nil {
+	if err := saveCredentials(forceSave); err != nil {
 		panic(err)
 	}
+}
 
-	fPath := filepath.Join(env.ConfigDir(), "credentials.json")
-
-	if forceSave || !bytes.Equal(data, srcDataCred) { // Don't rewrite the file unless necessary
-		log.Println(fmt.Sprintf(`ApiConnector: Saving current settings to "%s"`, fPath))
-
-		srcDataCred = data
-
-		if err = os.MkdirAll(filepath.Dir(fPath), 0755); err != nil {
-			panic(err)
-		}
-
-		if err = os.WriteFile(fPath, data, 0644); err != nil {
-			panic(err)
-		}
+// SaveCredentialsOrWarn persists credentials but only logs a warning on
+// failure. Automatic token refreshes use it so a read-only config directory
+// does not terminate a running session.
+func SaveCredentialsOrWarn(forceSave bool) {
+	if err := saveCredentials(forceSave); err != nil {
+		log.Printf("ApiConnector: WARNING: failed to save credentials file: %v", err)
 	}
+}
+
+// saveCredentials writes credentials.json when forceSave is set or the
+// marshalled data differs from the last loaded or saved content. It returns
+// write errors instead of panicking so startup can keep running with default
+// credentials when the settings directory is read-only.
+func saveCredentials(forceSave bool) error {
+	data, err := json.MarshalIndent(Credentails, "", "\t")
+	if err != nil {
+		return err
+	}
+
+	fPath := filepath.Join(settingsConfigDir(), "credentials.json")
+
+	if !forceSave && bytes.Equal(data, srcDataCred) { // Don't rewrite the file unless necessary
+		return nil
+	}
+
+	log.Println(fmt.Sprintf(`ApiConnector: Saving current settings to "%s"`, fPath))
+
+	if err = os.MkdirAll(filepath.Dir(fPath), 0755); err != nil {
+		return err
+	}
+
+	if err = os.WriteFile(fPath, data, 0644); err != nil {
+		return err
+	}
+
+	srcDataCred = data
+
+	return nil
 }
