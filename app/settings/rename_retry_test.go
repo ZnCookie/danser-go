@@ -84,6 +84,39 @@ func TestRenameAtomicFileRetriesTransientErrors(t *testing.T) {
 	})
 }
 
+func TestRenameAtomicFileRetriesWrappedAccessDenied(t *testing.T) {
+	origRename := renameFileFn
+	origIsTransient := isTransientRenameErrFn
+	origWait := renameRetryWait
+	t.Cleanup(func() {
+		renameFileFn = origRename
+		isTransientRenameErrFn = origIsTransient
+		renameRetryWait = origWait
+	})
+
+	// classifyRenameError is platform-independent, so this exercises the
+	// Windows access-denied classification on every host.
+	isTransientRenameErrFn = classifyRenameError
+
+	attempts := 0
+	waits := 0
+	renameFileFn = func(oldpath, newpath string) error {
+		attempts++
+		if attempts == 1 {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: winErrorAccessDenied}
+		}
+		return nil
+	}
+	renameRetryWait = func(time.Duration) { waits++ }
+
+	if err := renameAtomicFile("tmp", "target"); err != nil {
+		t.Fatalf("renameAtomicFile returned %v, want nil", err)
+	}
+	if attempts != 2 || waits != 1 {
+		t.Fatalf("attempts=%d waits=%d, want 2 and 1", attempts, waits)
+	}
+}
+
 func TestWriteSaveAtomicRechecksBeforeRenameOnRetry(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "default.json")

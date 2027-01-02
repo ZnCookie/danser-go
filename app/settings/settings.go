@@ -68,7 +68,9 @@ func LoadConfig(file *os.File) (*Config, error) {
 
 	log.Println(fmt.Sprintf(`SettingsManager: Loading "%s"`, file.Name()))
 
-	data, err := io.ReadAll(files.NewUnicodeReader(file))
+	// Keep the original bytes alongside the decoded settings for guarded saves.
+	var raw bytes.Buffer
+	data, err := io.ReadAll(files.NewUnicodeReader(io.TeeReader(file, &raw)))
 	if err != nil {
 		return nil, fmt.Errorf("SettingsManager: Failed to read %s! Error: %s", file.Name(), err)
 	}
@@ -79,6 +81,7 @@ func LoadConfig(file *os.File) (*Config, error) {
 
 	config.srcPath = file.Name()
 	config.srcData = data
+	config.srcRaw = raw.Bytes()
 
 	if err := json.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("SettingsManager: Failed to parse %s! Please re-check the file for mistakes. Error: %s", file.Name(), err)
@@ -127,38 +130,69 @@ func (config *Config) migrateCursorDance() {
 
 // migrateCursorDanceFields migrates legacy Dance fields into CursorDance.
 // When present is nil (full config load), all legacy fields overwrite
-// CursorDance. When present is non-nil (partial -sPatch), only fields whose
-// lowercased JSON keys appear in present overwrite existing CursorDance values.
+// CursorDance like the original migration did. When present is non-nil
+// (partial -sPatch), only supplied fields overwrite CursorDance values.
+// Replacement lists inherit other settings from the existing entries by index.
 func (config *Config) migrateCursorDanceFields(present map[string]bool) {
 	if config.Dance == nil {
 		return
 	}
 
+	full := present == nil
 	hasField := func(name string) bool {
-		return present == nil || present[name]
+		return full || present[name]
 	}
 
+	dance := config.CursorDance
+	legacy := config.Dance
 	if hasField("movers") {
-		movers := make([]*mover, 0, len(config.Dance.Movers))
-		for _, m := range config.Dance.Movers {
-			movers = append(movers, &mover{
-				Mover:             m,
-				SliderDance:       config.Dance.SliderDance,
-				RandomSliderDance: config.Dance.RandomSliderDance,
-			})
+		movers := make([]*mover, len(legacy.Movers))
+		for i, name := range legacy.Movers {
+			entry := mover{}
+			if !full && i < len(dance.Movers) && dance.Movers[i] != nil {
+				entry = *dance.Movers[i]
+			}
+			entry.Mover = name
+			movers[i] = &entry
 		}
-		config.CursorDance.Movers = movers
+		dance.Movers = movers
+	}
+
+	setSliderDance := hasField("sliderdance")
+	setRandomSliderDance := hasField("randomsliderdance")
+	if setSliderDance || setRandomSliderDance {
+		for _, entry := range dance.Movers {
+			if entry == nil {
+				continue
+			}
+			if setSliderDance {
+				entry.SliderDance = legacy.SliderDance
+			}
+			if setRandomSliderDance {
+				entry.RandomSliderDance = legacy.RandomSliderDance
+			}
+		}
 	}
 
 	if hasField("spinners") {
-		spinners := make([]*spinner, 0, len(config.Dance.Spinners))
-		for _, m := range config.Dance.Spinners {
-			spinners = append(spinners, &spinner{
-				Mover:  m,
-				Radius: config.Dance.SpinnerRadius,
-			})
+		spinners := make([]*spinner, len(legacy.Spinners))
+		for i, name := range legacy.Spinners {
+			entry := DefaultsFactory.InitSpinner()
+			if !full && i < len(dance.Spinners) && dance.Spinners[i] != nil {
+				*entry = *dance.Spinners[i]
+			}
+			entry.Mover = name
+			spinners[i] = entry
 		}
-		config.CursorDance.Spinners = spinners
+		dance.Spinners = spinners
+	}
+
+	if hasField("spinnerradius") {
+		for _, entry := range dance.Spinners {
+			if entry != nil {
+				entry.Radius = legacy.SpinnerRadius
+			}
+		}
 	}
 
 	if hasField("battle") {
@@ -303,13 +337,26 @@ func (config *Config) GetCombined() *CombinedConfig {
 // it separately from writing lets the settings watcher serialize a config while
 // it is still private (under configMu) and only touch the file after the reload
 // has been published, so runtime writes to the published settings cannot race
-// with the JSON marshalling. baseline holds the srcData observed when preparing,
-// used by the watcher to detect external writes before replacing the file.
+// with the JSON marshalling. baseline holds the source bytes used to detect
+// external edits before writing normalized settings back to disk.
 type pendingSave struct {
 	path       string
 	data       []byte
 	baseline   []byte
 	createOnly bool
+}
+
+// verifyTarget checks that the staged write still points at the active settings
+// file and that its contents still match the settings we loaded.
+func (save pendingSave) verifyTarget(target string) error {
+	resolved, err := resolveSymlinkTarget(save.path)
+	if err != nil {
+		return err
+	}
+	if resolved != target {
+		return errDiskChangedDuringReload
+	}
+	return verifySettingsFileUnchanged(target, save.baseline)
 }
 
 // prepareSave returns the destination path and serialized document when the
@@ -547,10 +594,10 @@ func renameAtomicFileChecked(tmpName, target string, beforeRename func() error) 
 // the last saved state only after the disk write succeeds. It must not take
 // configMu so callers already holding configMu (such as loadSettings) cannot
 // deadlock.
-func (config *Config) writeSaveErr(save pendingSave) error {
+func (config *Config) writeSaveErr(save pendingSave, beforeRename func(string) error) error {
 	log.Println(fmt.Sprintf(`SettingsManager: Saving settings to "%s"`, save.path))
 
-	if err := writeSaveAtomic(save); err != nil {
+	if err := writeSaveAtomicChecked(save, beforeRename); err != nil {
 		if errors.Is(err, errSaveTargetAppeared) {
 			srcMetaMu.Lock()
 			config.pendingCreate = false
@@ -569,19 +616,15 @@ func (config *Config) writeSaveErr(save pendingSave) error {
 	return nil
 }
 
-func (config *Config) writeSave(save pendingSave) {
-	if err := config.writeSaveErr(save); err != nil {
-		panic(err)
-	}
-}
-
 func (config *Config) Save(path string, forceSave bool) {
 	save, ok := config.prepareSave(path, forceSave)
 	if !ok {
 		return
 	}
 
-	config.writeSave(save)
+	if err := config.writeSaveErr(save, nil); err != nil {
+		panic(err)
+	}
 }
 
 // saveStartup persists normalization or initial settings at startup, logging a
@@ -592,12 +635,19 @@ func (config *Config) saveStartup(path string, forceSave bool) {
 		return
 	}
 
-	if err := config.writeSaveErr(save); err != nil {
-		if errors.Is(err, errSaveTargetAppeared) {
+	var beforeRename func(string) error
+	if !save.createOnly {
+		beforeRename = save.verifyTarget
+	}
+	if err := config.writeSaveErr(save, beforeRename); err != nil {
+		switch {
+		case errors.Is(err, errSaveTargetAppeared):
 			log.Printf("SettingsManager: not saving settings to %q because a file appeared there; keeping its contents", save.path)
-			return
+		case errors.Is(err, errDiskChangedDuringReload):
+			log.Printf("SettingsManager: skipping startup normalization save of %q because the file changed on disk", save.path)
+		default:
+			log.Printf("SettingsManager: WARNING: failed to save settings to %q: %v", save.path, err)
 		}
-		log.Printf("SettingsManager: WARNING: failed to save settings to %q: %v", save.path, err)
 	}
 }
 

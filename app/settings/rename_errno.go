@@ -14,13 +14,13 @@ const (
 	winErrorLockViolation    syscall.Errno = 33
 )
 
-// isTransientRenameErrno reports whether errno is a transient Windows
-// sharing/lock violation. ERROR_ACCESS_DENIED is deliberately not transient:
-// a read-only file or an ACL denial fails on every retry, so retrying only
-// delays the reported error.
+// isTransientRenameErrno reports whether errno is a transient Windows rename
+// conflict. ERROR_ACCESS_DENIED is retried because external editors, sync
+// clients, and antivirus scanners briefly deny access while holding the target
+// file open; retries are finite, so persistent denials are still reported.
 func isTransientRenameErrno(errno syscall.Errno) bool {
 	switch errno {
-	case winErrorSharingViolation, winErrorLockViolation:
+	case winErrorAccessDenied, winErrorSharingViolation, winErrorLockViolation:
 		return true
 	default:
 		return false

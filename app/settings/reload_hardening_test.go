@@ -1215,6 +1215,126 @@ func TestLoadPatchPartialLegacyDancePreservesModernCursorDance(t *testing.T) {
 	}
 }
 
+func TestLegacyDancePatchUpdatesSuppliedFields(t *testing.T) {
+	initialMovers := []mover{
+		{Mover: "spline", SliderDance: true},
+		{Mover: "flower", RandomSliderDance: true},
+	}
+	initialSpinners := []spinner{
+		{Mover: "circle", Radius: 120, CenterOffsetX: 10},
+		{Mover: "heart", Radius: 80},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		patch    string
+		movers   []mover
+		spinners []spinner
+	}{
+		{
+			name:  "slider dance without a list",
+			patch: `{"Dance":{"SliderDance":false}}`,
+			movers: []mover{
+				{Mover: "spline"},
+				{Mover: "flower", RandomSliderDance: true},
+			},
+		},
+		{
+			name:  "random slider dance without a list",
+			patch: `{"Dance":{"RandomSliderDance":true}}`,
+			movers: []mover{
+				{Mover: "spline", SliderDance: true, RandomSliderDance: true},
+				{Mover: "flower", RandomSliderDance: true},
+			},
+		},
+		{
+			name:  "replacement lists keep omitted settings by index",
+			patch: `{"Dance":{"Movers":["linear","bezier","pippi"],"RandomSliderDance":true,"Spinners":["square","cube","triangle"]}}`,
+			movers: []mover{
+				{Mover: "linear", SliderDance: true, RandomSliderDance: true},
+				{Mover: "bezier", RandomSliderDance: true},
+				{Mover: "pippi", RandomSliderDance: true},
+			},
+			spinners: []spinner{
+				{Mover: "square", Radius: 120, CenterOffsetX: 10},
+				{Mover: "cube", Radius: 80},
+				{Mover: "triangle", Radius: 100},
+			},
+		},
+		{
+			name:  "spinner radius without a list",
+			patch: `{"Dance":{"SpinnerRadius":150}}`,
+			spinners: []spinner{
+				{Mover: "circle", Radius: 150, CenterOffsetX: 10},
+				{Mover: "heart", Radius: 150},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateWatcherSettings(t)
+
+			currentConfig = NewConfigFile()
+			dance := currentConfig.CursorDance
+			dance.Movers = nil
+			for _, entry := range initialMovers {
+				dance.Movers = append(dance.Movers, &entry)
+			}
+			dance.Spinners = nil
+			for _, entry := range initialSpinners {
+				dance.Spinners = append(dance.Spinners, &entry)
+			}
+
+			JsonPatch = tc.patch
+			ApplyStartupPatch()
+
+			if currentConfig.Dance != nil || CursorDance != dance {
+				t.Fatal("startup did not publish the migrated config")
+			}
+			if tc.movers == nil {
+				tc.movers = initialMovers
+			}
+			if tc.spinners == nil {
+				tc.spinners = initialSpinners
+			}
+			if len(dance.Movers) != len(tc.movers) || len(dance.Spinners) != len(tc.spinners) {
+				t.Fatalf("got %d movers and %d spinners, want %d and %d",
+					len(dance.Movers), len(dance.Spinners), len(tc.movers), len(tc.spinners))
+			}
+			for i, want := range tc.movers {
+				if got := dance.Movers[i]; got == nil || *got != want {
+					t.Errorf("mover %d = %+v, want %+v", i, got, want)
+				}
+			}
+			for i, want := range tc.spinners {
+				if got := dance.Spinners[i]; got == nil || *got != want {
+					t.Errorf("spinner %d = %+v, want %+v", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadConfigFullLegacyDanceMigrationCompatibility(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-dance.json")
+	data := `{
+		"CursorDance":{"Movers":[{"Mover":"spline","SliderDance":true}],"Spinners":[{"Mover":"circle","Radius":80}]},
+		"Dance":{"Movers":["linear"],"Spinners":["heart"],"RandomSliderDance":true,"SpinnerRadius":120}
+	}`
+	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := readConfigFromDisk(t, path)
+	if cfg.Dance != nil || len(cfg.CursorDance.Movers) != 1 || len(cfg.CursorDance.Spinners) != 1 {
+		t.Fatal("full file load did not replace the modern lists")
+	}
+	if got, want := cfg.CursorDance.Movers[0], (mover{Mover: "linear", RandomSliderDance: true}); got == nil || *got != want {
+		t.Errorf("mover = %+v, want %+v", got, want)
+	}
+	if got, want := cfg.CursorDance.Spinners[0], (spinner{Mover: "heart", Radius: 120}); got == nil || *got != want {
+		t.Errorf("spinner = %+v, want %+v", got, want)
+	}
+}
+
 func TestWatcherNormalizesUTF16ConfigToUTF8(t *testing.T) {
 	isolateWatcherSettings(t)
 

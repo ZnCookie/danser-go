@@ -919,6 +919,170 @@ func TestWatcherFollowsSymlinkedSettingsFile(t *testing.T) {
 	}
 }
 
+func TestWatcherFollowsDirectoryAndRelativeFileSymlinks(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.Mkdir(realDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := filepath.Join(root, "settings")
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Skipf("directory symlinks are not supported in this environment: %v", err)
+	}
+
+	target := filepath.Join(realDir, "profile.json")
+	writeCanonicalWidthFile(t, target, 100)
+	link := filepath.Join(aliasDir, "default.json")
+	if err := os.Symlink("profile.json", link); err != nil {
+		t.Skipf("file symlinks are not supported in this environment: %v", err)
+	}
+
+	applied, _ := startWidthWatcherForTest(t, link)
+	// Linux may report this write as settings/profile.json.
+	writeCanonicalWidthFile(t, target, 200)
+	waitForWidth(t, applied, 200, 5*time.Second, "after writing the resolved target")
+	writeCanonicalWidthFile(t, link, 201)
+	waitForWidth(t, applied, 201, 5*time.Second, "after writing through both symlinks")
+}
+
+func encodeASCIISettingsUTF16LE(body []byte) []byte {
+	raw := make([]byte, 2+2*len(body))
+	raw[0], raw[1] = 0xFF, 0xFE
+	for i, b := range body {
+		raw[2+i*2] = b
+	}
+	return raw
+}
+
+func TestLoadSettingsStartupNormalizationPreservesExternalChangesDuringRetry(t *testing.T) {
+	for _, name := range []string{"external edit", "symlink retarget"} {
+		t.Run(name, func(t *testing.T) {
+			dir := isolateSettingsDirs(t)
+			isolateWatcherSettings(t)
+			isolateCredentials(t)
+
+			path := filepath.Join(dir, "default.json")
+			target := path
+			initial := encodeASCIISettingsUTF16LE([]byte(`{"Graphics":{"Width":1000}}`))
+			want := []byte(`{"Graphics":{"Width":4321}}`)
+
+			retarget := name == "symlink retarget"
+			nextTarget := filepath.Join(dir, "next.json")
+			if retarget {
+				target = filepath.Join(dir, "original.json")
+				if err := os.WriteFile(nextTarget, initial, 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Skipf("symlinks are not supported in this environment: %v", err)
+				}
+				// Both files have the same bytes. The path change alone
+				// must prevent a write to the old target.
+				want = initial
+			}
+			if err := os.WriteFile(target, initial, 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			origRename, origClassify, origWait := renameFileFn, isTransientRenameErrFn, renameRetryWait
+			t.Cleanup(func() {
+				renameFileFn, isTransientRenameErrFn, renameRetryWait = origRename, origClassify, origWait
+			})
+
+			attempts := 0
+			isTransientRenameErrFn = classifyRenameError
+			renameFileFn = func(from, to string) error {
+				attempts++
+				if attempts == 1 {
+					return &os.LinkError{Op: "rename", Old: from, New: to, Err: winErrorSharingViolation}
+				}
+				return os.Rename(from, to)
+			}
+			renameRetryWait = func(time.Duration) {
+				if retarget {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(nextTarget, path); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(path, want, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if LoadSettingsNoWatch("") || Graphics.Width != 1000 {
+				t.Fatalf("startup did not load the original config, Width = %d", Graphics.Width)
+			}
+			if attempts != 1 {
+				t.Fatalf("got %d rename attempts, want 1 before skipping the stale write", attempts)
+			}
+			for _, file := range []string{target, path} {
+				got, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("startup normalization overwrote %q", file)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadSettingsStartupNormalizesBOMEncodedFiles(t *testing.T) {
+	body := []byte(`{"Graphics":{"Width":1357}}`)
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"UTF-8 BOM", append([]byte{0xEF, 0xBB, 0xBF}, body...)},
+		{"UTF-16LE BOM", encodeASCIISettingsUTF16LE(body)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := isolateSettingsDirs(t)
+			isolateWatcherSettings(t)
+			isolateCredentials(t)
+			path := filepath.Join(dir, "default.json")
+			if err := os.WriteFile(path, tc.raw, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if LoadSettingsNoWatch("") {
+				t.Fatal("startup reported an existing config as new")
+			}
+			cfg, after := readConfigFromDisk(t, path)
+			if !json.Valid(after) || cfg.Graphics.Width != 1357 {
+				t.Fatal("startup did not normalize settings to UTF-8 JSON and preserve their values")
+			}
+		})
+	}
+}
+
+func TestSaveStartupPreservesEditAfterCreatingConfig(t *testing.T) {
+	dir := isolateSettingsDirs(t)
+	isolateWatcherSettings(t)
+	isolateCredentials(t)
+	path := filepath.Join(dir, "default.json")
+
+	if !LoadSettingsNoWatch("") {
+		t.Fatal("startup did not report a new config")
+	}
+	Graphics.Width = 1111
+	SaveStartup()
+	cfg, _ := readConfigFromDisk(t, path)
+	if cfg.Graphics.Width != 1111 {
+		t.Fatalf("first startup save wrote width %d, want 1111", cfg.Graphics.Width)
+	}
+
+	external := writeCanonicalWidthFile(t, path, 2222)
+	Graphics.Width = 3333
+	SaveStartup()
+	_, after := readConfigFromDisk(t, path)
+	if !bytes.Equal(after, external) {
+		t.Fatal("startup defaults overwrote the external edit")
+	}
+}
+
 func TestApplyWatcherReloadRecoversFromFailures(t *testing.T) {
 	isolateWatcherSettings(t)
 

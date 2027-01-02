@@ -9,7 +9,6 @@ import (
 	"github.com/wieku/danser-go/framework/env"
 	"github.com/wieku/danser-go/framework/files"
 	"github.com/wieku/danser-go/framework/goroutines"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -124,7 +123,7 @@ func loadSettings(version string, startWatch bool) bool {
 				currentConfig = NewConfigFile()
 			} else {
 				currentConfig = loaded
-				currentConfig.saveStartup("", false) // this is done to save additions from the current format
+				currentConfig.saveStartup("", false)
 			}
 		}
 	}
@@ -255,63 +254,36 @@ func ApplyStartupPatch() {
 }
 
 // loadWatcherConfig parses and validates the settings file observed by the file
-// watcher. An invalid config must not terminate the process: a non-atomic save
-// (os.WriteFile truncates before writing) can be observed mid-write, and
-// LoadConfig's migrations can panic on syntactically valid JSON with null
-// sections or empty slices. LoadConfig migrations only dereference a few
-// sections, so loaded configs are also checked for null pointers and null
-// pointer-slice elements here, before loaded.Save or attachToGlobals can persist
-// or publish them. The completed file is picked up on the next write or
-// replacement event.
+// watcher. If a save is observed mid-write, keep the current settings and
+// try again on the next filesystem event.
 func loadWatcherConfig(path string) (cfg *Config, ok bool) {
-	cfg, _, ok = loadWatcherConfigWithRaw(path)
-	return cfg, ok
-}
-
-// loadWatcherConfigWithRaw loads and validates path like loadWatcherConfig and
-// also returns the exact raw bytes read from the same open file descriptor before
-// BOM/encoding decoding, so self-write comparisons match bytes on disk.
-func loadWatcherConfigWithRaw(path string) (cfg *Config, raw []byte, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("SettingsManager: ignoring invalid config reload of %q, keeping current settings: %v", path, r)
-			cfg, raw, ok = nil, nil, false
+			cfg, ok = nil, false
 		}
 	}()
 
 	sFile, err := os.Open(path)
 	if err != nil {
 		log.Printf("SettingsManager: ignoring config reload of %q: %v", path, err)
-		return nil, nil, false
+		return nil, false
 	}
 
 	defer func() { _ = sFile.Close() }()
 
-	raw, err = io.ReadAll(sFile)
-	if err != nil {
-		log.Printf("SettingsManager: ignoring config reload of %q: %v", path, err)
-		return nil, nil, false
-	}
-
-	if _, err := sFile.Seek(0, io.SeekStart); err != nil {
-		log.Printf("SettingsManager: ignoring config reload of %q: %v", path, err)
-		return nil, nil, false
-	}
-
 	loaded, err := LoadConfig(sFile)
 	if err != nil {
 		log.Printf("SettingsManager: ignoring invalid config reload of %q, keeping current settings: %v", path, err)
-		return nil, nil, false
+		return nil, false
 	}
-
-	loaded.srcRaw = raw
 
 	if err := validateReloadConfig(loaded); err != nil {
 		log.Printf("SettingsManager: ignoring invalid config reload of %q, keeping current settings: %v", path, err)
-		return nil, nil, false
+		return nil, false
 	}
 
-	return loaded, raw, true
+	return loaded, true
 }
 
 // hsvPointerType is the pointer type repaired without a per-field default,
@@ -631,23 +603,9 @@ func applyWatcherReload(w *fsnotify.Watcher, path string, loaded *Config) {
 			return
 		}
 
-		// A post-reload listener (or an external editor) may have modified or
-		// removed the config on disk while the reload was running. Compare raw
-		// bytes (ignoring a UTF-8 BOM) against what was read at load time and
-		// fail closed on mismatch or any read error (including removal):
-		// skipping this optional normalization write is always safe.
-		verifyUnchanged := func(target string) error {
-			onDisk, err := os.ReadFile(target)
-			if err != nil {
-				return err
-			}
-			if !bytes.Equal(trimUTF8BOM(onDisk), trimUTF8BOM(outcome.save.baseline)) {
-				return errDiskChangedDuringReload
-			}
-			return nil
-		}
-
-		if err := verifyUnchanged(outcome.save.path); err != nil {
+		// The file may have changed or disappeared during post-reload
+		// callbacks. Check it before staging any write, then again at rename.
+		if err := verifySettingsFileUnchanged(outcome.save.path, outcome.save.baseline); err != nil {
 			if errors.Is(err, errDiskChangedDuringReload) {
 				log.Printf("SettingsManager: skipping normalization save of %q because the file changed on disk during reload", outcome.save.path)
 			} else {
@@ -660,7 +618,7 @@ func applyWatcherReload(w *fsnotify.Watcher, path string, loaded *Config) {
 		defer saveMu.Unlock()
 
 		log.Println(fmt.Sprintf(`SettingsManager: Saving settings to "%s"`, outcome.save.path))
-		if err := writeSaveAtomicChecked(outcome.save, verifyUnchanged); err != nil {
+		if err := writeSaveAtomicChecked(outcome.save, outcome.save.verifyTarget); err != nil {
 			if errors.Is(err, errDiskChangedDuringReload) {
 				log.Printf("SettingsManager: skipping normalization save of %q because the file changed on disk during reload", outcome.save.path)
 			} else {
@@ -692,13 +650,19 @@ func applyWatcherReload(w *fsnotify.Watcher, path string, loaded *Config) {
 }
 
 var (
-	utf8BOM                    = []byte{0xEF, 0xBB, 0xBF}
-	errDiskChangedDuringReload = errors.New("file changed on disk during reload")
+	errDiskChangedDuringReload = errors.New("settings changed while preparing the save")
 	errSaveTargetAppeared      = errors.New("settings file appeared before the save completed")
 )
 
-func trimUTF8BOM(b []byte) []byte {
-	return bytes.TrimPrefix(b, utf8BOM)
+func verifySettingsFileUnchanged(path string, baseline []byte) error {
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(onDisk, baseline) {
+		return errDiskChangedDuringReload
+	}
+	return nil
 }
 
 // reloadStageError records which part of a reload failed so the log does not
@@ -848,10 +812,7 @@ func setupWatcher(file string) <-chan struct{} {
 		}
 		fallbackDirs = newFallbackDirs
 
-		watchedPaths = []string{abs}
-		if resolved != abs {
-			watchedPaths = append(watchedPaths, resolved)
-		}
+		watchedPaths = watcherConfigPaths(abs, resolved)
 
 		return active[filepath.Clean(absDir)]
 	}
@@ -897,7 +858,7 @@ func setupWatcher(file string) <-chan struct{} {
 			}
 			syncWatches()
 
-			loaded, raw, ok := loadWatcherConfigWithRaw(abs)
+			loaded, ok := loadWatcherConfig(abs)
 			if !ok {
 				return true
 			}
@@ -905,7 +866,7 @@ func setupWatcher(file string) <-chan struct{} {
 			selfWriteMu.Lock()
 			selfMatch := len(lastSelfWritten) > 0 &&
 				watcherEventMatches(abs, lastSelfWritePath) &&
-				bytes.Equal(raw, lastSelfWritten)
+				bytes.Equal(loaded.srcRaw, lastSelfWritten)
 			if !selfMatch {
 				// Never leave a stale marker that could skip a later external
 				// save; applyWatcherReload records a new one if it writes.
@@ -1080,6 +1041,31 @@ func watcherEventMatches(eventName string, watchedPaths ...string) bool {
 	}
 
 	return false
+}
+
+func watcherConfigPaths(path, resolved string) []string {
+	paths := []string{path}
+	if path == resolved {
+		return paths
+	}
+	paths = append(paths, resolved)
+
+	dir, resolvedDir := filepath.Dir(path), filepath.Dir(resolved)
+	name, resolvedName := filepath.Base(path), filepath.Base(resolved)
+	if dir == resolvedDir || name == resolvedName {
+		return paths
+	}
+
+	// On Linux, fsnotify reuses a single watch for directories that name the
+	// same inode. Either directory path can prefix events for both files.
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		return paths
+	}
+	if resolvedInfo, err := os.Stat(resolvedDir); err == nil && os.SameFile(dirInfo, resolvedInfo) {
+		paths = append(paths, filepath.Join(dir, resolvedName), filepath.Join(resolvedDir, name))
+	}
+	return paths
 }
 
 func isActiveWatcher(w *fsnotify.Watcher) bool {
@@ -1288,28 +1274,24 @@ func GetCompressedString() string {
 // Save persists currentConfig outside configMu during the disk write so file IO
 // does not block readers/updaters, marshalling under configMu so concurrent
 // runtime updates (for example UpdateFullscreenSize) cannot race with JSON
-// encoding. Config.Save itself stays free of configMu because loadSettings calls
-// it while already holding configMu.
+// encoding.
 func Save() {
-	if _, err := saveCurrent(); err != nil {
+	if _, err := saveCurrent(false); err != nil {
 		panic(err)
 	}
 }
 
-// SaveStartup persists currentConfig like Save but logs a warning instead of
-// panicking when the write fails. Startup uses it after applying monitor-derived
-// defaults so a read-only settings directory cannot abort the run after
-// LoadSettings already logged the initial save failure.
+// SaveStartup persists monitor-derived defaults if the settings file is still
+// unchanged. It logs a warning on write errors so startup can continue.
 func SaveStartup() {
-	if path, err := saveCurrent(); err != nil {
+	if path, err := saveCurrent(true); err != nil {
 		log.Printf("SettingsManager: WARNING: failed to save settings to %q: %v", path, err)
 	}
 }
 
 // saveCurrent is the shared implementation of Save and SaveStartup. Saves that
-// are intentionally skipped (no loaded config, a newer config was reloaded, or
-// a create-only target appeared) are logged and reported as no error.
-func saveCurrent() (string, error) {
+// are intentionally skipped are logged and reported as no error.
+func saveCurrent(verifyDisk bool) (string, error) {
 	saveMu.Lock()
 	defer saveMu.Unlock()
 
@@ -1358,11 +1340,14 @@ func saveCurrent() (string, error) {
 		if stale {
 			return errDiskChangedDuringReload
 		}
+		if verifyDisk && !save.createOnly {
+			return save.verifyTarget(target)
+		}
 		return nil
 	}
 	if err := writeSaveAtomicChecked(save, beforeRename); err != nil {
 		if errors.Is(err, errDiskChangedDuringReload) {
-			log.Printf("SettingsManager: skipping save to %q because a newer config was reloaded", save.path)
+			log.Printf("SettingsManager: skipping save to %q because settings changed during the save", save.path)
 			return "", nil
 		}
 		if errors.Is(err, errSaveTargetAppeared) {

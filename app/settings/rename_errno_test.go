@@ -15,7 +15,7 @@ func TestTransientRenameErrnoClassification(t *testing.T) {
 	}{
 		{"sharing violation is transient", winErrorSharingViolation, true},
 		{"lock violation is transient", winErrorLockViolation, true},
-		{"access denied is not transient", winErrorAccessDenied, false},
+		{"access denied is transient", winErrorAccessDenied, true},
 		{"other errno is not transient", syscall.Errno(2), false},
 	}
 
@@ -40,8 +40,8 @@ func TestClassifyRenameErrorUnwrapsErrno(t *testing.T) {
 	}
 
 	denied := &os.LinkError{Op: "rename", Old: "old", New: "new", Err: winErrorAccessDenied}
-	if classifyRenameError(denied) {
-		t.Fatal("classifyRenameError treated access denied as transient")
+	if !classifyRenameError(denied) {
+		t.Fatal("classifyRenameError did not recognize a wrapped access denied error")
 	}
 
 	if classifyRenameError(nil) {
