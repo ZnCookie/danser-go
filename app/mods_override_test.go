@@ -8,30 +8,59 @@ import (
 	"github.com/wieku/danser-go/app/beatmap/difficulty"
 )
 
-func TestMods2ExplicitEmptyOrNullOverrideClearsMods(t *testing.T) {
+func TestMods2OverrideSemantics(t *testing.T) {
 	replayLegacy := difficulty.Modifier(difficulty.Hidden)
 
-	for _, raw := range []string{"[]", "null"} {
-		t.Run("explicit "+raw+" -mods2 clears replay mods", func(t *testing.T) {
-			modsNew, mods2Provided, err := parseMods2Override(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !mods2Provided {
-				t.Fatalf("parseMods2Override(%q) did not report the flag as provided", raw)
-			}
+	t.Run("explicit [] -mods2 clears replay mods", func(t *testing.T) {
+		modsNew, mods2Provided, err := parseMods2Override("[]")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !mods2Provided {
+			t.Fatal(`parseMods2Override("[]") did not report the flag as provided`)
+		}
 
-			bDiff := difficulty.NewDifficulty(5, 5, 5, 5)
-			bDiff.SetMods(replayLegacy)
+		bDiff := difficulty.NewDifficulty(5, 5, 5, 5)
+		bDiff.SetMods(replayLegacy)
 
-			// Exercise the same helper the run loop uses to resolve mods.
-			applyMods2Override(bDiff, mods2Provided, modsNew, replayLegacy)
+		// Exercise the same helper the run loop uses to resolve mods.
+		applyMods2Override(bDiff, mods2Provided, modsNew, replayLegacy)
 
-			if bDiff.Mods != difficulty.None {
-				t.Fatalf("-mods2 %q did not clear replay mods: got %v, want None", raw, bDiff.Mods)
-			}
-		})
-	}
+		if bDiff.Mods != difficulty.None {
+			t.Fatalf(`-mods2 "[]" did not clear replay mods: got %v, want None`, bDiff.Mods)
+		}
+	})
+
+	t.Run("null -mods2 is not provided", func(t *testing.T) {
+		mods, provided, err := parseMods2Override("null")
+		if err != nil || provided || mods != nil {
+			t.Fatalf("parseMods2Override(\"null\") = (%v, %v, %v), want (nil, false, nil)", mods, provided, err)
+		}
+	})
+
+	t.Run("null -mods2 preserves legacy replay mods and Lazer", func(t *testing.T) {
+		fallback := replayLegacy | difficulty.Lazer
+
+		bDiff := difficulty.NewDifficulty(5, 5, 5, 5)
+		bDiff.SetMods(fallback)
+		applyMods2Override(bDiff, false, nil, fallback)
+
+		if bDiff.Mods != fallback {
+			t.Fatalf("null -mods2 changed replay mods: got %v, want %v", bDiff.Mods, fallback)
+		}
+	})
+
+	t.Run("null -mods2 keeps replay ScoreInfo mods instead of overriding", func(t *testing.T) {
+		modsNew := []rplpa.ModInfo{{Acronym: "HD"}, {Acronym: "LZ"}}
+
+		bDiff := difficulty.NewDifficulty(5, 5, 5, 5)
+		bDiff.SetMods(difficulty.None)
+		applyMods2Override(bDiff, false, modsNew, replayLegacy)
+
+		if !bDiff.Mods.Active(difficulty.Hidden) || !bDiff.Mods.Active(difficulty.Lazer) {
+			t.Fatalf("null -mods2 lost replay ScoreInfo mods/Lazer: got %v, want Hidden|Lazer", bDiff.Mods)
+		}
+	})
 
 	t.Run("missing -mods2 is not provided", func(t *testing.T) {
 		mods, provided, err := parseMods2Override("")

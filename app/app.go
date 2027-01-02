@@ -134,14 +134,15 @@ func trackActiveLoop() func() {
 	}
 }
 
-// shouldApplyMods2 distinguishes an explicit -mods2 override (including "[]"
-// which clears mods) from replay ScoreInfo.Mods that was absent/all-nil.
+// shouldApplyMods2 distinguishes an explicit non-null -mods2 override
+// (including "[]", which clears mods) from replay ScoreInfo.Mods that was
+// absent/all-nil. "null" is not an override and matches upstream behavior.
 func shouldApplyMods2(mods2Provided bool, modsNew []rplpa.ModInfo) bool {
 	return mods2Provided || len(modsNew) > 0
 }
 
-// parseMods2Override parses the -mods2 flag value. An empty flag is not
-// provided; "null" and "[]" are both provided overrides that clear mods.
+// parseMods2Override parses the -mods2 flag value. An empty flag or JSON null
+// is not an override; "[]" and non-empty lists are provided overrides.
 func parseMods2Override(raw string) (mods []rplpa.ModInfo, provided bool, err error) {
 	if raw == "" {
 		return nil, false, nil
@@ -151,7 +152,7 @@ func parseMods2Override(raw string) (mods []rplpa.ModInfo, provided bool, err er
 		return nil, false, err
 	}
 
-	return mods, true, nil
+	return mods, mods != nil, nil
 }
 
 // modsOverridesConflict reports whether classic -mods and lazer -mods2 were both
@@ -160,9 +161,9 @@ func modsOverridesConflict(mods, mods2 string) bool {
 	return mods != "" && mods2 != ""
 }
 
-// applyMods2Override resolves the mods a map is played with. An explicit -mods2
-// value (including "null" and "[]") replaces the replay's own mods, otherwise
-// the mods parsed from -mods or the replay are used.
+// applyMods2Override resolves the mods a map is played with. An explicit
+// non-null -mods2 value (including "[]") replaces the replay's own mods;
+// otherwise the mods parsed from -mods or the replay are used.
 func applyMods2Override(diff *difficulty2.Difficulty, mods2Provided bool, modsNew []rplpa.ModInfo, fallback difficulty2.Modifier) {
 	if shouldApplyMods2(mods2Provided, modsNew) {
 		diff.SetMods2(modsNew)
@@ -429,7 +430,7 @@ func registerFlags(fs *flag.FlagSet, defaultLang string, preciseProgressPtr *boo
 	f.ss = fs.Float64("ss", math.NaN(), i18n.T("Screenshot mode. Snap single frame from danser at given time in seconds. Specify the name of file by -out, resolution is managed by Recording settings"))
 
 	f.mods = fs.String("mods", "", i18n.T("Specify beatmap/play mods"))
-	f.mods2 = fs.String("mods2", "", i18n.T("Specify beatmap/play mods, lazer style; null or [] clears the replay's mods"))
+	f.mods2 = fs.String("mods2", "", i18n.T("Specify beatmap/play mods, lazer style; [] clears the replay's mods"))
 
 	f.replay = fs.String("replay", "", i18n.T(replayDesc))
 	fs.StringVar(f.replay, "r", "", i18n.T(replayDesc)+i18n.T(shorthand))
