@@ -703,6 +703,65 @@ func TestLegacyDancePatchStartupAndReloads(t *testing.T) {
 	}
 }
 
+func TestWatcherExternalSameBytesReloadsAfterSelfWriteConsumed(t *testing.T) {
+	dirInitial := filepath.Join(t.TempDir(), "initial-skins")
+	dirNext := filepath.Join(t.TempDir(), "next-skins")
+
+	tmpFile, _, applied := startWatcherForTest(t, dirInitial)
+
+	cfg := NewConfigFile()
+	cfg.General.OsuSkinsDir = dirNext
+	full, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpFile, reverseCompactTopLevelKeys(t, full), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-applied:
+		if got != dirNext {
+			t.Fatalf("first applied skins dir = %q, want %q", got, dirNext)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not apply first external save")
+	}
+
+	// Let the self-induced normalization notification be consumed and skipped.
+	settle := time.NewTimer(800 * time.Millisecond)
+	defer settle.Stop()
+settleLoop:
+	for {
+		select {
+		case got := <-applied:
+			t.Fatalf("normalization self-write caused a reload: %q", got)
+		case <-settle.C:
+			break settleLoop
+		}
+	}
+
+	normalized, err := os.ReadFile(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An external write of exactly the normalized bytes must not be mistaken for
+	// a still-pending self-write marker.
+	if err := os.WriteFile(tmpFile, normalized, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-applied:
+		if got != dirNext {
+			t.Fatalf("reload after identical external save applied %q, want %q", got, dirNext)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("external save with identical normalized bytes was skipped as a self-write")
+	}
+}
+
 func TestLegacyDancePatchWithModernCursorDancePrefersModernFields(t *testing.T) {
 	isolateWatcherSettings(t)
 
@@ -740,6 +799,57 @@ func TestLegacyDancePatchWithModernCursorDancePrefersModernFields(t *testing.T) 
 	configMu.Unlock()
 	if mb.BlendWeights != nil || mb.BlendFunctionID != 7 || mb.GaussWeightsMult != 2.5 {
 		t.Fatalf("BlendWeights patch migration mismatch: nil=%v id=%d mult=%v", mb.BlendWeights == nil, mb.BlendFunctionID, mb.GaussWeightsMult)
+	}
+}
+
+func TestPatchLegacyHitCounterAndBlendWeightsPreferModernFields(t *testing.T) {
+	isolateWatcherSettings(t)
+
+	JsonPatch = `{
+		"Gameplay": {
+			"HitCounter": {
+				"Color": [{"Hue": 10, "Saturation": 1, "Value": 1}],
+				"Color100": {"Hue": 123, "Saturation": 0.5, "Value": 0.8},
+				"ColorMiss": {"Hue": 200, "Saturation": 1, "Value": 1}
+			}
+		},
+		"Recording": {
+			"MotionBlur": {
+				"BlendWeights": {"AutoWeightsID": 7, "GaussWeightsMult": 2.5},
+				"BlendFunctionID": 5,
+				"GaussWeightsMult": 0.25
+			}
+		}
+	}`
+
+	cfg := NewConfigFile()
+	configMu.Lock()
+	currentConfig = cfg
+	configMu.Unlock()
+
+	ApplyStartupPatch()
+
+	hc := cfg.Gameplay.HitCounter
+	if hc.Color != nil {
+		t.Fatal("legacy HitCounter.Color was not cleared after migration")
+	}
+	if hc.Color100.Hue != 123 || hc.Color100.Saturation != 0.5 || hc.Color100.Value != 0.8 {
+		t.Fatalf("explicit modern Color100 was overwritten by legacy Color: %+v", hc.Color100)
+	}
+	if hc.Color50.Hue != 10 {
+		t.Fatalf("Color50 = %+v, want migrated legacy color hue 10", hc.Color50)
+	}
+	if hc.ColorMiss.Hue != 200 {
+		t.Fatalf("explicit modern ColorMiss was overwritten by legacy Color: %+v", hc.ColorMiss)
+	}
+
+	mb := cfg.Recording.MotionBlur
+	if mb.BlendWeights != nil {
+		t.Fatal("legacy BlendWeights was not cleared after migration")
+	}
+	if mb.BlendFunctionID != 5 || mb.GaussWeightsMult != 0.25 {
+		t.Fatalf("explicit modern MotionBlur fields were overwritten by legacy BlendWeights: id=%d mult=%v",
+			mb.BlendFunctionID, mb.GaussWeightsMult)
 	}
 }
 
@@ -1177,6 +1287,46 @@ func TestWatcherRecoversAfterDelayedDirectoryRecreation(t *testing.T) {
 	}
 }
 
+func TestWatcherRecoversAfterFallbackAncestorRemoved(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	settingsDir := filepath.Join(parent, "settings")
+	if err := os.MkdirAll(settingsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	abs := filepath.Join(settingsDir, "default.json")
+	writeCanonicalWidthFile(t, abs, 100)
+
+	applied, active := startWidthWatcherForTest(t, abs)
+
+	// Move settingsDir away so the watcher must fall back to watching parent.
+	if err := os.Rename(settingsDir, settingsDir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(350 * time.Millisecond)
+
+	// Remove the watched ancestor itself. The watcher must move its fallback
+	// watch to root instead of silently losing every watch.
+	if err := os.RemoveAll(parent); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(350 * time.Millisecond)
+
+	if err := os.MkdirAll(settingsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeCanonicalWidthFile(t, abs, 300)
+	waitForWidth(t, applied, 300, 5*time.Second, "after fallback ancestor removal and recreation")
+
+	writeCanonicalWidthFile(t, abs, 301)
+	waitForWidth(t, applied, 301, 5*time.Second, "for follow-up write after fallback ancestor removal")
+
+	if !active() {
+		t.Fatal("watcher no longer active after fallback ancestor removal")
+	}
+}
+
 func TestLoadPatchPartialLegacyDancePreservesModernCursorDance(t *testing.T) {
 	isolateWatcherSettings(t)
 
@@ -1428,6 +1578,9 @@ func TestLoadSettingsWarnsInsteadOfPanickingOnSaveFailure(t *testing.T) {
 
 	if Graphics.Width != 1366 {
 		t.Fatalf("Graphics.Width = %d, want 1366", Graphics.Width)
+	}
+	if UsingFallbackConfig() {
+		t.Fatal("UsingFallbackConfig() = true for a valid settings file, want false")
 	}
 	if !strings.Contains(logBuf.String(), "WARNING: failed to save settings") {
 		t.Fatalf("expected startup save failure warning, got: %s", logBuf.String())

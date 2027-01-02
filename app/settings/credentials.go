@@ -77,6 +77,15 @@ func SaveCredentials(forceSave bool) {
 	}
 }
 
+// SaveCredentialsOrWarn persists credentials but only logs a warning on
+// failure. Automatic token refreshes use it so a read-only config directory
+// does not terminate a running session.
+func SaveCredentialsOrWarn(forceSave bool) {
+	if err := saveCredentials(forceSave); err != nil {
+		log.Printf("ApiConnector: WARNING: failed to save credentials file: %v", err)
+	}
+}
+
 // saveCredentials writes credentials.json when forceSave is set or the
 // marshalled data differs from the last loaded or saved content. It returns
 // write errors instead of panicking so startup can keep running with default

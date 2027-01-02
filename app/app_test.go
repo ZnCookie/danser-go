@@ -2,6 +2,29 @@ package app
 
 import "testing"
 
+func TestStartupUsesDisplayDefaults(t *testing.T) {
+	cases := []struct {
+		name             string
+		newSettings      bool
+		fallbackSettings bool
+		want             bool
+	}{
+		{"new settings", true, false, true},
+		{"invalid file fallback", false, true, true},
+		{"existing valid settings", false, false, false},
+		{"new settings cannot also be fallback", true, true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := startupUsesDisplayDefaults(tc.newSettings, tc.fallbackSettings); got != tc.want {
+				t.Fatalf("startupUsesDisplayDefaults(%v, %v) = %v, want %v",
+					tc.newSettings, tc.fallbackSettings, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestApplyReplayBeatmapOverride(t *testing.T) {
 	cases := []struct {
 		name      string

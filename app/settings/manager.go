@@ -21,6 +21,7 @@ import (
 )
 
 var currentConfig *Config
+var usingFallbackConfig bool
 
 var filePath string
 var watcher *fsnotify.Watcher
@@ -88,6 +89,7 @@ func loadSettings(version string, startWatch bool) bool {
 	defer configMu.Unlock()
 
 	closeWatcherLocked()
+	usingFallbackConfig = false
 
 	fileName := "default"
 	if version != "" {
@@ -117,10 +119,12 @@ func loadSettings(version string, startWatch bool) bool {
 		if loadErr != nil {
 			logLoadFallback(filePath, loadErr)
 			currentConfig = NewConfigFile()
+			usingFallbackConfig = true
 		} else {
 			if validateErr := validateReloadConfig(loaded); validateErr != nil {
 				logLoadFallback(filePath, validateErr)
 				currentConfig = NewConfigFile()
+				usingFallbackConfig = true
 			} else {
 				currentConfig = loaded
 				currentConfig.saveStartup("", false)
@@ -137,6 +141,16 @@ func loadSettings(version string, startWatch bool) bool {
 	}
 
 	return newFile
+}
+
+// UsingFallbackConfig reports whether the last settings load fell back to
+// defaults because the existing settings file was invalid. Callers use this to
+// apply startup-only display defaults without writing over the invalid file.
+func UsingFallbackConfig() bool {
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	return usingFallbackConfig
 }
 
 // logLoadFallback tells the user that the settings file could not be used and
@@ -168,6 +182,9 @@ func LoadPatch() {
 		panic(fmt.Errorf("SettingsManager: Failed to parse the patch! Please re-check the sPatch argument for mistakes and ensure that quotation marks are escaped. Error: %s", err))
 	}
 
+	var rawFields map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(stripped), &rawFields)
+
 	// A patch may set a section to null; repair it right away so migrations do
 	// not dereference missing sections, the published globals never point at a
 	// missing section, and the reload path does not reject later reloads.
@@ -177,9 +194,6 @@ func LoadPatch() {
 	// Run legacy migrations in the same order as LoadConfig so legacy fields
 	// supplied via -sPatch normalize the same way as fields in the file.
 	if currentConfig.Dance != nil {
-		var rawFields map[string]json.RawMessage
-		_ = json.Unmarshal([]byte(stripped), &rawFields)
-
 		// Only overwrite modern CursorDance fields whose corresponding legacy
 		// Dance fields were actually supplied in the patch, so a partial legacy
 		// patch like {"Dance":{"Bezier":...}} preserves existing movers/flags.
@@ -208,7 +222,10 @@ func LoadPatch() {
 	}
 
 	currentConfig.migrateHitCounterColors()
+	reapplyRawJSONFields(currentConfig.Gameplay.HitCounter, rawFields, []string{"Gameplay", "HitCounter"}, "Color")
+
 	currentConfig.migrateBlendWeights()
+	reapplyRawJSONFields(currentConfig.Recording.MotionBlur, rawFields, []string{"Recording", "MotionBlur"}, "BlendWeights")
 
 	// Repair again in case legacy migrations or an overlaid CursorDance patch
 	// introduced null sections; Dance and BlendWeights stay nil by default.
@@ -235,6 +252,46 @@ func findRawJSONField(rawFields map[string]json.RawMessage, name string) (json.R
 	}
 	slices.Sort(matches)
 	return rawFields[matches[0]], true
+}
+
+// reapplyRawJSONFields overlays modern fields from the patch object at path
+// onto target after a legacy migration, excluding legacy field names. This
+// mirrors the CursorDance overlay so explicit modern fields in a patch win over
+// migrated legacy values (for example HitCounter.Color100 over Color).
+func reapplyRawJSONFields(target any, rawFields map[string]json.RawMessage, path []string, excluded ...string) {
+	fields := rawFields
+	for _, name := range path {
+		raw, ok := findRawJSONField(fields, name)
+		if !ok {
+			return
+		}
+
+		var next map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &next); err != nil {
+			return
+		}
+		fields = next
+	}
+
+	for key := range fields {
+		for _, name := range excluded {
+			if strings.EqualFold(key, name) {
+				delete(fields, key)
+				break
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return
+	}
+
+	data, err := json.Marshal(fields)
+	if err != nil {
+		panic(fmt.Errorf("SettingsManager: Failed to parse the patch! Please re-check the sPatch argument for mistakes and ensure that quotation marks are escaped. Error: %s", err))
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		panic(fmt.Errorf("SettingsManager: Failed to parse the patch! Please re-check the sPatch argument for mistakes and ensure that quotation marks are escaped. Error: %s", err))
+	}
 }
 
 // ApplyStartupPatch applies JsonPatch to the freshly loaded config and
@@ -867,12 +924,13 @@ func setupWatcher(file string) <-chan struct{} {
 			selfMatch := len(lastSelfWritten) > 0 &&
 				watcherEventMatches(abs, lastSelfWritePath) &&
 				bytes.Equal(loaded.srcRaw, lastSelfWritten)
-			if !selfMatch {
-				// Never leave a stale marker that could skip a later external
-				// save; applyWatcherReload records a new one if it writes.
-				lastSelfWritten = nil
-				lastSelfWritePath = ""
-			}
+			// Consume the marker after this load. Keeping it after a skipped
+			// self-induced event could later suppress a real external save with
+			// identical bytes after in-memory settings drift (for example via
+			// post-reload fullscreen updates). applyWatcherReload records a new
+			// marker if it writes again.
+			lastSelfWritten = nil
+			lastSelfWritePath = ""
 			selfWriteMu.Unlock()
 
 			if selfMatch {
@@ -916,9 +974,11 @@ func setupWatcher(file string) <-chan struct{} {
 
 				// When a desired settings directory was missing and we fell back
 				// to watching an ancestor, a Create/Rename of a path along abs or
-				// lastResolved means the settings directory may be back.
-				if len(fallbackDirs) > 0 && event.Op&(fsnotify.Create|fsnotify.Rename) != 0 && watcherEventIsAncestorOf(event.Name, watchedPaths...) {
-					log.Println("SettingsManager: settings directory ancestor created, resyncing watches...")
+				// lastResolved means the settings directory may be back, and a
+				// Remove/Rename of the ancestor itself must drop the dead watch
+				// and move the fallback further up.
+				if len(fallbackDirs) > 0 && event.Op&(fsnotify.Create|fsnotify.Rename|fsnotify.Remove) != 0 && watcherEventIsAncestorOf(event.Name, watchedPaths...) {
+					log.Println("SettingsManager: settings directory ancestor changed, resyncing watches...")
 					syncWatches()
 					if !reloadCurrent(true) {
 						return
@@ -1387,7 +1447,11 @@ func GetFormat() *Config {
 func CreateDefault() {
 	initSettings()
 
+	configMu.Lock()
 	currentConfig = NewConfigFile()
+	usingFallbackConfig = false
+	configMu.Unlock()
+
 	currentConfig.attachToGlobals()
 }
 

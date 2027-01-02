@@ -39,6 +39,15 @@ func TestMigrateHitCounterColorsFillsNullEntries(t *testing.T) {
 	if cfg.Gameplay.HitCounter.Color != nil {
 		t.Fatal("Color was not cleared after migration")
 	}
+	for name, color := range map[string]*HSV{
+		"Color100":  cfg.Gameplay.HitCounter.Color100,
+		"Color50":   cfg.Gameplay.HitCounter.Color50,
+		"ColorMiss": cfg.Gameplay.HitCounter.ColorMiss,
+	} {
+		if color == nil || color.Hue != 0 || color.Saturation != 0 || color.Value != 1 {
+			t.Fatalf("%s for a null legacy color = %+v, want default hit-counter white", name, color)
+		}
+	}
 }
 
 // A patch may replace a section pointer; the globals must follow it, otherwise
@@ -91,6 +100,9 @@ func TestLoadSettingsFallbackWarnsAndRefusesToOverwrite(t *testing.T) {
 
 	if LoadSettingsNoWatch(version) {
 		t.Fatal("LoadSettingsNoWatch() = true for an existing invalid config, want false")
+	}
+	if !UsingFallbackConfig() {
+		t.Fatal("UsingFallbackConfig() = false after an invalid config fallback, want true")
 	}
 
 	out := buf.String()

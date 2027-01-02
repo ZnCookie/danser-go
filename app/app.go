@@ -638,8 +638,9 @@ func run() {
 		}
 
 		newSettings := settings.LoadSettingsNoWatch(*settingsVersion)
+		fallbackSettings := settings.UsingFallbackConfig()
 
-		if !newSettings {
+		if !startupUsesDisplayDefaults(newSettings, fallbackSettings) {
 			settings.JsonPatch = *sPatch
 			settings.ApplyStartupPatch()
 			log.Println("Current config:", settings.GetCompressedString())
@@ -744,10 +745,12 @@ func run() {
 
 		monitorHz = int(vm.RefreshRate)
 
-		if newSettings {
+		if startupUsesDisplayDefaults(newSettings, fallbackSettings) {
 			logicalW, logicalH := gcontext.GetPrimaryLogicalSize()
 			settings.Graphics.SetDefaultsWithLogical(int64(vm.W), int64(vm.H), int64(logicalW), int64(logicalH))
-			settings.SaveStartup()
+			if newSettings {
+				settings.SaveStartup()
+			}
 
 			settings.JsonPatch = *sPatch
 			settings.ApplyStartupPatch()
@@ -1447,6 +1450,14 @@ func closeHandler(err any, stackTrace []string) {
 	}
 
 	log.Println("Exiting normally.")
+}
+
+// startupUsesDisplayDefaults reports whether startup must replace the default
+// 1920x1080 graphics values with the primary display mode. Fresh settings and
+// invalid-file fallbacks both need monitor-derived defaults; the fallback path
+// applies them in memory only and never saves over the invalid file.
+func startupUsesDisplayDefaults(newSettings, fallbackSettings bool) bool {
+	return newSettings || fallbackSettings
 }
 
 func shouldCleanupLazerSession(loopStopped, stateStopped bool) bool {

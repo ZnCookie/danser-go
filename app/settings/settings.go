@@ -253,14 +253,17 @@ func (config *Config) migrateHitCounterColors() {
 		return
 	}
 
-	// pick wraps around the legacy list and falls back to the default color for
-	// null entries, so a hand-edited list cannot leave a null color behind.
+	// pick wraps around the legacy list and falls back to the default
+	// white hit-counter color for null entries, matching initGameplay, so a
+	// hand-edited list cannot leave a null color behind. Each field gets its
+	// own copy so duplicate legacy entries do not alias after migration.
 	pick := func(idx int) *HSV {
 		if c := colors[idx%len(colors)]; c != nil {
-			return c
+			copied := *c
+			return &copied
 		}
 
-		return DefaultsFactory.InitHSV()
+		return &HSV{Hue: 0, Saturation: 0, Value: 1}
 	}
 
 	idx := 0

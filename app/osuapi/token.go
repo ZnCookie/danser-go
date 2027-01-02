@@ -72,5 +72,5 @@ func tryUpdateToken(token *oauth2.Token) {
 	settings.Credentails.RefreshToken = token.RefreshToken
 	settings.Credentails.Expiry = token.Expiry
 
-	settings.SaveCredentials(false)
+	settings.SaveCredentialsOrWarn(false)
 }
